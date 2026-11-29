@@ -1,0 +1,93 @@
+{
+  "format": 1,
+  "baseline": "7f50073c4b63142c84e2e068e92c3a49296e352c",
+  "host": {
+    "os": "Windows 11 Home 10.0.26200 x64 (Windows native, no WSL)",
+    "powershell": "7.6.3 Core",
+    "node": "v22.23.4",
+    "git": "2.49.0.windows.1 (core.autocrlf=true, no .gitattributes)",
+    "cli": "zcode-app-cli 3.18.1-46 / zcode-runtime 0.17.1, mmx 1.0.29 (version query only)",
+    "python": "3.12.10, pytest 9.1.1 (run with -p no:devtools: a broken global devtools plugin, not a repo dependency)",
+    "checkout": "detached worktree at the baseline SHA; the original checkout was not touched",
+    "evidence": "windows-zmx-v221-acceptance-20261129-1025 (local archive, SHA256SUMS, 116 files; kept outside the repo)"
+  },
+  "isolation": "Official offline entry per suite; launcher mirrors the CI env -i (PATH = Node dir + System32 + Windows, private HOME/TEMP sandbox). A leak probe showed 0 inherited API keys / proxies / NODE_OPTIONS. Windows has no network namespace isolation here: the isolation level is an environment allowlist.",
+  "baseline_tests": {
+    "zcode": { "tests": 103, "pass": 96, "fail": 1, "skipped": 6, "round2_sequential": "97/0/6", "duration_ms_round1": 57824 },
+    "mmx": { "tests": 162, "pass": 146, "fail": 0, "skipped": 16, "round2_sequential": "146/0/16", "duration_ms_round1": 135533 },
+    "zcode-mmx-review": { "tests": 282, "pass": 275, "fail": 0, "skipped": 7, "round2_sequential": "275/0/7", "duration_ms_round1": 63659,
+      "note": "08 recorded 272/0/10 on Node v22.22.2; three tests that skipped then run and pass on v22.23.4" },
+    "f02_rounds": "6 independent rounds of the F02 family: 15 = 14 pass / 0 fail / 1 skip each, 86.8-93.2 s, fixture deadline never exceeded (max single test 10.3 s unloaded, 11.8 s concurrent; FIXTURE_DEADLINE_MS = 30000)",
+    "load": "round-2 sequential 518/0/29; MMX parallel cross-review twice: MMX 146/0/16 (104.8 s, 92.6 s), cross-review 275/0/7 (47.8 s, 37.6 s); ESOCKTNOSUPPORT 0, fixture deadline exceeded 0, teardown unconfirmed 0, leftover processes 0",
+    "host_caveat": "The round-1 window showed 64 % average / 93 % peak CPU from unrelated processes (acceptance-owned processes peaked at 10); rounds 2 and the concurrent rounds ran at 26-42 % average.",
+    "python": "tests 20 failed / 131 passed; skills/lead-acquisition-coach 1 failed / 1 passed; skills/modern-thinking-tools 19 passed / 1 skipped"
+  },
+  "defects": [
+    {
+      "id": "W1",
+      "severity": "P1",
+      "title": "Durable job cancelled after the batch started: worker crash, job permanently UNKNOWN (Windows 2/2)",
+      "symptom": "cancel() then status stays unknown for 20 s; execution.json written with batch_exit_observed=false and a 0-byte receipt; supervisor.log ends with supervisor_error/operation_refused (exit 2); no completion.json",
+      "root_cause": "mmx-job.js signalBatch() spawned a bare 'taskkill.exe' through a PATH that holds only the Node directory (fixtureEnv allowlist) -> ENOENT, never checked; after the 5 s + 2 s grace readJson() parsed the 0-byte receipt the batch reserves before a shard, threw, and the worker exited before publishing completion",
+      "changed": ["skills/mmx/scripts/mmx-job.js", "skills/mmx/scripts/batch-safety.js", "skills/mmx/tests/mmx-job.test.js"],
+      "after": "cancel -> finished in 2.47 s, batch_exit_observed=true, termination_confirmed=false, receipt_exists=false, verify=match, batch and fixture pids gone, supervisor.log empty",
+      "regression": "new test 'cancel after the batch started observes the batch exit and keeps the slot held' (runs on every platform; POSIX semantics are validated by the Linux CI)"
+    },
+    {
+      "id": "W2",
+      "severity": "P2 (timer) / P3 (hang)",
+      "title": "Fixture stdin grace timer outlived the receipt by ~2 s; a never-ended stdin never exited",
+      "symptom": "receipt -> process exit 2032-2068 ms in every normal case; stdin never closed: receipt at delay+2000 then the process hung until killed",
+      "root_cause": "mmx-job-fixture.js registered setTimeout(emit, 2000) unconditionally before the stdinEnded check and never cleared or unref'd it; the open stdin handle kept the loop alive",
+      "changed": ["skills/mmx/scripts/mmx-job-fixture.js"],
+      "after": "receipt -> exit 40-65 ms; a never-ended stdin exits 41 ms after its receipt (fixture_stdin_ended=false preserved); receipt emitted exactly once in all 7 cases; mmx suite 135.5 s -> 58.3 s on the same host",
+      "regression": "existing durable tests assert fixture_stdin_ended=true; stdin lifecycle probe 14 scenarios x (unloaded, 12-core load)"
+    },
+    {
+      "id": "W3",
+      "severity": "P2",
+      "title": "Parallelism check asserted peak === 2 with a 250 ms probe hold",
+      "symptom": "first run: peak concurrency was 1 (test took 3510 ms, host CPU peak 93 %); targeted reproduction 10/10 passed unloaded and under a 12-core load",
+      "root_cause": "two sibling wrappers whose launches drift by more than the 250 ms hold never overlap; the test needs the lower bound (reaches 2) as well as the upper bound (never exceeds)",
+      "changed": ["skills/zcode/tests/zcode-batch.test.js", "skills/zcode/.zcode-release.json (re-pinned, one digest line)"],
+      "after": "each probe waits (bounded 2 s) until a second probe has started before its 250 ms hold; 6/6 after the change (unloaded 1.1-1.5 s, loaded 1.6-2.3 s); the upper-bound assertion is unchanged"
+    },
+    {
+      "id": "W4",
+      "severity": "P3 (design limit, recorded)",
+      "title": "Windows never releases a durable provider slot",
+      "evidence": "mmx-job.js:632 requires groupGone(child) === true and groupGone() returns null on win32; measured slot_released=false with owner.json holding the dead worker pid; the next job on the same slot root ends MMX_SLOT_BUSY after slot-wait",
+      "decision": "not changed in this round: the safe direction is kept. On Windows a slot root is single-use until an operator removes it"
+    },
+    {
+      "id": "W5",
+      "severity": "P3",
+      "title": "Course-source verification failed on a CRLF checkout",
+      "evidence": "manifest 3e4300c2.../943128 B; git blob (LF) identical; working copy f2af9c58.../957355 B (+14227 CR)",
+      "changed": ["skills/lead-acquisition-coach/scripts/read_source.py", "skills/lead-acquisition-coach/scripts/validate_package.py"],
+      "after": "hash and size are taken over LF-normalized bytes (the project convention for manifests); any other change still fails"
+    },
+    {
+      "id": "W6",
+      "severity": "P3",
+      "title": "Hermes decision-finalizer tests were not Windows-portable",
+      "evidence": "_shell_words() rejects any command containing a backslash by design; the tests interpolated str(Path) (D:\\...) into shell commands, so shlex never saw a valid word and 20 tests cascaded. 08 attributed these failures to the host Python; the cause is test path spelling",
+      "changed": ["tests/test_decision_finalizer.py"],
+      "after": "commands use Path.as_posix() (identical to str() on POSIX); tests 151 passed on Windows; ruff baseline clean"
+    }
+  ],
+  "fixed_tests_windows_native": {
+    "zcode": { "tests": 103, "pass": 97, "fail": 0, "skipped": 6, "duration_ms": 52251 },
+    "mmx": { "tests": 163, "pass": 147, "fail": 0, "skipped": 16, "duration_ms": 58339 },
+    "zcode-mmx-review": { "tests": 282, "pass": 275, "fail": 0, "skipped": 7, "duration_ms": 42593 },
+    "python": "tests + lead-acquisition-coach + modern-thinking-tools: 172 passed / 1 skipped (151 + 2 + 19/1); ruff baseline clean"
+  },
+  "not_evaluated": [
+    "real ZCode / MMX transport and provider (no real request was made)",
+    "durable slot release on Windows (single-use by design, W4)",
+    "symlink defenses (privilege not granted on Windows)",
+    "cooperative cancellation markers and POSIX process-group fixtures (skipped by the repo on win32)",
+    "the POSIX branch of the cancel-after-start path on a native host (Linux CI only)"
+  ],
+  "gates": "DURABLE_DEFAULT=DISABLED; REAL_BACKEND=DISABLED; REAL_PROVIDER=NOT_EVALUATED; default concurrency 1; automatic retries 0; MMX request/wrapper/supervisor 600/630/650 s; ZCode via review-run 600/645 s (zcode-batch.js standalone default 1200 s)"
+}
