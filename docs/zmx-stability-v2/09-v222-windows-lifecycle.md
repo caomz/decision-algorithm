@@ -12,7 +12,7 @@ Windows 11 原生环境（无 WSL）对 V2.2.1 做一次全量离线验收：三
 
 ### W1（P1）durable job 在 batch 启动后取消 → worker 崩溃、job 永久 UNKNOWN
 
-- 反例（Windows，2/2 必现）：`cancel()` 后 `status` 20 s 内始终 `unknown`；`execution.json` 以 `batch_exit_observed: false` 写出，`outputs["receipt.json"].bytes === 0`；`supervisor.log` 以 `supervisor_error / operation_refused`（退出码 2）结束；无 `completion*.json`，`verify = incomplete`。batch 与 fixture 的消失只是 worker 崩溃的副作用：libuv 在 Windows 的全局 Job Object 让非 detached 子进程随父退出。
+- 反例（Windows，2/2 必现）：`cancel()` 后 `status` 20 s 内始终 `unknown`；`execution.json` 以 `batch_exit_observed: false` 写出，`outputs["receipt.json"].bytes === 0`；`supervisor.log` 以 `supervisor_error / operation_refused`（退出码 2）结束；无 `completion*.json`，`verify = incomplete`。batch 与 fixture 的消失只是 worker 崩溃的副作用。机制解释（订正，见文末收尾记录）：libuv 在 Windows 的全局 Job Object 让**非 detached** 子进程随父退出，这与当时观察到的现象一致，但它只是对观察结果的一种解释，**不是无条件的进程树清理保证**——detached 子进程不在其内，父进程正常退出与被杀时的行为也不相同，本仓库不据此宣称任何清理。
 - 根因：`signalBatch()` 用裸名 `spawnSync("taskkill.exe")`，而 worker 的环境是白名单（PATH 仅 Node 目录）→ ENOENT，返回值未检查，进程树从未被信号通知；5 s + 2 s 宽限后 `readJson()` 去解析 batch 在启动分片前以 `"wx"` 预留的 0 字节 `receipt.json`，抛错，worker 在发布完成记录前退出。套件唯一的取消用例在 slot 等待阶段取消（断言 `batch_started === false`），任何平台都未覆盖这条路径。
 - 修复：`skills/mmx/scripts/mmx-job.js`（`systemTool()` 按 `SystemRoot/System32` 绝对路径解析 `taskkill.exe`，与 `teardown.js`、`mcode-verify.js` 的既有约定一致，解析不到不回退裸名；`signalBatch()` 返回未送达原因，`stopBatch()` 在 batch 未关闭且信号未送达时写入 stderr；`receiptWritten()`：只有写入字节的 `receipt.json` 才算回执，`worker()` 与 `readExecution()` 一致采用）；`skills/mmx/scripts/batch-safety.js`（escalation 的 `taskkill.exe` 同样绝对路径，8 s 硬截止保持不变）。
 - 修复后：取消 → 2.47 s 到 `finished`，`batch_exit_observed: true`、`termination_confirmed: false`、`receipt_exists: false`、`verify = match`，batch 与 fixture 的 pid 均消失，`supervisor.log` 为空。
@@ -28,7 +28,7 @@ Windows 11 原生环境（无 WSL）对 V2.2.1 做一次全量离线验收：三
 ### W3（P2）并行度用例 `peak === 2` 对调度停顿敏感
 
 - 反例：第 1 轮 ZCode `not ok 31 actual parallelism never exceeds --concurrency`（`peak concurrency was 1, expected exactly 2`，用例 3510 ms；该窗口主机 CPU 均值 64 %、峰值 93 %，来自无关后台进程）；第 2 轮 1027 ms 通过；定点复现空载 5/5、12 核合成负载 5/5 通过。未复现；不归因 Defender。
-- 根因：CONC_PROBE wrapper 只保持 250 ms；两个兄弟 wrapper 的启动偏差超过 250 ms 就不重叠。测试名是上界（never exceeds），断言同时要求下界（reaches 2），下界对调度敏感。
+- 根因（订正：未确认假说）：代码里可见的敏感点是 CONC_PROBE wrapper 只保持 250 ms，两个兄弟 wrapper 的启动偏差超过 250 ms 就不重叠；测试名是上界（never exceeds），断言同时要求下界（reaches 2），下界对调度敏感。该窗口的主机 CPU 数据只是相关性，首次失败没有保留 START/END 时间线，**首次失败的根因尚未确认**；"瞬时主机负载"是假说，不是结论。
 - 修复：`skills/zcode/tests/zcode-batch.test.js`：每个 probe 先等待第 2 条 START（有界 2 s）再保持 250 ms；上界断言不变。`.zcode-release.json` 经 `repin-release.js` 重钉（仅 `tests/zcode-batch.test.js` 一行摘要变化）。
 - 修复后：6/6 通过（空载 1.1–1.5 s，负载 1.6–2.3 s）。
 
@@ -39,6 +39,8 @@ Windows 11 原生环境（无 WSL）对 V2.2.1 做一次全量离线验收：三
 ### W5（P3）课程原文校验在 CRLF 检出下失败
 
 清单 `3e4300c2…` / 943128 B；`git show HEAD`（LF）与清单**完全一致**；磁盘 CRLF 版 `f2af9c58…` / 957355 B（多 14227 个 CR）。修复：`read_source.py --verify` 与 `validate_package.py` 对 LF 归一化字节做哈希与计数（项目对清单的既有约定），其他任何改动仍会失败。
+
+哈希契约（订正，见文末收尾记录）：SHA-256 与字节数现在**针对 LF 归一化内容**，等于清单与 `git` 中的 LF blob；它**不等价于当前磁盘文件的原始字节哈希**（CRLF 检出下磁盘为 `f2af9c58…` / 957355 B）。"与清单一致"说的是内容等价，不是磁盘字节一致。
 
 ### W6（P3）Hermes decision-finalizer 的测试在 Windows 上不可移植
 
@@ -67,4 +69,60 @@ DURABLE_DEFAULT=DISABLED；REAL_BACKEND=DISABLED；REAL_PROVIDER=NOT_EVALUATED�
 - Windows 上 durable slot 释放：按设计不释放（W4），单次使用。
 - symlink 防御、协作取消 marker、POSIX 进程组 fixture：仓库在 win32 自行跳过，NOT_EVALUATED。
 - batch 启动后取消路径的 POSIX 分支：仅由 Linux CI 验证，未在 POSIX 原生主机执行探针。
-- 第 1 轮并行度失败未复现，归因为瞬时主机负载；Defender 的影响没有被证实为任何根因。
+- 第 1 轮并行度失败未复现（订正）："瞬时主机负载"是未确认假说，首次失败的根因尚未确认；Defender 的影响没有被证实为任何根因。
+
+## 最终收尾（2026-11-29 晚，起点 `283d316`）
+
+独立审查对 PR #42 提出的收尾项。范围与约束不变：不改任何超时、断言、并发与重试默认值，不做真实供应方请求；仍是 V2.2.2 收尾，不是 V2.3 架构重构。本节只追加，上文 W1–W6 的首次失败记录原样保留，订正以"订正"标注。证据明细见 `evidence/v222-final-closeout.json`。
+
+### 订正清单
+
+1. **W3 归因**：瞬时主机负载改为未确认假说；首次失败根因尚未确认（上文 W3 与边界已订正）。
+2. **`mmx-job.test.js` 旧注释**：曾把"实时扫描 + Windows fsync 慢"写成超时被突破的确定原因；现改为"曾被怀疑、未被分离测量"。`FIXTURE_DEADLINE_MS` 数值不变。
+3. **libuv Job Object**：只是对观察结果的一种机制解释，不是无条件的清理保证（上文 W1 已订正）。
+4. **无回执 `verify = match` 的范围**：batch 启动前以 `"wx"` 预留的普通 0 字节 `receipt.json` 是合法占位；此时 `verify = match` 只证明**已绑定的生命周期记录**（request / started / execution / completion）彼此一致，**不证明未绑定的 `.shards` 目录完整**（`shard_archive_binding = none_no_receipt`）。有用例删掉未绑定的归档条目后仍得 `match`，这正是该边界的证明。
+5. **LF 归一化哈希契约**：见 W5 订正。
+6. **ZCode 安装副本同步**：本轮改了钉住文件 `tests/zcode-batch.test.js`，`.zcode-release.json` 已经 `node skills/zcode/scripts/repin-release.js` 重钉（仅该一行摘要变化，版本仍为 1.5.1）。任何**已安装的 `skills/zcode` 副本**（junction / symlink 宿主或手工拷贝）必须同步到重钉后的清单，否则在那份副本里运行 doctor / review 会因清单与文件不一致被拒绝；`doctor` 只核对**它所在检出**的清单与文件，不核对其他副本。
+7. **Windows slot 保留**：策略未改、也不在本轮改动范围。`groupGone()` 在 win32 恒为 `null` → `slot_release_eligible` 永不为真 → 一个 slot root 只能完成一个 durable job，之后需人工处理。
+8. **CI 语法检查 ≠ 真实平台运行**：GitHub Actions 的 `Native syntax only` 作业（macos-latest / windows-latest）只执行 `node --check`，并自行打印 `NATIVE_ACCEPTANCE=NOT_EVALUATED`；它不是 macOS/Windows 上的生命周期验收。Windows 原生离线验收来自本机（见下表）；**macOS 原生离线验收未运行，保持 NOT_EVALUATED**。
+
+### 本轮修复与加固
+
+| 项 | 位置 | 内容 |
+| --- | --- | --- |
+| R1 信号投递契约 | `skills/mmx/scripts/mmx-job.js` | `signalChild()` 检查 `child.kill()` 的 boolean 返回值并捕获其 `'error'` 事件（EPERM 等被 emit 而非 throw）；`""` 仅表示内核**接受了请求**，不是退出证明；ESRCH 作为"目标不存在"如实报告（对清理幂等，但不是投递成功）。worker 的 spawn-error 监听不再把 kill 拒绝记成 `spawn_error`。5 s + 2 s 宽限与 close 判据不变；Windows 仍按 `SystemRoot\System32` 绝对路径解析 `taskkill.exe`。 |
+| R2 升级清理诊断 | `skills/mmx/scripts/batch-safety.js` | 进入升级分支与信号实际结果分开记录：`supervisor_force_outcome` 报告 `taskkill.exe not found` / `taskkill error <CODE>` / `taskkill exit <n>` / `taskkill timeout` / `process group SIGKILL accepted` / `SIGKILL accepted|not accepted` 等固定词 + 数字/errno 码，不含消息、命令行或路径。`supervisor_force_attempted` 仍只是"尝试"，`supervisor_tree_cleanup` 保持 `UNKNOWN`。8 s 硬截止不变；`finish()` 为拿到 taskkill 自身退出码最多等待 1 s，且不越过硬截止。 |
+| R3 占位加固 | `skills/mmx/scripts/mmx-job.js` | `receiptWritten()` 用 `lstatSync()`：占位必须是普通文件；符号链接或目录占位一律拒绝，不再读穿、也不当作"无回执"。Windows 上目录的 `statSync().size` 为 0，旧逻辑会把目录占位误判为合法空占位。 |
+| R4 测试加固 | `mmx-job.test.js`、`mmx-job-signal.test.js`、`mmx-job-fixture.test.js` | PID 探测只有 ESRCH 算消失（本机已验证：被回收的子进程对 `kill(pid, 0)` 答 ESRCH，受保护的系统进程答 EPERM），EPERM/EACCES 保留"存活或不确定"，其他错误即失败；事件文件等到可解析且字段有效；取消语义逐项断言；归档边界正反 5 类；W2 五个 stdin 顺序的生命周期探针。 |
+
+### 测试结果（Windows 原生，Node v22.23.4，起点 `283d316`，代码终点 `ac6620a`）
+
+启动器镜像 CI 的 `env -i`（PATH = Node 目录 + System32 + Windows，私有 HOME/TEMP 沙箱）。按序执行，无并行重负载。
+
+| 步骤 | 命令 | 结果 |
+| --- | --- | --- |
+| 1 信号 / 归档 / PID 定点 | `offline-test.js mmx-job-signal.test.js mmx-job.test.js` | 60 = 53 过 / 0 败 / 7 跳 |
+| 2 durable 主动取消定点 | 同上按用例名过滤 | 10 = 8 过 / 0 败 / 2 跳 |
+| 3 W2 stdin 生命周期探针 | `offline-test.js mmx-job-fixture.test.js` | 5 = 5 过 / 0 败 / 0 跳；回执→退出 38–48 ms |
+| 4 skills/zcode 全量 | `offline-test.js 'skills/zcode/tests/**/*.test.js'` | 103 = 97 过 / 0 败 / 6 跳（45.4 s） |
+| 5 skills/mmx 全量 | `offline-test.js 'skills/mmx/tests/**/*.test.js'` | 189 = 172 过 / 0 败 / 17 跳（54.2 s）；上一轮 163 |
+| 6 skills/zcode-mmx-review 全量 | `offline-test.js 'skills/zcode-mmx-review/tests/**/*.test.js'` | 282 = 275 过 / 0 败 / 7 跳（48.9 s） |
+| 7 Python | `pytest tests` / `modern-thinking-tools` / `lead-acquisition-coach`（`-p no:devtools`） | 151 过 / 19 过 1 跳 / 8 过（上一轮 2 过） |
+| 7 静态检查 | `ruff check`（本分支触及的 `.py` 与测试目录） | 通过 |
+| 8 offline doctor | `review-run.js doctor --offline --json` | `status: ok`，`real_api: not_called` |
+| 9 release pin | 19 个钉住文件按 LF 归一化逐一核对 | 19/19 一致（磁盘均为 CRLF） |
+
+订正：`ruff check .` 全仓并非零问题——`.github/scripts/zmx-userns-exec.py:13` 有 1 个既有的 I001（由 `7ee762b` 引入，早于 base `7f50073`，本分支未触及该文件）；此前各处"ruff baseline clean"指所查路径，不是全仓。
+
+验收运行本身零失败。开发期新增用例的首次失败（共 4 组，均为测试/探针自身缺陷）保留在证据记录与本机归档 `01-targeted/FAILURES.md`，其中一次流程失误如实记录：一个仓库外探针首轮漏声明离线 fixture 契约，batch 走到生产 wrapper，`mmx-chat.js` 在仅含 Node 目录的 PATH 下找不到 launcher，返回 `cli_missing`——零 CLI 启动、零供应方请求。
+
+### 独立待办（本轮评估，未修改）
+
+- `skills/zcode/scripts/batch-safety.js:283` 仍以裸名 `spawn("taskkill.exe")`，是 R2 所在 helper 的同源副本（W1 当时只改了 mmx 一份）。经 review-run 运行 zcode batch 时继承宿主 PATH，今天可用；但在与 durable job 相同的白名单 PATH 下会 ENOENT。修复需同步两份 helper 并重钉 `.zcode-release.json`，单独立项。
+- `skills/zcode/scripts/zcode-chat.js:268`、`skills/mmx/scripts/mmx-chat.js:200`：同类裸名 taskkill。
+- PID 存在性探测把任意异常当作"不存在"的同源写法：`skills/mmx/scripts/mcode-verify.js:276`、`skills/mmx/tests/mmx-chat.test.js:389`、`skills/mmx/tests/batch-cleanup.test.js:62`、`skills/get-biji/scripts/lock.js:49`。`skills/zcode/scripts/zcode-run.js:20` 的写法（非 ESRCH 返回 `null`）是正确范式。
+- `validate_package.py` 对无法解码的原稿是未捕获异常退出（exit 1），方向正确但不是结构化的 FAIL 行。
+
+### 状态（不变）
+
+DURABLE_DEFAULT=DISABLED；REAL_BACKEND=DISABLED；REAL_PROVIDER=NOT_EVALUATED；默认并发 1、自动重试 0；MMX 600/630/650 s 超时链未动；零真实供应方调用。
