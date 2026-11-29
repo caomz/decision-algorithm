@@ -79,11 +79,24 @@ const bind = receipt => ({ ...receipt, batch_attempt_id: process.env.ZMX_BATCH_A
   batch_config_sha256: configIndex < 0 ? "" : digest(fs.readFileSync(argv[configIndex + 1])) });
 const emit = receipt => { process.stdout.write(JSON.stringify(bind(receipt)) + "\\n"); };
 if (prompt.includes("CONC_PROBE")) {
-  if (process.env.FAKE_CONC_LOG) fs.appendFileSync(process.env.FAKE_CONC_LOG, "START " + process.pid + " " + Date.now() + "\\n");
-  setTimeout(() => {
-    if (process.env.FAKE_CONC_LOG) fs.appendFileSync(process.env.FAKE_CONC_LOG, "END " + process.pid + " " + Date.now() + "\\n");
+  const log = process.env.FAKE_CONC_LOG;
+  if (log) fs.appendFileSync(log, "START " + process.pid + " " + Date.now() + "\\n");
+  // Hold until a second probe has started (bounded), so two shards overlap even
+  // when a loaded host delays a launch. The batch, not this wrapper, still caps
+  // the parallelism the test measures.
+  const startedAt = Date.now();
+  const finish = () => {
+    if (log) fs.appendFileSync(log, "END " + process.pid + " " + Date.now() + "\\n");
     emit(ok());
-  }, 250);
+  };
+  const hold = () => {
+    if (!log) return setTimeout(finish, 250);
+    let starts = 0;
+    try { starts = fs.readFileSync(log, "utf8").split("\\n").filter(line => line.startsWith("START ")).length; } catch {}
+    if (starts >= 2 || Date.now() - startedAt >= 2000) return setTimeout(finish, 250);
+    setTimeout(hold, 10);
+  };
+  hold();
   return;
 }
 if (prompt.includes("OK_SIGNAL_EXIT")) {
