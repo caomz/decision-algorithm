@@ -55,7 +55,7 @@ def main() -> int:
     if (hashlib.sha256(canonical).hexdigest() != manifest['sha256']
         or len(canonical) != manifest['bytes'] or len(lines) != manifest['lines']):
         errors.append('Source hash, bytes or lines changed')
-    checks.append('Original source SHA-256, byte size and line count checked')
+    checks.append('Original source SHA-256, byte size and line count checked over LF-normalized bytes')
     index = (ROOT / 'references/06-source-map.md').read_text(encoding='utf-8')
     sids = set(re.findall(r'^### (S\d{2})｜', index, re.MULTILINE))
     if sids != {f'S{i:02d}' for i in range(1, 34)}:

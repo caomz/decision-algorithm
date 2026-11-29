@@ -40,9 +40,11 @@ TURN = "turn-1"
 UNSET = object()
 
 CALCULATOR = MODULE._CALCULATOR
-# Commands are parsed by shlex, which treats a backslash as an escape: a
-# Windows path spelled with backslashes can never be a valid shell word. The
-# hook accepts the shell spelling of the same path; on POSIX it equals str().
+# _shell_words() refuses any command that contains a backslash: that is its
+# safety rule (shell metacharacters), not a portability accident, and it is
+# not relaxed here. A Windows path spelled str(Path) can therefore never be a
+# valid calculator command. The tests spell paths with Path.as_posix(), the
+# shell spelling of the same file; on POSIX it equals str().
 CALCULATOR_SH = CALCULATOR.as_posix()
 TOOLS_SH = CALCULATOR.parent.as_posix()
 SKILL_ROOT = MODULE._SKILL_ROOT

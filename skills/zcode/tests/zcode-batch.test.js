@@ -85,6 +85,8 @@ if (prompt.includes("CONC_PROBE")) {
   // when a loaded host delays a launch. The batch, not this wrapper, still caps
   // the parallelism the test measures.
   const startedAt = Date.now();
+  // END closes the overlap window the test measures; it is the probe's own
+  // marker written just before its receipt, not the process close.
   const finish = () => {
     if (log) fs.appendFileSync(log, "END " + process.pid + " " + Date.now() + "\\n");
     emit(ok());
@@ -374,13 +376,26 @@ test("actual parallelism never exceeds --concurrency", () => {
   assert.equal(run.status, 0);
   const events = fs.readFileSync(concLog, "utf8").split("\n").filter(Boolean)
     .map(line => { const [kind, pid, ts] = line.split(" "); return { kind, pid, ts: Number(ts) }; });
+  // Every probe leaves one START and one END marker from its own pid. END is
+  // the probe's own marker, written just before its receipt: it closes the
+  // overlap window this test measures, not the probe's operating-system exit.
+  const starts = events.filter(e => e.kind === "START").sort((a, b) => a.ts - b.ts);
+  const ends = events.filter(e => e.kind === "END");
+  const timeline = events.slice().sort((a, b) => a.ts - b.ts).map(e => `${e.kind}@${e.ts}:${e.pid}`).join(" ");
+  // On a lower-bound failure the gaps between launches are the evidence.
+  // The first failure of 2026-11-29 (peak 1 under host load) kept no such
+  // timeline, so its cause stays unconfirmed.
+  const gaps = starts.slice(1).map((e, i) => e.ts - starts[i].ts);
+  assert.deepEqual(starts.map(e => e.pid).sort(), ends.map(e => e.pid).sort(), `probe markers: ${timeline}`);
+  assert.equal(starts.length, 4, `four probes must start: ${timeline}`);
+  assert.equal(new Set(starts.map(e => e.pid)).size, 4, `each probe is its own process: ${timeline}`);
   let active = 0;
   let peak = 0;
-  for (const event of events.sort((a, b) => a.ts - b.ts)) {
+  for (const event of events.slice().sort((a, b) => a.ts - b.ts)) {
     if (event.kind === "START") { active++; peak = Math.max(peak, active); }
     else active--;
   }
-  assert.equal(peak, 2, `peak concurrency was ${peak}, expected exactly 2`);
+  assert.equal(peak, 2, `peak concurrency was ${peak}, expected exactly 2; START gaps ${gaps.join("/")} ms; ${timeline}`);
 });
 
 test("Phase 2: archive is exclusive and contains independently bound shard evidence", () => {

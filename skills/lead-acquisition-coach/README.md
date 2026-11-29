@@ -49,7 +49,7 @@
 
 第十一节的反 AI 立场原样保留于来源中。使用 AI 辅助学习、归类和检查，是用户要求下的改编，不能说成讲师认可。原稿中绝对化判断、营销成绩和行业专业说法保留为课程观点或案例口径，不作为事实保证。
 
-源文件 SHA-256、字节数及来源信息见 [source-manifest.json](sources/source-manifest.json)。可用下面的本地命令核对和定位原文，无需联网：
+源文件 SHA-256、字节数及来源信息见 [source-manifest.json](sources/source-manifest.json)，两者针对 **LF 换行的原文件**。在 CRLF 检出下（如 Windows `core.autocrlf`），校验按 LF 归一化后的内容计算，与磁盘文件的原始字节哈希不同；其他任何改动仍会失败。可用下面的本地命令核对和定位原文，无需联网：
 
 ```bash
 python scripts/read_source.py --verify
