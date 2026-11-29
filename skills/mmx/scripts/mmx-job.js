@@ -114,7 +114,14 @@ function readJson(file) {
 // before its envelope was written). Only written bytes count as a receipt.
 function receiptWritten(job) {
   const file = path.join(job, "receipt.json");
-  return fs.existsSync(file) && fs.statSync(file).size > 0;
+  let stat;
+  try { stat = fs.lstatSync(file); }
+  catch (error) { if (error.code === "ENOENT") return false; throw error; }
+  // The placeholder must be an ordinary file: a link, a directory or any
+  // other entry in its place is not a legitimate reservation, so it is
+  // refused rather than read through or taken as "no receipt".
+  if (!stat.isFile()) throw new Error("receipt placeholder must be a regular file");
+  return stat.size > 0;
 }
 function canonicalJob(jobPath) {
   const job = path.resolve(jobPath);
@@ -507,25 +514,56 @@ function systemTool(name) {
   const file = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", name);
   return fs.existsSync(file) ? file : null;
 }
-// Returns "" when the signal was delivered, otherwise the reason.
+// One signal request to a process this worker spawned. child.kill() does not
+// throw for most refusals: it returns false and emits 'error' with the errno
+// for EPERM and the like, and returns false with no event when the target no
+// longer exists (ESRCH, or an exit this parent already observed, after which
+// Node drops the handle). "" means the kernel accepted the request. That is
+// not proof of exit, which only the observed close is.
+function signalChild(child, signal) {
+  let refused = null;
+  const onError = error => { refused = error?.code || "error"; };
+  child.once("error", onError);
+  let accepted = false;
+  try { accepted = child.kill(signal) === true; }
+  catch (error) { refused = error.code || "error"; }
+  finally { child.removeListener("error", onError); }
+  return accepted ? "" : refused || "ESRCH";
+}
+// POSIX: first let mmx-batch ask wrappers to clean their own detached CLI
+// groups; on escalation kill the owned batch group, then the batch itself.
+// ESRCH means the target did not exist at the time of the call. That is
+// idempotent for cleanup, but it is not a delivery and is reported as such.
+function signalPosix(child, force, killGroup = process.kill) {
+  if (!force) return signalChild(child, "SIGTERM");
+  let group = null;
+  try { killGroup(-child.pid, "SIGKILL"); return ""; }
+  catch (error) {
+    if (error.code === "ESRCH") return "ESRCH";
+    // The group refused the signal: the batch itself is still asked directly.
+    group = `process group ${error.code || "error"}`;
+  }
+  const own = signalChild(child, "SIGKILL");
+  return own ? `${group}, ${own}` : group;
+}
+// Windows: taskkill's own exit status tells whether it accepted the request.
+// It says nothing about whether the tree is gone.
+function signalWithTaskkill(pid) {
+  const taskkill = systemTool("taskkill.exe");
+  if (!taskkill) return "taskkill.exe not found";
+  try {
+    const result = spawnSync(taskkill, ["/PID", String(pid), "/T", "/F"],
+      { windowsHide: true, shell: false, timeout: 2000, stdio: "ignore" });
+    if (result.error) return result.error.code || "error";
+    return result.status === 0 ? "" : `taskkill exit ${result.status}`;
+  } catch (error) { return error.code || "error"; }
+}
+// Returns "" only when the signal request was accepted, otherwise the reason:
+// a refusal code (EPERM, ...), ESRCH when the target no longer existed, or a
+// platform-specific reason. Never a success for an unchecked call.
 function signalBatch(child, force) {
   if (!child || !child.pid) return "no pid";
-  if (process.platform === "win32") {
-    const taskkill = systemTool("taskkill.exe");
-    if (!taskkill) return "taskkill.exe not found";
-    try {
-      const result = spawnSync(taskkill, ["/PID", String(child.pid), "/T", "/F"],
-        { windowsHide: true, shell: false, timeout: 2000, stdio: "ignore" });
-      if (result.error) return result.error.code || "error";
-      return result.status === 0 ? "" : `taskkill exit ${result.status}`;
-    } catch (error) { return error.code || "error"; }
-  }
-  // First let mmx-batch ask wrappers to clean their own detached CLI groups.
-  // Escalate the owned batch group only if that cooperative path does not close.
-  if (force) {
-    try { process.kill(-child.pid, "SIGKILL"); return ""; } catch (error) { if (error.code === "ESRCH") return ""; }
-  }
-  try { child.kill(force ? "SIGKILL" : "SIGTERM"); return ""; } catch (error) { return error.code || "error"; }
+  return process.platform === "win32" ? signalWithTaskkill(child.pid) : signalPosix(child, force);
 }
 async function stopBatch(child, closed) {
   if (!child) return;
@@ -537,8 +575,8 @@ async function stopBatch(child, closed) {
     const killDeadline = Date.now() + CANCEL_KILL_WAIT_MS;
     while (!closed() && Date.now() < killDeadline) await pause(25);
   }
-  // A batch that did not close after a signal that could not be delivered is
-  // diagnosable, never silent.
+  // A batch that did not close after a signal that was not accepted is
+  // diagnosable, never silent, and is not reported as terminated.
   const failed = undelivered.filter(Boolean);
   if (!closed() && failed.length) process.stderr.write(`batch tree signal not delivered: ${failed.join(", ")}\n`);
   if (!closed()) child.unref();
@@ -601,7 +639,8 @@ async function worker(jobPath) {
         windowsHide: true, stdio: ["ignore", out, err], env: fixtureEnv(job, request),
       });
       if (child) {
-        child.once("error", error => { spawnError = error.code || "error"; });
+        // A refused kill() is reported by stopBatch(); it is not a spawn error.
+        child.once("error", error => { if (error.syscall !== "kill") spawnError = error.code || "error"; });
         exited = new Promise(resolve => {
           child.once("close", (code, signal) => { closed = { code, signal }; resolve(); });
         });
@@ -737,4 +776,4 @@ if (require.main === module) {
     process.exitCode = EXIT_UNKNOWN;
   });
 }
-module.exports = { start, submit, status, waitForJob, cancel, verify, resolveArgs, ADMISSION };
+module.exports = { start, submit, status, waitForJob, cancel, verify, resolveArgs, signalBatch, signalPosix, stopBatch, ADMISSION };
