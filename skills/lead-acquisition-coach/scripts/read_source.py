@@ -68,10 +68,14 @@ def main() -> int:
         except (OSError, json.JSONDecodeError) as exc:
             print(f'无法读取来源清单：{exc}', file=sys.stderr)
             return 1
-        actual = hashlib.sha256(raw).hexdigest()
-        ok = (actual == expected.get('sha256') and len(raw) == expected.get('bytes')
+        # The manifest describes the uploaded LF file. A Windows checkout may
+        # store CRLF (core.autocrlf), so the hash and size are taken over the
+        # LF-normalized bytes; any other change still fails this check.
+        canonical = raw.replace(b'\r\n', b'\n')
+        actual = hashlib.sha256(canonical).hexdigest()
+        ok = (actual == expected.get('sha256') and len(canonical) == expected.get('bytes')
               and len(lines) == expected.get('lines'))
-        print(f'SHA-256: {actual}\n字节数: {len(raw)}\n行数: {len(lines)}')
+        print(f'SHA-256: {actual}\n字节数: {len(canonical)}\n行数: {len(lines)}')
         print('核对通过：与本包保留的上传源文件清单一致。' if ok else '核对失败：原稿或清单已变化。')
         return 0 if ok else 1
     if args.lines:

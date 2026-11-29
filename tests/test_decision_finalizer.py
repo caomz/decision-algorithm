@@ -40,6 +40,11 @@ TURN = "turn-1"
 UNSET = object()
 
 CALCULATOR = MODULE._CALCULATOR
+# Commands are parsed by shlex, which treats a backslash as an escape: a
+# Windows path spelled with backslashes can never be a valid shell word. The
+# hook accepts the shell spelling of the same path; on POSIX it equals str().
+CALCULATOR_SH = CALCULATOR.as_posix()
+TOOLS_SH = CALCULATOR.parent.as_posix()
 SKILL_ROOT = MODULE._SKILL_ROOT
 
 # Terminal output around a bundled calculator run. The ls noise only shows up
@@ -80,12 +85,12 @@ def tool_result(call_id: str) -> dict:
 
 
 def calculator_command(stderr_merge: bool = False) -> str:
-    command = f"python3 {CALCULATOR} --full"
+    command = f"python3 {CALCULATOR_SH} --full"
     return f"{command} 2>&1" if stderr_merge else command
 
 
 def preamble_command() -> str:
-    return f"ls -la {CALCULATOR.parent}; echo ---; {calculator_command()}"
+    return f"ls -la {TOOLS_SH}; echo ---; {calculator_command()}"
 
 
 def good_fictional_messages() -> list:
@@ -229,10 +234,10 @@ def test_same_path_matches_only_existing_absolute_paths():
 
 
 def test_calculator_preamble_accepts_listing_then_separator():
-    assert MODULE._is_calculator_preamble([f"ls -la {CALCULATOR.parent}", "echo ---"])
+    assert MODULE._is_calculator_preamble([f"ls -la {TOOLS_SH}", "echo ---"])
     # Bare echo, an empty echo and an === banner are tolerated as filler.
     assert MODULE._is_calculator_preamble([
-        f"ls -la {CALCULATOR.parent}",
+        f"ls -la {TOOLS_SH}",
         "echo",
         "echo ''",
         'echo "=== 目录列表 ==="',
@@ -241,10 +246,10 @@ def test_calculator_preamble_accepts_listing_then_separator():
 
 
 def test_calculator_preamble_rejects_wrong_sequence_or_paths():
-    assert not MODULE._is_calculator_preamble([f"ls -la {CALCULATOR.parent}"])
-    assert not MODULE._is_calculator_preamble(["echo ---", f"ls -la {CALCULATOR.parent}"])
+    assert not MODULE._is_calculator_preamble([f"ls -la {TOOLS_SH}"])
+    assert not MODULE._is_calculator_preamble(["echo ---", f"ls -la {TOOLS_SH}"])
     assert not MODULE._is_calculator_preamble(["ls -la /etc", "echo ---"])
-    assert not MODULE._is_calculator_preamble([f"ls {CALCULATOR.parent}", "echo ---"])
+    assert not MODULE._is_calculator_preamble([f"ls {TOOLS_SH}", "echo ---"])
     assert not MODULE._is_calculator_preamble(["rm -rf /tmp", "echo ---"])
     assert not MODULE._is_calculator_preamble(["echo"])
     assert not MODULE._is_calculator_preamble(['echo "==="', "echo ---"])
@@ -252,11 +257,11 @@ def test_calculator_preamble_rejects_wrong_sequence_or_paths():
 
 def test_full_calculator_commands_are_recognised():
     assert MODULE._ran_full_calculator({"command": calculator_command()})
-    assert MODULE._ran_full_calculator({"command": f"python {CALCULATOR} --full"})
+    assert MODULE._ran_full_calculator({"command": f"python {CALCULATOR_SH} --full"})
     assert MODULE._ran_full_calculator({"command": calculator_command(stderr_merge=True)})
     assert MODULE._ran_full_calculator({"command": preamble_command()})
     assert MODULE._ran_full_calculator({
-        "command": f"cd {CALCULATOR.parent} && python3 decision_calculator.py --full",
+        "command": f"cd {TOOLS_SH} && python3 decision_calculator.py --full",
     })
     assert MODULE._ran_full_calculator({
         "command": "python3 decision_calculator.py --full",
@@ -268,19 +273,19 @@ def test_full_calculator_rejects_partial_or_hostile_invocations():
     assert not MODULE._ran_full_calculator({})
     assert not MODULE._ran_full_calculator({"command": 42})
     assert not MODULE._ran_full_calculator({"command": calculator_command(), "background": True})
-    assert not MODULE._ran_full_calculator({"command": f"python3 {CALCULATOR} --quick"})
-    assert not MODULE._ran_full_calculator({"command": f"node {CALCULATOR} --full"})
+    assert not MODULE._ran_full_calculator({"command": f"python3 {CALCULATOR_SH} --quick"})
+    assert not MODULE._ran_full_calculator({"command": f"node {CALCULATOR_SH} --full"})
     assert not MODULE._ran_full_calculator({"command": f"{calculator_command()} &"})
-    assert not MODULE._ran_full_calculator({"command": f"python3 {CALCULATOR.parent / 'other.py'} --full"})
+    assert not MODULE._ran_full_calculator({"command": f"python3 {(CALCULATOR.parent / 'other.py').as_posix()} --full"})
     assert not MODULE._ran_full_calculator({"command": "python3 decision_calculator.py --full"})
     assert not MODULE._ran_full_calculator({
         "command": "python3 decision_calculator.py --full", "workdir": "tools",
     })
     assert not MODULE._ran_full_calculator({
-        "command": f"cd {CALCULATOR.parent} && python3 ../decision_calculator.py --full",
+        "command": f"cd {TOOLS_SH} && python3 ../decision_calculator.py --full",
     })
     assert not MODULE._ran_full_calculator({
-        "command": f"cd {CALCULATOR.parent} python3 {CALCULATOR} --full",
+        "command": f"cd {TOOLS_SH} python3 {CALCULATOR_SH} --full",
     })
     # A hostile preamble fails closed before the calculator is even checked.
     hostile = f"rm -rf /tmp; echo ---; {calculator_command()}"
@@ -431,7 +436,7 @@ def test_observe_terminal_requires_successful_full_calculator_report(ctx):
     observe_skill_view(ctx)
 
     # Not the full calculator.
-    observe_calculator(ctx, args={"command": f"python3 {CALCULATOR}"})
+    observe_calculator(ctx, args={"command": f"python3 {CALCULATOR_SH}"})
     observe_calculator(ctx, args={"command": calculator_command(), "background": True})
     # Failing payloads.
     observe_calculator(ctx, result={"exit_code": 1, "output": REPORT_BODY})

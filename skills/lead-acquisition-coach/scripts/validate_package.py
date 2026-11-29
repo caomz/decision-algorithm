@@ -49,8 +49,11 @@ def main() -> int:
     raw = (ROOT / 'sources/course-notes.md').read_bytes()
     lines = raw.decode('utf-8-sig').splitlines()
     manifest = json.loads((ROOT / 'sources/source-manifest.json').read_text(encoding='utf-8'))
-    if (hashlib.sha256(raw).hexdigest() != manifest['sha256']
-        or len(raw) != manifest['bytes'] or len(lines) != manifest['lines']):
+    # The manifest describes the uploaded LF file; a Windows checkout may store
+    # CRLF (core.autocrlf), so hash and size the LF-normalized bytes instead.
+    canonical = raw.replace(b'\r\n', b'\n')
+    if (hashlib.sha256(canonical).hexdigest() != manifest['sha256']
+        or len(canonical) != manifest['bytes'] or len(lines) != manifest['lines']):
         errors.append('Source hash, bytes or lines changed')
     checks.append('Original source SHA-256, byte size and line count checked')
     index = (ROOT / 'references/06-source-map.md').read_text(encoding='utf-8')
