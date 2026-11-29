@@ -109,6 +109,13 @@ function readJson(file) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid job record");
   return value;
 }
+// The batch reserves receipt.json exclusively before it starts a shard, so a
+// 0-byte file only means the batch never finalized (it was cancelled or killed
+// before its envelope was written). Only written bytes count as a receipt.
+function receiptWritten(job) {
+  const file = path.join(job, "receipt.json");
+  return fs.existsSync(file) && fs.statSync(file).size > 0;
+}
 function canonicalJob(jobPath) {
   const job = path.resolve(jobPath);
   if (!fs.lstatSync(job).isDirectory()) throw new Error("job must be a directory, not a link");
@@ -425,7 +432,7 @@ function readExecution(job, requestDigest, request) {
     verifyShardArchive(job, request, receipt);
     archiveBinding = "completion_bound_plan_and_per_shard_records";
   } else {
-    if (fs.existsSync(path.join(job, "receipt.json")) || execution.outputs["receipt.json"] !== null) throw new Error("unexpected receipt");
+    if (receiptWritten(job) || execution.outputs["receipt.json"] !== null) throw new Error("unexpected receipt");
     if (completion.shard_plan !== null) throw new Error("completion claims a shard plan without a receipt");
   }
   const releasedPath = path.join(job, "slot-release.json");
@@ -492,30 +499,48 @@ function groupGone(child) {
   try { process.kill(-child.pid, 0); return false; }
   catch (error) { return error.code === "ESRCH" ? true : null; }
 }
+// System tools are resolved absolutely, never through PATH: the worker runs
+// with an allowlisted environment whose PATH holds only the Node directory, so
+// a bare "taskkill.exe" was never found (ENOENT) and the batch tree was never
+// signalled. Unresolvable means not signalled; there is no bare-name fallback.
+function systemTool(name) {
+  const file = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", name);
+  return fs.existsSync(file) ? file : null;
+}
+// Returns "" when the signal was delivered, otherwise the reason.
 function signalBatch(child, force) {
-  if (!child || !child.pid) return;
+  if (!child || !child.pid) return "no pid";
   if (process.platform === "win32") {
-    try { spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"],
-      { windowsHide: true, shell: false, timeout: 2000, stdio: "ignore" }); } catch {}
-    return;
+    const taskkill = systemTool("taskkill.exe");
+    if (!taskkill) return "taskkill.exe not found";
+    try {
+      const result = spawnSync(taskkill, ["/PID", String(child.pid), "/T", "/F"],
+        { windowsHide: true, shell: false, timeout: 2000, stdio: "ignore" });
+      if (result.error) return result.error.code || "error";
+      return result.status === 0 ? "" : `taskkill exit ${result.status}`;
+    } catch (error) { return error.code || "error"; }
   }
   // First let mmx-batch ask wrappers to clean their own detached CLI groups.
   // Escalate the owned batch group only if that cooperative path does not close.
   if (force) {
-    try { process.kill(-child.pid, "SIGKILL"); return; } catch {}
+    try { process.kill(-child.pid, "SIGKILL"); return ""; } catch (error) { if (error.code === "ESRCH") return ""; }
   }
-  try { child.kill(force ? "SIGKILL" : "SIGTERM"); } catch {}
+  try { child.kill(force ? "SIGKILL" : "SIGTERM"); return ""; } catch (error) { return error.code || "error"; }
 }
 async function stopBatch(child, closed) {
   if (!child) return;
-  signalBatch(child, false);
+  const undelivered = [signalBatch(child, false)];
   const deadline = Date.now() + CANCEL_GRACE_MS;
   while (Date.now() < deadline && (!closed() || groupGone(child) === false)) await pause(25);
   if (!closed() || groupGone(child) === false) {
-    signalBatch(child, true);
+    undelivered.push(signalBatch(child, true));
     const killDeadline = Date.now() + CANCEL_KILL_WAIT_MS;
     while (!closed() && Date.now() < killDeadline) await pause(25);
   }
+  // A batch that did not close after a signal that could not be delivered is
+  // diagnosable, never silent.
+  const failed = undelivered.filter(Boolean);
+  if (!closed() && failed.length) process.stderr.write(`batch tree signal not delivered: ${failed.join(", ")}\n`);
   if (!closed()) child.unref();
 }
 async function waitForJob(jobPath, waitMs = 1000) {
@@ -615,7 +640,9 @@ async function worker(jobPath) {
     for (const signal of ["SIGTERM", "SIGINT"]) process.removeListener(signal, requestCancel);
     process.removeListener("SIGHUP", ignoreHup);
   }
-  const receipt_exists = fs.existsSync(path.join(job, "receipt.json"));
+  // A reservation left by a batch that was cancelled or killed before its
+  // envelope was written is not a receipt: it must not be parsed as one.
+  const receipt_exists = receiptWritten(job);
   // The batch has closed its files. Commit both output bytes and their directory
   // entries (including per-shard archives) before publishing completion.
   for (const name of ["stdout.json", "stderr.log", ...(receipt_exists ? ["receipt.json"] : [])]) syncFile(path.join(job, name));

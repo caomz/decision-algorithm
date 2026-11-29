@@ -231,6 +231,27 @@ test("cancel while queued preserves the other owner and never starts the batch",
   assert.equal(fs.existsSync(path.join(job, "receipt.json")), false);
 });
 
+test("cancel after the batch started observes the batch exit and keeps the slot held", async () => {
+  const c = setup(); const slotRoot = path.join(c.dir, "slots");
+  const job = start(path.join(c.dir, "job"), [...c.options, "--fixture-delay-ms", "15000"]).job_dir;
+  await until(() => fs.existsSync(path.join(job, "receipt.json.shards/000.input/fixture-start.json")));
+  const batchPid = read(job, "started.json").batch_pid, fixturePid = fixtureEvent(job, "fixture-start").pid;
+  assert.equal(cancel(job).status, "cancel_requested");
+  const r = await finished(job);
+  assert.equal(r.execution.reason, "cancelled"); assert.equal(r.execution.batch_exit_observed, true);
+  assert.equal(r.execution.termination_confirmed, false); assert.equal(r.execution.slot_released, false);
+  // The receipt is whatever the batch wrote before it ended: a cancelled
+  // envelope, or nothing but the 0-byte file it reserves before a shard starts.
+  // The reservation is not a receipt; either outcome verifies.
+  assert.equal(r.execution.receipt_exists, fs.statSync(path.join(job, "receipt.json")).size > 0);
+  assert.equal(verify(job).integrity, "match");
+  // Only the two pids this job recorded are checked; neither survives.
+  const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  await until(() => !alive(batchPid) && !alive(fixturePid));
+  assert.equal(fs.existsSync(path.join(slotRoot, "mmx/slot-0")), true);
+  assert.equal(cli(["worker", job]).status, 2);
+});
+
 test("slot deadline leaves a terminal no-launch record without stealing a stale owner", async () => {
   const c = setup(); const owner = await require("../scripts/mmx-provider-slot.js").acquireMmxSlot({ root: path.join(c.dir, "slots") });
   const job = start(path.join(c.dir, "job"), [...c.options, "--slot-wait-ms", "10"]).job_dir;

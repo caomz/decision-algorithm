@@ -97,6 +97,14 @@ function writeOnce(file, bytes) {
   finally { fs.closeSync(fd); }
 }
 function limitSeconds(n) { return Number.isSafeInteger(n) && n >= 1 && n <= 86400; }
+// Windows system tools are resolved absolutely, never through PATH: under the
+// durable job this batch runs with an allowlisted PATH that holds only the Node
+// directory, so a bare "taskkill.exe" is never found. Unresolvable means not
+// signalled and there is no bare-name fallback.
+function systemTool(name) {
+  const file = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", name);
+  return fs.existsSync(file) ? file : null;
+}
 
 function createBatch({ side, args, shards, fixedArgs, configFiles, supervisorSeconds, parseReceipt }) {
   const concurrency = args.concurrency ?? 1;
@@ -265,13 +273,19 @@ function createBatch({ side, args, shards, fixedArgs, configFiles, supervisorSec
           if (rootExited && (!grouped || ownedGroup() === "absent")) return;
           forceAttempted = true;
           if (process.platform === "win32") {
-            try {
-              const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"],
-                { stdio: "ignore", shell: false, windowsHide: true });
-              killer.on("error", () => {});
-              const t = setTimeout(() => { try { killer.kill(); } catch {} }, 2000);
-              t.unref(); killer.on("exit", () => clearTimeout(t)); killer.unref();
-            } catch {}
+            // Resolved absolutely: under the durable job this batch runs with a
+            // PATH that holds only the Node directory, where a bare name is
+            // never found. The hard deadline below still bounds the attempt.
+            const taskkill = systemTool("taskkill.exe");
+            if (taskkill) {
+              try {
+                const killer = spawn(taskkill, ["/PID", String(child.pid), "/T", "/F"],
+                  { stdio: "ignore", shell: false, windowsHide: true });
+                killer.on("error", () => {});
+                const t = setTimeout(() => { try { killer.kill(); } catch {} }, 2000);
+                t.unref(); killer.on("exit", () => clearTimeout(t)); killer.unref();
+              } catch {}
+            }
           } else {
             try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} }
           }
