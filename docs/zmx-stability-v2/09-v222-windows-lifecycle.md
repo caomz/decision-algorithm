@@ -173,7 +173,17 @@ DURABLE_DEFAULT=DISABLED；REAL_BACKEND=DISABLED；REAL_PROVIDER=NOT_EVALUATED�
 | `skills/mmx/tests/mmx-chat.test.js` 树挂子孙检查 | 任意异常=已死 → 断言可能假通过 | 三态：ESRCH=已死，EPERM/EACCES=活着，其他错误直接失败 |
 | `skills/mmx/tests/batch-cleanup.test.js` `alive()` | 同上 → 幸存者可能从列表消失 | 同上 |
 
-验证：get-biji `lock.test.cjs` 11 = 10 过 / 1 跳（darwin）、`format.test.cjs` 10 过；`dedupe.test.cjs` 在本会话因无符号链接权限于装载期 EPERM 失败——**HEAD 上即如此**（改动暂存后复测同样失败），环境问题非回归。mmx 定点 60 = 55 / 0 / 5，全量 **191 = 174 / 0 / 17**。get-biji 不在任何 CI 工作流里，测试只在本机跑。`teardown.js`（三个测试 support 目录共享）仍是 EPERM→活着、其他→不判活的旧形状：其失败方向是"少报一次清理失败"，不属本轮 4 处，未动。
+验证：get-biji `lock.test.cjs` 11 = 10 过 / 1 跳（darwin）、`format.test.cjs` 10 过；`dedupe.test.cjs` 在本会话因无符号链接权限于装载期 EPERM 失败——**HEAD 上即如此**（改动暂存后复测同样失败），环境问题非回归（同日稍后修复，见下节）。mmx 定点 60 = 55 / 0 / 5，全量 **191 = 174 / 0 / 17**。get-biji 不在任何 CI 工作流里，测试只在本机跑。`teardown.js`（三个测试 support 目录共享）仍是 EPERM→活着、其他→不判活的旧形状：其失败方向是"少报一次清理失败"，不属本轮 4 处，未动。
+
+### get-biji `dedupe.test.cjs` 的装载期 EPERM（2026-11-30 追加）
+
+- 原因：测试在装载期无保护地创建**文件符号链接**，本会话没有该特权 → `EPERM` → 整文件 `not ok 1`，6 个用例全部无法执行。
+- 修复（`56516be`）：能建文件符号链接的宿主照旧使用；Windows 上被拒（EPERM/EACCES）时改用**目录 junction**指向笔记根之外、内含第三个 `n1` 笔记的目录——`lstatSync().isSymbolicLink()` 对 junction 同样为 `true`，走的是 `dedupe.js` 里同一行守卫。两者都建不了时该断言按原因自跳过（skip 不是通过），其余断言照常执行。测试结束移除自己的临时根。
+- 变异核对：在副本里删掉 `dedupe.js` 的符号链接守卫后，junction 版断言 `not ok 4`（6 过 / 1 败）——替身确实能发现守卫被移除。
+- 结果：本机 `dedupe.test.cjs` **7 = 7 过 / 0 败 / 0 跳**（诊断行 `# dedupe link fixture: junction`）；get-biji 全部 node 测试 28 = 27 过 / 0 败 / 1 跳（darwin）；Python 回归 1 过。
+- 过程中的首次失败：改完后首轮是 6 过 / 1 跳——`{ skip: linkSkip }` 初值 `null`，而 node:test 把除 `false` 以外的任何 skip 值都当作跳过；初值改 `false` 后 7/7。已记入证据与本机归档。
+- 平台事实：Windows 上目录 junction 不需要特权；`lstatSync()` 把它报告为符号链接（`isDirectory`/`isFile` 均为 false）。
+- 订正：记录本节的证据 JSON 先于本文落地（`b17dcd5` 的提交说明称同时更新了本文，实际未更新，系当时一次文本替换未命中）；本文随后补上。
 
 ### 状态（不变）
 
