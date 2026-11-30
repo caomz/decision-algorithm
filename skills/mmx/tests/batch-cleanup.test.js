@@ -59,7 +59,17 @@ else {
 }
 `);
 const posix = { skip: process.platform === "win32" && "POSIX process-group fixture; native Windows lifecycle remains gated" };
-const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; } };
+// Only ESRCH proves a recorded pid is gone. EPERM/EACCES mean it exists but
+// cannot be signalled, so it stays on the survivor list; any other result is
+// an error and never reads as gone (a survivor must not vanish from this list).
+const alive = pid => {
+  try { process.kill(pid, 0); return true; }
+  catch (error) {
+    if (error.code === "ESRCH") return false;
+    if (error.code === "EPERM" || error.code === "EACCES") return true;
+    throw new Error(`pid ${pid}: existence unknown (${error.code})`);
+  }
+};
 const pidOf = tag => fs.existsSync(path.join(pidDir, tag + ".pid")) ? Number(fs.readFileSync(path.join(pidDir, tag + ".pid"), "utf8")) : null;
 const launched = tag => fs.existsSync(path.join(pidDir, tag + ".launched"));
 

@@ -116,3 +116,33 @@ test('a crashed holder releases the lock for the next process', () => {
     const release = acquireLock({stateDir: dir, lockName: 'sync.lock', platform: 'win32'});
     release();
 });
+
+test('pidAlive only treats a provably gone pid as dead', () => {
+    assert.equal(pidAlive(process.pid), true, 'this process is alive');
+    for (const bad of [0, -1, 1.5, NaN, '12', null, undefined]) {
+        assert.equal(pidAlive(bad), false, `invalid pid ${JSON.stringify(bad)}`);
+    }
+    const child = spawnSync(process.execPath, ['-e', 'process.exit(0)'], {encoding: 'utf8'});
+    // spawnSync waited for the exit and released the handle, so the recorded
+    // pid answers kill(pid, 0) with ESRCH on every platform.
+    assert.equal(pidAlive(child.pid), false, 'a reaped child is gone');
+});
+
+test('pidAlive keeps refusals and undecidable results alive', () => {
+    const original = process.kill;
+    const refused = code => () => { throw Object.assign(new Error(code), {code}); };
+    try {
+        process.kill = refused('EPERM');
+        assert.equal(pidAlive(123), true, 'EPERM means alive but not signallable');
+        process.kill = refused('EACCES');
+        assert.equal(pidAlive(123), true, 'access denied means alive');
+        process.kill = refused('EINVAL');
+        assert.equal(pidAlive(123), true, 'an undecidable error must not read as dead');
+        process.kill = () => { throw new Error('no errno code'); };
+        assert.equal(pidAlive(123), true, 'a thrown non-errno error must not read as dead');
+        process.kill = refused('ESRCH');
+        assert.equal(pidAlive(123), false, 'only ESRCH reads as gone');
+    } finally {
+        process.kill = original;
+    }
+});

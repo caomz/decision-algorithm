@@ -271,10 +271,14 @@ const DIR_MAGIC = 'mcode-verify.v1';
 const MARKER = 'run.json';
 const STALE_MS = 24 * 3600 * 1000;   // PID 判定不可靠（Windows PID 回收 / EPERM）时的兜底
 
+// 只有 ESRCH 证明 PID 已不存在（被回收的子进程对 kill(pid,0) 答 ESRCH；受保护
+// 进程答 EPERM）。EPERM/EACCES 表示存在但不可发信号；其余错误不可判定。除 ESRCH
+// 外一律按「活着」处理：该判定决定是否回收可能仍被活实例持有的密钥目录，必须
+// 失败保守；不可判定 / 被拒 / PID 被复用的情况交给 STALE_MS 窗口兜底回收。
 function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; }
-  catch (e) { return e && e.code === 'EPERM'; }
+  catch (e) { return !e || e.code !== 'ESRCH'; }
 }
 
 // Windows 上目录 junction / mount point 的 lstat().isSymbolicLink() 仍为 false。

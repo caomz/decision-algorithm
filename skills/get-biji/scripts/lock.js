@@ -41,7 +41,10 @@ function selectBackend(platform = process.platform) {
 }
 
 /**
- * 进程是否还活着。EPERM 表示活着但不属于当前用户，同样算活着。
+ * 进程是否还活着。只有 ESRCH 证明 PID 已不存在（被回收的子进程对 kill(pid,0) 答
+ * ESRCH）；EPERM/EACCES 表示存在但不可发信号；其余错误不可判定。除 ESRCH 外一律
+ * 按活着处理：该判定决定是否接管他人的锁文件，宁可保守等待 LIVE_TOO_OLD_MS 兜
+ * 底，也不能把活着或不可判定的持有者当成已死。
  */
 function pidAlive(pid) {
     if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -49,7 +52,7 @@ function pidAlive(pid) {
         process.kill(pid, 0);
         return true;
     } catch (err) {
-        return err.code === 'EPERM';
+        return !err || err.code !== 'ESRCH';
     }
 }
 

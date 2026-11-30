@@ -385,9 +385,17 @@ test("a timed-out subprocess tree does not survive the wrapper", async () => {
   // If a later assertion fails, teardown still proves and stops the descendant.
   track({ pid, marker: "mmx-chat-contract-tree-hang" });
   await new Promise((resolve) => setTimeout(resolve, 100));
-  let alive = true;
-  try { process.kill(pid, 0); } catch { alive = false; }
-  assert.equal(alive, false, `descendant process ${pid} survived timeout`);
+  // Only ESRCH proves the recorded pid is gone: a refusal (EPERM/EACCES)
+  // means alive but unsignallable, and an unknown result must not read as
+  // dead. Anything else fails this test instead of passing it.
+  let state;
+  try { process.kill(pid, 0); state = "alive"; }
+  catch (error) {
+    if (error.code === "ESRCH") state = "gone";
+    else if (error.code === "EPERM" || error.code === "EACCES") state = "alive";
+    else throw new Error(`pid ${pid}: existence unknown (${error.code})`);
+  }
+  assert.equal(state, "gone", `descendant process ${pid} survived timeout (${state})`);
 });
 
 test("missing CLI and argument failures remain structured", () => {
