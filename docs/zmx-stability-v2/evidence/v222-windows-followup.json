@@ -1,0 +1,448 @@
+{
+  "format": 1,
+  "round": "V2.2.2 Windows follow-ups of PR #42 (2026-11-30)",
+  "purpose": "Scope narrowed by the owner to the Windows computer: the Windows-specific items left open by v222-final-closeout.json are fixed here. macOS is out of scope and stays NOT_EVALUATED without further work.",
+  "sha": {
+    "start": "87b5328b2fb3e7f836e84f3bdbb1a963b38973ff",
+    "commits": [
+      {
+        "sha": "be7f2097a491838b6d364439183b3ce3f8bae224",
+        "subject": "test(zcode): release the parallelism probes from the test and retry marker writes (V2.2.2 W3 follow-up)"
+      },
+      {
+        "sha": "1def96d7e0884320d0e09ca0c69b08a852b9e6e1",
+        "subject": "fix(zmx): resolve taskkill.exe absolutely in the zcode helper and both chat wrappers"
+      }
+    ],
+    "note": "the acceptance runs below executed on a working tree whose eight changed files are byte-identical to the committed tree (hashes compared after the commits); the commit that adds this record changes documentation only"
+  },
+  "environment": {
+    "host": "the Windows 11 host of v222-final-closeout.json; Node v22.23.4; Python 3.12.10; core.autocrlf=true",
+    "isolation": "launcher mirrors the CI env -i whitelist; official offline entry per suite",
+    "session_difference": "file symbolic links could not be created in this session (EPERM): three cross-review symlink tests that passed on 2026-11-29 skipped themselves (reported as environment-dependent skips, not as a regression)"
+  },
+  "w3_evidence": {
+    "method": "probes/w3-parallelism-probe.js takes the fake wrapper verbatim from the pinned test file and runs the 4-shard CONC_PROBE scenario with concurrency 2, keeping every START/END timeline. Synthetic load = N busy-loop Node processes on 16 logical processors.",
+    "before_fix": [
+      {
+        "file": "06-w3/w3-before-unloaded6-loaded24x6.json",
+        "wrapper_sha256": "ec008b6d802539e32190c15e298ce43a11adff747d1fad0c9e2b1bb6f5952ae7",
+        "summary": {
+          "unloaded": {
+            "runs": 6,
+            "peak2": 6,
+            "peak_other": 0,
+            "max_start_gap_ms": 819,
+            "min_overlap_ms": 231,
+            "max_elapsed_ms": 2933
+          },
+          "loaded-24": {
+            "runs": 6,
+            "peak2": 6,
+            "peak_other": 0,
+            "max_start_gap_ms": 3506,
+            "min_overlap_ms": 256,
+            "max_elapsed_ms": 10153
+          }
+        },
+        "anomalous_runs": []
+      },
+      {
+        "file": "06-w3/w3-before-unloaded12-loaded32x12.json",
+        "wrapper_sha256": "ec008b6d802539e32190c15e298ce43a11adff747d1fad0c9e2b1bb6f5952ae7",
+        "summary": {
+          "unloaded": {
+            "runs": 12,
+            "peak2": 12,
+            "peak_other": 0,
+            "max_start_gap_ms": 905,
+            "min_overlap_ms": 218,
+            "max_elapsed_ms": 5025
+          },
+          "loaded-32": {
+            "runs": 12,
+            "peak2": 11,
+            "peak_other": 1,
+            "max_start_gap_ms": 3337,
+            "min_overlap_ms": 64,
+            "max_elapsed_ms": 10995
+          }
+        },
+        "anomalous_runs": [
+          {
+            "phase": "loaded-32",
+            "round": 18,
+            "peak": 1,
+            "start_gaps_ms": [
+              2933,
+              2036,
+              555
+            ],
+            "shard_statuses": [
+              "ok",
+              "ok",
+              "ok",
+              "ok"
+            ],
+            "timeline": "START@0:37092 END@2284:37092 START@2933:36284 END@3193:36284 START@4969:39016 END@5234:39016 START@5524:37788 END@5780:37788"
+          }
+        ]
+      }
+    ],
+    "reproduced": {
+      "phase": "loaded-32",
+      "round": 18,
+      "peak": 1,
+      "first_pair_start_gap_ms": 2933,
+      "barrier_ms": 2000,
+      "timeline": "START@0 END@2284 | START@2933 END@3193 | START@4969 END@5234 | START@5524 END@5780",
+      "reading": "the first probe gave up its 2000 ms barrier before the second wrapper started (2933 ms apart); later probes never waited because the barrier counted START lines globally; every pair missed"
+    },
+    "after_rendezvous_before_retry": [
+      {
+        "file": "06-w3/w3-after-unloaded12-loaded32x12.json",
+        "wrapper_sha256": "63a474fc0cee0823f7547cb64a49409c88880d360928ae74eae7a23c4fa2c072",
+        "summary": {
+          "unloaded": {
+            "runs": 12,
+            "peak2": 12,
+            "peak_other": 0,
+            "max_start_gap_ms": 2511,
+            "min_overlap_ms": 256,
+            "max_elapsed_ms": 4353
+          },
+          "loaded-32": {
+            "runs": 12,
+            "peak2": 11,
+            "peak_other": 1,
+            "max_start_gap_ms": 4120,
+            "min_overlap_ms": 257,
+            "max_elapsed_ms": 23919
+          }
+        },
+        "anomalous_runs": [
+          {
+            "phase": "loaded-32",
+            "round": 13,
+            "peak": 1,
+            "start_gaps_ms": [],
+            "shard_statuses": [
+              "child_error",
+              "ok",
+              "not_started",
+              "not_started"
+            ],
+            "timeline": "START@0:33628 RELEASED@15109:33628 END@20397:33628"
+          }
+        ]
+      },
+      {
+        "file": "06-w3/w3-after2-unloaded12-loaded32x12.json",
+        "wrapper_sha256": "63a474fc0cee0823f7547cb64a49409c88880d360928ae74eae7a23c4fa2c072",
+        "summary": {
+          "unloaded": {
+            "runs": 12,
+            "peak2": 12,
+            "peak_other": 0,
+            "max_start_gap_ms": 2524,
+            "min_overlap_ms": 255,
+            "max_elapsed_ms": 5376
+          },
+          "loaded-32": {
+            "runs": 12,
+            "peak2": 11,
+            "peak_other": 1,
+            "max_start_gap_ms": 2788,
+            "min_overlap_ms": 257,
+            "max_elapsed_ms": 21522
+          }
+        },
+        "anomalous_runs": [
+          {
+            "phase": "loaded-32",
+            "round": 23,
+            "peak": 1,
+            "start_gaps_ms": [],
+            "shard_statuses": [
+              "child_error",
+              "ok",
+              "not_started",
+              "not_started"
+            ],
+            "shard_errors": [
+              "wrapper produced no stdout envelope",
+              null,
+              null,
+              null
+            ],
+            "timeline": "START@0:31696 RELEASED@15009:31696 END@20292:31696"
+          }
+        ]
+      }
+    ],
+    "second_defect": "in each of the two samples one run had a crashed first wrapper (child_error: wrapper produced no stdout envelope). Direct experiment (40 iterations x 2 concurrent wrappers under 32 busy processes): 1 in 80 launches failed with EPERM on appendFileSync of the START marker while the sibling created the shared log. The previous fixture had the same unguarded writes.",
+    "after_fix": [
+      {
+        "file": "06-w3/w3-after-retry-unloaded12-loaded32x12.json",
+        "wrapper_sha256": "f3d2affe903042f622f22d2505929304d6b62f5bdfcd43bd2b6edff79fda1658",
+        "summary": {
+          "unloaded": {
+            "runs": 12,
+            "peak2": 12,
+            "peak_other": 0,
+            "max_start_gap_ms": 787,
+            "min_overlap_ms": 257,
+            "max_elapsed_ms": 5278
+          },
+          "loaded-32": {
+            "runs": 12,
+            "peak2": 12,
+            "peak_other": 0,
+            "max_start_gap_ms": 11856,
+            "min_overlap_ms": 254,
+            "max_elapsed_ms": 16734
+          }
+        },
+        "anomalous_runs": []
+      },
+      {
+        "file": "06-w3/w3-after-retry-b-unloaded24-loaded32x24.json",
+        "wrapper_sha256": "f3d2affe903042f622f22d2505929304d6b62f5bdfcd43bd2b6edff79fda1658",
+        "summary": {
+          "unloaded": {
+            "runs": 24,
+            "peak2": 24,
+            "peak_other": 0,
+            "max_start_gap_ms": 3110,
+            "min_overlap_ms": 254,
+            "max_elapsed_ms": 5414
+          },
+          "loaded-32": {
+            "runs": 24,
+            "peak2": 24,
+            "peak_other": 0,
+            "max_start_gap_ms": 2920,
+            "min_overlap_ms": 256,
+            "max_elapsed_ms": 6553
+          }
+        },
+        "anomalous_runs": []
+      }
+    ],
+    "conclusion": "72/72 runs peak = 2 after the fix, minimum overlap 254-257 ms with START gaps up to 11856 ms. The 2026-11-29 first failure kept no timeline, so its attribution stays inferred; the mechanism is now demonstrated to be sufficient."
+  },
+  "acceptance": {
+    "order": "sequential",
+    "runs": [
+      {
+        "step": "targeted",
+        "name": "zcode batch + chat (after the fixes)",
+        "command": "node skills/zcode/tests/support/offline-test.js skills/zcode/tests/zcode-batch.test.js skills/zcode/tests/zcode-chat.test.js",
+        "started_at": "2026-11-30T02:04:29.032Z",
+        "ended_at": "2026-11-30T02:05:22.167Z",
+        "elapsed_ms": 53128,
+        "exit_code": 0,
+        "tests": 98,
+        "pass": 92,
+        "fail": 0,
+        "skipped": 6,
+        "cancelled": 0,
+        "log": {
+          "file": "07-windows-followup/t2-zcode-targeted.log",
+          "sha256_lf": "f923354ce149872d0bf0251bf8170f05022b00a25bddf66ab68f05be7657fc67",
+          "lines": 598
+        }
+      },
+      {
+        "step": "targeted",
+        "name": "mmx chat wrapper",
+        "command": "node skills/mmx/tests/support/offline-test.js skills/mmx/tests/mmx-chat.test.js",
+        "started_at": "2026-11-30T02:19:32.527Z",
+        "ended_at": "2026-11-30T02:20:55.726Z",
+        "elapsed_ms": 83192,
+        "exit_code": 0,
+        "tests": 51,
+        "pass": 51,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "log": {
+          "file": "07-windows-followup/t3-mmx-chat.log",
+          "sha256_lf": "c56cd25e6e73c588d8290bed9b62c3b5c3454bf7e3b37ec3d45032d2d204edfc",
+          "lines": 316
+        }
+      },
+      {
+        "step": "targeted",
+        "name": "cross-skill source guard",
+        "command": "node skills/zcode-mmx-review/tests/support/offline-test.js skills/zcode-mmx-review/tests/system-tool-resolution.test.js",
+        "started_at": "2026-11-30T02:20:57.244Z",
+        "ended_at": "2026-11-30T02:20:57.615Z",
+        "elapsed_ms": 367,
+        "exit_code": 0,
+        "tests": 2,
+        "pass": 2,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "log": {
+          "file": "07-windows-followup/t4-cross-guard.log",
+          "sha256_lf": "12e36006130bb967860d7ce3bfa8a6a7a7af278ea9f77dbf8032194202d2eb6f",
+          "lines": 22
+        }
+      },
+      {
+        "step": "full",
+        "name": "skills/zcode",
+        "command": "node skills/zcode/tests/support/offline-test.js skills/zcode/tests/**/*.test.js",
+        "started_at": "2026-11-30T02:21:23.794Z",
+        "ended_at": "2026-11-30T02:22:16.886Z",
+        "elapsed_ms": 53084,
+        "exit_code": 0,
+        "tests": 106,
+        "pass": 100,
+        "fail": 0,
+        "skipped": 6,
+        "cancelled": 0,
+        "log": {
+          "file": "07-windows-followup/f1-zcode-full.log",
+          "sha256_lf": "310263c55f2d7c197242af37118757870236472134f6a059859ee0d431fdd1a4",
+          "lines": 646
+        }
+      },
+      {
+        "step": "full",
+        "name": "skills/mmx",
+        "command": "node skills/mmx/tests/support/offline-test.js skills/mmx/tests/**/*.test.js",
+        "started_at": "2026-11-30T02:22:20.401Z",
+        "ended_at": "2026-11-30T02:23:31.467Z",
+        "elapsed_ms": 71060,
+        "exit_code": 0,
+        "tests": 190,
+        "pass": 173,
+        "fail": 0,
+        "skipped": 17,
+        "cancelled": 0,
+        "log": {
+          "file": "07-windows-followup/f2-mmx-full.log",
+          "sha256_lf": "2c2e435bcf10418f87419cf90c20211a816a852b0cdeaef7edaef54aac469f26",
+          "lines": 1158
+        }
+      },
+      {
+        "step": "full",
+        "name": "skills/zcode-mmx-review",
+        "command": "node skills/zcode-mmx-review/tests/support/offline-test.js skills/zcode-mmx-review/tests/**/*.test.js",
+        "started_at": "2026-11-30T02:23:32.877Z",
+        "ended_at": "2026-11-30T02:24:39.114Z",
+        "elapsed_ms": 66229,
+        "exit_code": 0,
+        "tests": 284,
+        "pass": 274,
+        "fail": 0,
+        "skipped": 10,
+        "cancelled": 0,
+        "log": {
+          "file": "07-windows-followup/f3-cross-full.log",
+          "sha256_lf": "358b5655ee2ec73783b0a2d166c146d923a022e3e41cba0aba542af225565baa",
+          "lines": 1915
+        },
+        "skips": [
+          "the single user message equals P byte for byte (small P) # POSIX fake CLI fixture is not an npm .cmd shim; Windows npm-shim behavior is exercised in mmx-chat.test.js",
+          "the single user message equals P byte for byte (P of 24577 bytes) # POSIX fake CLI fixture is not an npm .cmd shim; Windows npm-shim behavior is exercised in mmx-chat.test.js",
+          "the wrapper keeps prompt content out of argv # POSIX fake CLI fixture is not an npm .cmd shim; Windows npm-shim behavior is exercised in mmx-chat.test.js",
+          "V2.2.1 S0: a missing, unbound or unusable fake CLI never falls through to a same-name launcher # POSIX executable bit; Windows resolves launchers without X_OK",
+          "V2.2.1 S0: a bound fixture CLI is the only launcher a fixture-mode wrapper starts # covered by the zcode suite through --cli-path",
+          "SIGTERM mid-run cancels but preserves the bound FAIL # POSIX signal semantics; Windows process-tree cancellation requires separate native tests",
+          "second signals and entry hardening (fix2) # POSIX double-signal and pgrep semantics are not available on Windows",
+          "a symlinked record-manifest.json fails integrity # file symbolic links cannot be created on this host",
+          "cancellation state machine # POSIX self-signal semantics; Windows cancellation requires native tests",
+          "a record-manifest symlink pointing inside the run directory is corrupt (M12b) # file symbolic links cannot be created on this host",
+          "a symlinked scenarios.json refuses to start with zero launches (M33) # file symbolic links cannot be created on this host",
+          "abrupt process-group death after primary delivery leaves complete intent and primary evidence # POSIX process-group SIGKILL; native Windows lifecycle remains gated"
+        ]
+      },
+      {
+        "step": "doctor",
+        "name": "offline doctor",
+        "command": "C:/Users/AI/.workbuddy/binaries/node/versions/22.23.4-6/node.exe skills/zcode-mmx-review/scripts/review-run.js doctor --offline --json",
+        "exit_code": 0,
+        "result": {
+          "status": "ok",
+          "mode": "offline",
+          "platform": "win32",
+          "checks_ok": "19/19",
+          "real_api": "not_called",
+          "manifest_version": "1.5.1"
+        }
+      },
+      {
+        "step": "pin",
+        "name": "release pin consistency (independent re-hash)",
+        "manifest_version": "1.5.1",
+        "files": 19,
+        "lf_match": 19,
+        "mismatches": []
+      }
+    ],
+    "python": "not run this round: no Python file changed",
+    "first_failures_during_acceptance": 0,
+    "log_hygiene": "TAP logs only; whitelisted environment; no host key, token, secret or proxy value appears in the logs"
+  },
+  "development_first_failures": [
+    {
+      "id": "F-D5",
+      "kind": "probe defect",
+      "detail": "first W3 probe run invalid: the template literal was copied raw, so the wrapper emitted a literal backslash-n (child_error). Fixed by evaluating the template literal; the run is not evidence."
+    },
+    {
+      "id": "F-D6",
+      "kind": "test defect + platform fact",
+      "detail": "two new zcode tests failed on their first run (t1-zcode-targeted.log, exit 1, 91 pass / 2 fail / 6 skip): a chat-mode shard cannot reach gate PASS (fixed: review mode); and a batch process refuses to start when %SystemRoot% is not the real Windows directory (Node aborts in ncrypto::CSPRNG at start-up), so an unresolvable taskkill cannot be staged natively for a batch: the test was withdrawn and the fact recorded."
+    },
+    {
+      "id": "W3-retry",
+      "kind": "test fixture defect (Windows)",
+      "detail": "after the rendezvous change, 1 run per sample had peak 1 because a probe crashed on EPERM while appending its START marker; fixed with a bounded retry; 72/72 afterwards."
+    }
+  ],
+  "platform_facts": [
+    "Node v22.23.4 on Windows aborts at start-up (Assertion failed: ncrypto::CSPRNG(nullptr, 0)) when %SystemRoot% does not name the real Windows directory. Below-SystemRoot tool resolution therefore never sees a missing taskkill.exe on a healthy host, and that branch cannot be simulated for a child process by faking SystemRoot.",
+    "Appending to a log file that a sibling process is creating can fail with EPERM for a moment on Windows (1 in 80 concurrent launches under load)."
+  ],
+  "review_items": [
+    {
+      "item": "bare-name taskkill in the zcode batch helper",
+      "status": "FIXED (commit 1def96d)",
+      "where": "skills/zcode/scripts/batch-safety.js systemTool(), escalation"
+    },
+    {
+      "item": "bare-name taskkill in both chat wrappers",
+      "status": "FIXED (commit 1def96d)",
+      "where": "skills/zcode/scripts/zcode-chat.js terminateTree(), skills/mmx/scripts/mmx-chat.js terminateChildTree()"
+    },
+    {
+      "item": "cross-skill guard against bare-name system tools",
+      "status": "ADDED",
+      "where": "skills/zcode-mmx-review/tests/system-tool-resolution.test.js"
+    },
+    {
+      "item": "W3 lower bound sensitive to launch drift",
+      "status": "FIXED (commit be7f209)",
+      "where": "skills/zcode/tests/zcode-batch.test.js: probes released by the test, pair-aware hold, marker retry"
+    },
+    {
+      "item": "W3 first failure of 2026-11-29",
+      "status": "mechanism reproduced; attribution still inferred (no timeline was kept)"
+    },
+    {
+      "item": "PID-existence probes in mcode-verify.js, mmx-chat.test.js, batch-cleanup.test.js, get-biji lock.js",
+      "status": "NOT_FIXED: cross-platform test/diagnostic code, not Windows-specific; kept as follow-ups"
+    },
+    {
+      "item": "macOS",
+      "status": "out of scope per the owner; NOT_EVALUATED"
+    }
+  ],
+  "gates": "DURABLE_DEFAULT=DISABLED; REAL_BACKEND=DISABLED; REAL_PROVIDER=NOT_EVALUATED; concurrency 1; automatic retries 0; MMX 600/630/650 s unchanged; zcode manifest version 1.5.1 unchanged (digests re-pinned)"
+}

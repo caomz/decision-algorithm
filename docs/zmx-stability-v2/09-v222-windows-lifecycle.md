@@ -28,7 +28,7 @@ Windows 11 原生环境（无 WSL）对 V2.2.1 做一次全量离线验收：三
 ### W3（P2）并行度用例 `peak === 2` 对调度停顿敏感
 
 - 反例：第 1 轮 ZCode `not ok 31 actual parallelism never exceeds --concurrency`（`peak concurrency was 1, expected exactly 2`，用例 3510 ms；该窗口主机 CPU 均值 64 %、峰值 93 %，来自无关后台进程）；第 2 轮 1027 ms 通过；定点复现空载 5/5、12 核合成负载 5/5 通过。未复现；不归因 Defender。
-- 根因（订正：未确认假说）：代码里可见的敏感点是 CONC_PROBE wrapper 只保持 250 ms，两个兄弟 wrapper 的启动偏差超过 250 ms 就不重叠；测试名是上界（never exceeds），断言同时要求下界（reaches 2），下界对调度敏感。该窗口的主机 CPU 数据只是相关性，首次失败没有保留 START/END 时间线，**首次失败的根因尚未确认**；"瞬时主机负载"是假说，不是结论。
+- 根因（订正：未确认假说）：代码里可见的敏感点是 CONC_PROBE wrapper 只保持 250 ms，两个兄弟 wrapper 的启动偏差超过 250 ms 就不重叠；测试名是上界（never exceeds），断言同时要求下界（reaches 2），下界对调度敏感。该窗口的主机 CPU 数据只是相关性，首次失败没有保留 START/END 时间线，**首次失败的根因尚未确认**；"瞬时主机负载"是假说，不是结论。（2026-11-30 更新：该机制已在本机合成负载下带时间线复现并修复，见文末"Windows 遗留项收尾"；对 11-29 当次失败的归因仍是推断。）
 - 修复：`skills/zcode/tests/zcode-batch.test.js`：每个 probe 先等待第 2 条 START（有界 2 s）再保持 250 ms；上界断言不变。`.zcode-release.json` 经 `repin-release.js` 重钉（仅 `tests/zcode-batch.test.js` 一行摘要变化）。
 - 修复后：6/6 通过（空载 1.1–1.5 s，负载 1.6–2.3 s）。
 
@@ -116,12 +116,51 @@ DURABLE_DEFAULT=DISABLED；REAL_BACKEND=DISABLED；REAL_PROVIDER=NOT_EVALUATED�
 
 验收运行本身零失败。开发期新增用例的首次失败（共 4 组，均为测试/探针自身缺陷）保留在证据记录与本机归档 `01-targeted/FAILURES.md`，其中一次流程失误如实记录：一个仓库外探针首轮漏声明离线 fixture 契约，batch 走到生产 wrapper，`mmx-chat.js` 在仅含 Node 目录的 PATH 下找不到 launcher，返回 `cli_missing`——零 CLI 启动、零供应方请求。
 
-### 独立待办（本轮评估，未修改）
+### 独立待办（2026-11-29 晚评估时的状态；Windows 项已于 2026-11-30 处理，见下节）
 
-- `skills/zcode/scripts/batch-safety.js:283` 仍以裸名 `spawn("taskkill.exe")`，是 R2 所在 helper 的同源副本（W1 当时只改了 mmx 一份）。经 review-run 运行 zcode batch 时继承宿主 PATH，今天可用；但在与 durable job 相同的白名单 PATH 下会 ENOENT。修复需同步两份 helper 并重钉 `.zcode-release.json`，单独立项。
-- `skills/zcode/scripts/zcode-chat.js:268`、`skills/mmx/scripts/mmx-chat.js:200`：同类裸名 taskkill。
-- PID 存在性探测把任意异常当作"不存在"的同源写法：`skills/mmx/scripts/mcode-verify.js:276`、`skills/mmx/tests/mmx-chat.test.js:389`、`skills/mmx/tests/batch-cleanup.test.js:62`、`skills/get-biji/scripts/lock.js:49`。`skills/zcode/scripts/zcode-run.js:20` 的写法（非 ESRCH 返回 `null`）是正确范式。
+- `skills/zcode/scripts/batch-safety.js:283` 仍以裸名 `spawn("taskkill.exe")`，是 R2 所在 helper 的同源副本（W1 当时只改了 mmx 一份）。经 review-run 运行 zcode batch 时继承宿主 PATH，今天可用；但在与 durable job 相同的白名单 PATH 下会 ENOENT。修复需同步两份 helper 并重钉 `.zcode-release.json`，单独立项。**→ 已修复（`1def96d`）。**
+- `skills/zcode/scripts/zcode-chat.js:268`、`skills/mmx/scripts/mmx-chat.js:200`：同类裸名 taskkill。**→ 已修复（`1def96d`）。**
+- PID 存在性探测把任意异常当作"不存在"的同源写法：`skills/mmx/scripts/mcode-verify.js:276`、`skills/mmx/tests/mmx-chat.test.js:389`、`skills/mmx/tests/batch-cleanup.test.js:62`、`skills/get-biji/scripts/lock.js:49`。`skills/zcode/scripts/zcode-run.js:20` 的写法（非 ESRCH 返回 `null`）是正确范式。（跨平台的测试/诊断代码，不属 Windows 专属，仍未改。）
 - `validate_package.py` 对无法解码的原稿是未捕获异常退出（exit 1），方向正确但不是结构化的 FAIL 行。
+
+## Windows 遗留项收尾（2026-11-30，起点 `87b5328`）
+
+范围按负责人口径收窄为 Windows 电脑：macOS 不再投入工作，保持 NOT_EVALUATED。证据明细见 `evidence/v222-windows-followup.json`。
+
+### 修复
+
+| 项 | 位置 | 内容 |
+| --- | --- | --- |
+| zcode 同源 helper | `skills/zcode/scripts/batch-safety.js` | 升级分支与 mmx 副本重新一致：`systemTool()` 按 `SystemRoot\System32` 绝对路径解析 `taskkill.exe`，无裸名回退；`supervisor_force_outcome` 如实报告解析结果 / 自身退出码 / 超时 / 组信号与子进程 kill 结果。`forceAttempted` 仍只是尝试，`supervisor_tree_cleanup` 保持 `UNKNOWN`，8 s 硬截止不变。 |
+| 两个 chat wrapper | `zcode-chat.js terminateTree()`、`mmx-chat.js terminateChildTree()` | 同样绝对路径解析；解析不到则不发信号（zcode）或走仅根进程的回退（mmx），都不回退裸名，也都不宣称清理。 |
+| 源码守卫 | `skills/zcode-mmx-review/tests/system-tool-resolution.test.js` | 扫描三个 Skill 的全部生产脚本：不得以裸名启动 `taskkill` / `powershell`；各解析器形状一致。 |
+| W3 并行度用例 | `skills/zcode/tests/zcode-batch.test.js` | 探针改为**由测试进程放行**：测试观察到 2 个 START 后写放行文件（上限 30 s），探针再等到同伴有 RELEASED 且未 END（上限 5 s）才保持 250 ms。`peak === 2`、四探针 START/END 配对与带时间线的失败信息均不变。标记写入遇 `EPERM/EBUSY/EACCES` 有界重试。 |
+| 重钉 | `.zcode-release.json` | 4 个摘要更新，版本仍为 1.5.1（与本仓此前对 `zcode-chat.js` 的修复一致，未做版本发布）。 |
+
+### W3 的证据（改测试前后各带时间线）
+
+- **修复前**（当前钉住的旧逻辑，合成负载 = 32 个忙循环进程 / 16 逻辑核）：12 轮负载中 **1 轮复现 `peak = 1`**——首轮对 START 间隔 **2933 ms**，超过 2000 ms 屏障，时间线
+  `START@0 END@2284 | START@2933 END@3193 | START@4969 END@5234 | START@5524 END@5780`，每一对都错开。另两组采样里第二对的启动间隔已达 1759 ms。这证实"启动偏差超过有界屏障"足以造成 11-29 的现象；当次失败没有时间线，归因仍是推断。
+- **第二个独立缺陷**：只改会合屏障后，两次采样各有 1 轮 `peak = 1`，原因是**第一个 wrapper 崩溃**（`child_error`）。直接实验（40 轮 × 2 个并发 wrapper）捕获 1/80：`EPERM: operation not permitted, open …\conc.log`，位于写 START 标记的 `appendFileSync`——并发创建/打开共享日志时的瞬时拒绝。旧夹具的写入同样无保护。
+- **修复后**：合计 **72/72 轮 `peak = 2`**，最小重叠 254–257 ms，START 间隔最大 11856 ms 也不再影响下界；288 次 wrapper 启动零标记崩溃。
+
+### 平台事实（本轮新增）
+
+- Windows 上 Node（v22.23.4）在 `%SystemRoot%` 不是真实 Windows 目录时**自身无法启动**（`Assertion failed: ncrypto::CSPRNG(nullptr, 0)`）。因此"SystemRoot 下解析不到 `taskkill.exe`"对运行中的 Node batch 不是可达状态，也无法用给子进程伪造 SystemRoot 来模拟；该分支保留"报告而非沉默"，由解析器单测与源码守卫覆盖。
+- 本次会话不具备创建文件符号链接的权限（`EPERM`），cross-review 的 3 个符号链接用例自行跳过（11-29 当天是通过的）——属环境差异，不是回归。
+
+### 测试结果（Windows 原生，Node v22.23.4）
+
+| 套件 | 结果 |
+| --- | --- |
+| skills/zcode | 106 = 100 过 / 0 败 / 6 跳（上一轮 103 = 97 / 0 / 6） |
+| skills/mmx | 190 = 173 过 / 0 败 / 17 跳（上一轮 189 = 172 / 0 / 17） |
+| skills/zcode-mmx-review | 284 = 274 过 / 0 败 / 10 跳（上一轮 282 = 275 / 0 / 7；新增 2 过，另 3 个符号链接用例因本会话权限跳过） |
+| offline doctor | `status: ok`，19/19，`real_api: not_called`，清单版本 1.5.1 |
+| release pin | 19/19（按 LF 归一化） |
+| Python | 本轮无 Python 文件改动，未运行 |
+
+验收运行零失败。开发期首次失败（探针模板拷贝未求值；两个新用例首轮失败；会合屏障改完后的标记 EPERM）均保留在证据记录与本机归档 `01-targeted/FAILURES.md`。
 
 ### 状态（不变）
 
