@@ -6,6 +6,14 @@
     "start": "87b5328b2fb3e7f836e84f3bdbb1a963b38973ff",
     "commits": [
       {
+        "sha": "79edd6133932355ba5779c944ba18e8ce68a1980",
+        "subject": "test(mmx): assert the resolved taskkill path without a host-absolute check"
+      },
+      {
+        "sha": "473a1b2ee4608ca4cf363492d8b68b470f69a1f3",
+        "subject": "docs(zmx): record the Windows follow-ups (taskkill resolution, W3 rendezvous, platform facts)"
+      },
+      {
         "sha": "be7f2097a491838b6d364439183b3ce3f8bae224",
         "subject": "test(zcode): release the parallelism probes from the test and retry marker writes (V2.2.2 W3 follow-up)"
       },
@@ -233,6 +241,21 @@
   },
   "acceptance": {
     "order": "sequential",
+    "ci_first_failure": {
+      "run": 46341272417,
+      "head": "473a1b2ee4608ca4cf363492d8b68b470f69a1f3",
+      "job": "Node 22 Linux isolated fixtures (141593277421)",
+      "conclusion": "failure",
+      "linux_results": {
+        "zcode": "106 = 104 pass / 0 fail / 2 skip",
+        "mmx": "190 = 185 pass / 1 fail / 4 skip",
+        "cross-review": "not run (job stopped)"
+      },
+      "failing_test": "mmx-chat.test.js 'Windows taskkill failure checks result and falls back': path.isAbsolute() on the resolver's path. On POSIX there is no SystemRoot, so the Windows-style fallback joined with the host path module is not an absolute POSIX path.",
+      "classification": "test defect (platform-dependent assertion introduced by commit 1def96d), not a product defect",
+      "fix": "commit 79edd61 asserts what is under test (not the bare name, equals the resolver, ends in System32/taskkill.exe) in a platform-independent way",
+      "log": "08-ci-473a1b2/node-linux-141593277421.log (local archive)"
+    },
     "runs": [
       {
         "step": "targeted",
@@ -292,6 +315,25 @@
         }
       },
       {
+        "step": "targeted",
+        "name": "mmx chat wrapper (after the CI assertion fix)",
+        "command": "node skills/mmx/tests/support/offline-test.js skills/mmx/tests/mmx-chat.test.js",
+        "started_at": "2026-11-30T02:32:57.407Z",
+        "ended_at": "2026-11-30T02:34:11.928Z",
+        "elapsed_ms": 74512,
+        "exit_code": 0,
+        "tests": 51,
+        "pass": 51,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "log": {
+          "file": "07-windows-followup/t5-mmx-chat-fix.log",
+          "sha256_lf": "452cd89f7aca3e9493a15fdddaa632ba4da548276e20608b7d0deb6da61aaa50",
+          "lines": 316
+        }
+      },
+      {
         "step": "full",
         "name": "skills/zcode",
         "command": "node skills/zcode/tests/support/offline-test.js skills/zcode/tests/**/*.test.js",
@@ -327,7 +369,8 @@
           "file": "07-windows-followup/f2-mmx-full.log",
           "sha256_lf": "2c2e435bcf10418f87419cf90c20211a816a852b0cdeaef7edaef54aac469f26",
           "lines": 1158
-        }
+        },
+        "note": "run before the one-assertion test fix 79edd61; that file was re-run alone afterwards (mmx chat wrapper, 51/51)"
       },
       {
         "step": "full",
@@ -386,7 +429,11 @@
       }
     ],
     "python": "not run this round: no Python file changed",
-    "first_failures_during_acceptance": 0,
+    "first_failures_during_acceptance": {
+      "windows_native": 0,
+      "linux_ci": 1,
+      "detail": "see ci_first_failure; fixed by commit 79edd61 before the next CI run"
+    },
     "log_hygiene": "TAP logs only; whitelisted environment; no host key, token, secret or proxy value appears in the logs"
   },
   "development_first_failures": [

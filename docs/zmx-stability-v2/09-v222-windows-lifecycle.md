@@ -160,7 +160,7 @@ DURABLE_DEFAULT=DISABLED；REAL_BACKEND=DISABLED；REAL_PROVIDER=NOT_EVALUATED�
 | release pin | 19/19（按 LF 归一化） |
 | Python | 本轮无 Python 文件改动，未运行 |
 
-验收运行零失败。开发期首次失败（探针模板拷贝未求值；两个新用例首轮失败；会合屏障改完后的标记 EPERM）均保留在证据记录与本机归档 `01-targeted/FAILURES.md`。
+验收运行零失败（Windows 原生）。**Linux CI 首次失败（run 46341272417，head `473a1b2`）**：Node 22 Linux 作业失败于 mmx 190 = 185 过 / **1 败** / 4 跳——`mmx-chat.test.js` 的 `Windows taskkill failure checks result and falls back` 对解析器返回的路径断言 `path.isAbsolute()`；POSIX 上没有 SystemRoot，Windows 风格回退值经宿主 path 模块拼接后不是 POSIX 绝对路径。分类：**测试缺陷**（`1def96d` 引入的平台相关断言，非产品缺陷）；zcode 106 = 104 / 0 / 2 通过，cross 未运行。修复 `79edd61`：改为平台无关地断言"不是裸名、等于解析器结果、以 `System32/taskkill.exe` 结尾"。开发期首次失败（探针模板拷贝未求值；两个新用例首轮失败；会合屏障改完后的标记 EPERM）均保留在证据记录与本机归档 `01-targeted/FAILURES.md`。
 
 ### 状态（不变）
 
