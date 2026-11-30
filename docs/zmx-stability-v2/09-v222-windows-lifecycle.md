@@ -188,3 +188,18 @@ DURABLE_DEFAULT=DISABLED；REAL_BACKEND=DISABLED；REAL_PROVIDER=NOT_EVALUATED�
 ### 状态（不变）
 
 DURABLE_DEFAULT=DISABLED；REAL_BACKEND=DISABLED；REAL_PROVIDER=NOT_EVALUATED；默认并发 1、自动重试 0；MMX 600/630/650 s 超时链未动；零真实供应方调用。
+
+## V2.2.3 测试真实性收尾（2026-11-30，PR #43，起点 `306a2b4`）
+
+外部定点复核（源码级、只读）对 PR #42 提出 9 条改进意见；逐条对 main 核实全部成立。本轮按"只修确认缺陷与测试真实性"落地 4 个提交（PR #43）：
+
+| 提交 | 内容 |
+| --- | --- |
+| `d65c1cd` | **A** teardown.js（三套各一份）三态化：只有 ESRCH 算不存在；命令行查询失败 ≠ PID 复用——不可验证的 pid 既不发信号也不当作已退出，teardown 按名失败；**B** 已观测退出的根不再按数字 PID 定向（mmx-job `signalWithTaskkill`/`stopBatch`、mmx-chat `terminateChildTree`）；**C** "taskkill started" 只在进程创建后记录，同步 spawn 失败替换占位符（两份 batch-safety 逐字一致）；**D** `systemTool`×5 与 `sysTool` 只认绝对路径 + 普通文件；新增同源守卫 |
+| `559c1d2` | **E** durable 记录格式 5：`batch_spawn_requested` / `batch_started`（spawn 事件）/ `batch_spawn_error` / `signal_delivery` 三生命周期分立，verify 不变量同步，format 4 拒绝而非升级；本机实测：Node 对缺失可执行文件的创建失败依次发 `error`（ENOENT）与 `close`（码 -4058）且不发 `spawn` |
+| `cdccd5c` | **F** 并行度探针 fail-closed：放行/同伴等待共享一个上限（`FAKE_CONC_BARRIER_MS`）；超时显式 `TIMEOUT` 标记 + 错误回执，不再"超时后继续出成功回执"；后续探针见 TIMEOUT 快速失败；判定抽成纯函数 `assessConcurrency` 并共享反例表；端到端反例（`--concurrency 1` → 无人放行 → TIMEOUT → 判决 peak=1）；标记日志不可写时明确失败 |
+| `ef4b429` | 新 teardown 单测的两个真实子进程改走共享环境——cross 的 S0 守卫在全量运行中当场抓获，守卫生效的直接证据 |
+
+验收（Windows 原生，head `ef4b429`）：zcode 112 = 106/0/6；mmx 211 = 194/0/17；cross 287 = 277/0/10；doctor ok 19/19；pin 19/19；零假通过。Linux CI（run 46372016408）4/4 success：zcode 108/0/4；mmx 204/0/7；cross 295/0/0；Python 151/20/8。
+首次失败（均保留）：F-E1 并行度判定测试自身预期连错三次（缺 END 会推高重叠计数、无 START 的 END 会递减计数、变形标记是多个 finding 之一——均未触及被测代码）；F-V1 S0 守卫当场抓获新单测的 cleanEnv 缺失（见上表末行）。
+未做/不做：Windows durable slot 架构（Windows Job Objects，独立立项）；durable 真实启动失败无法原生构造（可执行文件固定为 `process.execPath`、脚本被钉住），该生命周期由纯函数单测与记录篡改用例覆盖；超时/门禁/版本全部冻结。

@@ -7,7 +7,7 @@ const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 const { cleanEnv } = require("./support/env.js");
-const { start, submit, status, waitForJob, cancel, verify, ADMISSION } = require("../scripts/mmx-job.js");
+const { start, submit, status, waitForJob, cancel, verify, batchFacts, ADMISSION } = require("../scripts/mmx-job.js");
 
 const script = path.resolve(__dirname, "../scripts/mmx-job.js");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "mmx-durable-v21-"));
@@ -73,7 +73,7 @@ async function awaitRecord(file, valid) {
 // the worker's started.json and the fixture's own fixture-start.json, each
 // with the fields the tests bind to. Same bounded wait as every other state.
 async function awaitBatchStart(job) {
-  const started = await awaitRecord(path.join(job, "started.json"), s => s.batch_started === true && isPid(s.batch_pid));
+  const started = await awaitRecord(path.join(job, "started.json"), s => s.batch_spawn_requested === true && isPid(s.batch_pid));
   const event = await awaitRecord(path.join(job, "receipt.json.shards/000.input/fixture-start.json"),
     e => isPid(e.pid) && Number.isSafeInteger(e.started_ms));
   return { started, event, observed_ms: Date.now() };
@@ -267,6 +267,7 @@ test("cancel while queued preserves the other owner and never starts the batch",
   await until(() => fs.existsSync(path.join(job, "worker.lock")));
   assert.equal(cancel(job).status, "cancel_requested");
   const r = await finished(job); assert.equal(r.execution.batch_started, false); assert.equal(r.execution.reason, "cancelled");
+  assert.equal(r.execution.batch_spawn_requested, false, "nothing was asked to start"); assert.equal(r.execution.signal_delivery, null);
   assert.equal(fs.existsSync(owner.path), true); owner.release();
   assert.equal(fs.existsSync(path.join(job, "receipt.json")), false);
 });
@@ -288,7 +289,15 @@ test("cancel after the batch started observes the batch exit and keeps the slot 
   assert.equal(r.execution.reason, "cancelled"); assert.equal(r.execution.batch_exit_observed, true);
   assert.equal(r.execution.termination_confirmed, false); assert.equal(r.execution.slot_released, false);
   assert.equal(r.execution.slot_release_eligible, false);
-  assert.equal(r.execution.spawn_error, undefined, "a cancelled batch had no spawn error");
+  assert.equal(r.execution.batch_spawn_requested, true); assert.equal(r.execution.batch_started, true);
+  assert.equal(r.execution.batch_spawn_error, null, "a cancelled batch had no spawn error");
+  // What the cancellation signals came to is part of the record, not only a
+  // stderr line: the batch was observed to close, and on Windows the one
+  // taskkill request of this path was accepted.
+  assert.equal(typeof r.execution.signal_delivery, "object");
+  assert.equal(r.execution.signal_delivery.closed, true);
+  assert.ok(r.execution.signal_delivery.undelivered.every(item => typeof item === "string"));
+  if (process.platform === "win32") assert.deepEqual(r.execution.signal_delivery.undelivered, []);
   // The receipt is whatever the batch wrote before it ended: a cancelled
   // envelope (the POSIX cooperative path), or nothing but the ordinary
   // 0-byte file it reserves before a shard starts (the Windows hard kill).
@@ -450,7 +459,7 @@ test("F02: completion is bound to the shard plan and the archive verifies as a w
   assert.equal(result.execution.shard_archive_binding, BINDING);
   const report = verify(job);
   assert.equal(report.integrity, "match");
-  assert.equal(report.record_format, 4);
+  assert.equal(report.record_format, 5);
   assert.equal(report.shard_archive_binding, BINDING);
   assert.equal(read(job, "completion.json").shard_plan.sha256, fp(path.join(shardsOf(job), "plan.json")).sha256);
   assert.deepEqual(archiveEntries(shardsOf(job)), ["000.input/fixture-end.json", "000.input/fixture-start.json", "000.input/shard-0.txt",
@@ -517,7 +526,7 @@ test("F02: a failed shard carries its intent and record but promises no raw rece
 test("F02: a job written by an earlier record format is not silently upgraded", async () => {
   const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job);
   const requestFile = path.join(job, "request.json"); const request = JSON.parse(fs.readFileSync(requestFile, "utf8"));
-  request.format = 3; fs.writeFileSync(requestFile, JSON.stringify(request, null, 2) + "\n");
+  request.format = 4; fs.writeFileSync(requestFile, JSON.stringify(request, null, 2) + "\n");
   fs.writeFileSync(path.join(job, "request-digest.json"), JSON.stringify(fp(requestFile)));
   assert.equal(status(job).status, "unknown");
   assert.equal(verify(job).integrity, "corrupt");
@@ -633,4 +642,83 @@ test("archive: a placeholder replaced by a symbolic link is refused", { skip: pr
   assert.equal(status(job).status, "unknown");
   fs.writeFileSync(target, '{"status":"cancelled"}\n');
   assert.equal(verify(job).integrity, "corrupt", "nor is a link to a non-empty file");
+});
+
+// ---------------------------------------------------------------------------
+// V2.2.3: the execution record tells three lifecycles apart: never asked to
+// start, asked and failed to start, and started. A ChildProcess object is a
+// request, not a process: "started" is the 'spawn' event.
+// ---------------------------------------------------------------------------
+test("batchFacts: a requested start, an observed spawn, a failed creation and an observed close are different facts", () => {
+  const child = { pid: 4242 };
+  const facts = { child: null, spawned: false, closed: null, spawnError: null };
+  assert.deepEqual(batchFacts(facts),
+    { batch_spawn_requested: false, batch_started: false, batch_spawn_error: null, batch_exit_observed: false, exit_code: null, signal: null });
+  // Asked, created, ran, closed: the ordinary lifecycle.
+  assert.deepEqual(batchFacts({ child, spawned: true, closed: { code: 0, signal: null }, spawnError: null }),
+    { batch_spawn_requested: true, batch_started: true, batch_spawn_error: null, batch_exit_observed: true, exit_code: 0, signal: null });
+  // Asked and refused by the operating system: Node emits 'error' and then
+  // 'close' with a negative code (-4058 for a missing executable on this
+  // Windows host) and never 'spawn'. This used to be recorded as started.
+  assert.deepEqual(batchFacts({ child, spawned: false, closed: { code: -4058, signal: null }, spawnError: "ENOENT" }),
+    { batch_spawn_requested: true, batch_started: false, batch_spawn_error: "ENOENT", batch_exit_observed: true, exit_code: -4058, signal: null });
+  // A refused kill() after a successful start is not a spawn error.
+  assert.equal(batchFacts({ child, spawned: true, closed: null, spawnError: "EPERM" }).batch_spawn_error, null);
+  // Asked, not yet created, nothing observed: no error is invented.
+  assert.deepEqual(batchFacts({ child, spawned: false, closed: null, spawnError: null }),
+    { batch_spawn_requested: true, batch_started: false, batch_spawn_error: null, batch_exit_observed: false, exit_code: null, signal: null });
+});
+
+async function completedLifecycle() {
+  const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job); return job;
+}
+
+test("execution record: a normal completion states a started batch, no spawn error and no delivery record", async () => {
+  const job = await completedLifecycle(); const execution = read(job, "execution.json");
+  assert.equal(execution.batch_spawn_requested, true);
+  assert.equal(execution.batch_started, true);
+  assert.equal(execution.batch_spawn_error, null);
+  assert.equal(execution.signal_delivery, null);
+  assert.equal(read(job, "started.json").batch_spawn_requested, true);
+  assert.equal(verify(job).integrity, "match");
+  assert.equal(verify(job).record_format, 5);
+});
+
+// Rewrites the execution record of a job from its original, as a consistent
+// rewrite would do, and returns what verify() then says about it.
+function withExecution(job, change) {
+  const original = read(job, "execution.json");
+  const execution = JSON.parse(JSON.stringify(original));
+  change(execution);
+  record(job, "execution.json", execution); rebind(job);
+  const report = verify(job);
+  record(job, "execution.json", original); rebind(job);
+  return report;
+}
+
+test("execution record: the lifecycles cannot be mixed, and a mixed record fails closed", async () => {
+  const job = await completedLifecycle();
+  assert.equal(withExecution(job, () => {}).integrity, "match", "rewriting the same record is still consistent");
+  assert.equal(withExecution(job, e => { e.batch_spawn_error = "ENOENT"; }).integrity, "corrupt",
+    "a started batch does not also carry a spawn error");
+  assert.equal(withExecution(job, e => { e.batch_started = false; }).integrity, "corrupt",
+    "a failed start must report an error code");
+  assert.equal(withExecution(job, e => { e.batch_spawn_requested = false; }).integrity, "corrupt",
+    "started.json says the start was requested");
+  assert.equal(withExecution(job, e => { e.signal_delivery = { closed: true, undelivered: [] }; }).integrity, "corrupt",
+    "a batch that was not cancelled carries no delivery record");
+  assert.equal(withExecution(job, e => { e.signal_delivery = { closed: true, undelivered: "none" }; }).integrity, "corrupt",
+    "the delivery record has a shape");
+  assert.equal(withExecution(job, e => { delete e.batch_spawn_requested; }).integrity, "corrupt",
+    "a record of the current format states whether the start was requested");
+});
+
+test("execution record: a cancelled batch carries what its signals came to, and loses integrity without it", async () => {
+  const job = await cancelledLifecycle(); const execution = read(job, "execution.json");
+  assert.ok(["cancelled", "supervisor_timeout"].includes(execution.reason));
+  assert.equal(typeof execution.signal_delivery, "object");
+  assert.equal(execution.signal_delivery.closed, true);
+  assert.equal(withExecution(job, e => { e.signal_delivery = null; }).integrity, "corrupt",
+    "a cancellation without its delivery record is not a consistent record");
+  assert.equal(withExecution(job, e => { e.signal_delivery.closed = "yes"; }).integrity, "corrupt");
 });

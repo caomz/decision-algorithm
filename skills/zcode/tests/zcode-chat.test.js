@@ -6,7 +6,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawnSync, spawn } = require("node:child_process");
 const { createHash } = require("node:crypto");
-const { resolveLaunch, isolatedEnv, setupMacKeychain, resolveMode, DENIED_TOOLS, terminateTree } = require("../scripts/zcode-chat.js");
+const { resolveLaunch, isolatedEnv, setupMacKeychain, resolveMode, DENIED_TOOLS, terminateTree, systemTool } = require("../scripts/zcode-chat.js");
 const { validateReview, strictJson } = require("../scripts/review.js");
 const { cleanEnv, fixtureCliEnv } = require("./support/env.js");
 
@@ -458,4 +458,40 @@ test("Windows: an unresolvable taskkill.exe signals nothing, never falls back to
     await new Promise(resolve => setTimeout(resolve, 500));
     assert.equal(pidAlive(child.pid), true, "nothing may be signalled when the tool cannot be resolved");
   } finally { try { child.kill("SIGKILL"); } catch {} await child.closed; }
+});
+
+// ---------------------------------------------------------------------------
+// systemTool(): only an absolute, regular file below System32 is the tool.
+// On Windows a directory's statSync().size is 0, so an existence check alone
+// used to accept a directory in the tool's place (V2.2.3).
+// ---------------------------------------------------------------------------
+function withSystemRoot(root, run) {
+  const saved = process.env.SystemRoot;
+  process.env.SystemRoot = root;
+  try { return run(); } finally { process.env.SystemRoot = saved; }
+}
+
+test("systemTool: an absolute regular file is the tool; a directory, an absent file or a relative root is not", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "system-tool-"));
+  try {
+    const fake = path.join(dir, "fake-root");
+    const tool = path.join(fake, "System32", "taskkill.exe");
+    fs.mkdirSync(tool, { recursive: true });
+    assert.equal(withSystemRoot(fake, () => systemTool("taskkill.exe")), null, "a directory in the tool's place is not the tool");
+    fs.rmdirSync(tool); fs.writeFileSync(tool, "not an executable\n");
+    // Whether it can start is the spawn's answer; resolving it claims nothing about that.
+    assert.equal(withSystemRoot(fake, () => systemTool("taskkill.exe")), tool);
+    const empty = path.join(dir, "empty-root"); fs.mkdirSync(path.join(empty, "System32"), { recursive: true });
+    assert.equal(withSystemRoot(empty, () => systemTool("taskkill.exe")), null, "an absent tool is not resolved, and no bare name is returned");
+    assert.equal(withSystemRoot("relative-root", () => systemTool("taskkill.exe")), null, "a relative root is never searched");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("systemTool: the real tool resolves to an absolute regular file below the real System32",
+  { skip: process.platform !== "win32" && "no SystemRoot below Windows on other platforms" }, () => {
+  const file = systemTool("taskkill.exe");
+  assert.equal(typeof file, "string");
+  assert.equal(path.isAbsolute(file), true);
+  assert.equal(fs.lstatSync(file).isFile(), true);
+  assert.deepEqual(file.split(path.sep).slice(-2), ["System32", "taskkill.exe"]);
 });

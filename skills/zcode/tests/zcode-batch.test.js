@@ -85,8 +85,15 @@ if (prompt.includes("CONC_PROBE")) {
   // a loaded host starts two wrappers: on 2026-11-30 the first pair started
   // 2933 ms apart under a synthetic load, beyond a former 2000 ms barrier,
   // and the measured peak was 1. The batch, not this wrapper, still caps the
-  // parallelism the test measures. Every wait below is bounded.
+  // parallelism the test measures.
+  // Every wait is bounded by one value the test also uses
+  // (FAKE_CONC_BARRIER_MS). A wait that runs out is a failure of the barrier:
+  // the probe marks TIMEOUT, ends with an error receipt and never goes on to
+  // emit a success receipt as if the pair had met. A later probe that sees a
+  // TIMEOUT fails at once instead of waiting in turn (V2.2.3).
   const log = process.env.FAKE_CONC_LOG, release = process.env.FAKE_CONC_RELEASE;
+  const bound = Number(process.env.FAKE_CONC_BARRIER_MS);
+  const BARRIER_MS = Number.isSafeInteger(bound) && bound >= 100 && bound <= 60000 ? bound : 30000;
   if (!log || !release) return emit(ok());
   // Appending to the shared marker log can be refused for a moment on Windows
   // while the sibling probe creates or opens it (EPERM, observed 1 in 80
@@ -101,27 +108,35 @@ if (prompt.includes("CONC_PROBE")) {
     }
   };
   const counts = () => {
-    const out = { START: 0, RELEASED: 0, END: 0 };
+    const out = { START: 0, RELEASED: 0, END: 0, TIMEOUT: 0 };
     try {
       for (const line of fs.readFileSync(log, "utf8").split("\\n")) for (const kind of Object.keys(out)) if (line.startsWith(kind + " ")) out[kind]++;
     } catch {}
     return out;
   };
-  const until = async (ready, boundMs, next) => {
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const fail = text => {
+    emit({ status: "cli_error", cli_invoked: true, complete: false, review_gate: "NOT_EVALUATED", exit_code: 3, signal: null,
+      cleanup_confirmed: true, cleanup_scope: "posix_process_group_only", error: text });
+    process.exitCode = 1;
+  };
+  const until = async (phase, ready, next) => {
     const began = Date.now();
-    while (!ready() && Date.now() - began < boundMs) await new Promise(resolve => setTimeout(resolve, 10));
+    while (!ready() && Date.now() - began < BARRIER_MS) await pause(10);
+    if (!ready()) { await mark("TIMEOUT " + phase); return fail("concurrency probe barrier timed out: " + phase); }
     return next();
   };
-  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   // END closes the overlap window the test measures; it is the probe's own
   // marker written just before its receipt, not the process close.
   (async () => {
+    if (counts().TIMEOUT > 0) return fail("another probe hit its barrier; this one did not wait");
     await mark("START");
-    await until(() => fs.existsSync(release), 15000, async () => {
+    await until("release", () => fs.existsSync(release), async () => {
       await mark("RELEASED");
-      // Hold only once a second released probe is alive: both probes of a pair
-      // are alive at that moment by construction, then for a fixed window.
-      await until(() => { const c = counts(); return c.RELEASED - c.END >= 2; }, 5000, () => pause(250));
+      // Hold only once a second released probe is alive: both probes of a
+      // pair are alive at that moment by construction, then for a fixed
+      // window.
+      await until("partner", () => { const c = counts(); return c.RELEASED - c.END >= 2; }, () => pause(250));
       await mark("END");
       emit(ok());
     });
@@ -396,56 +411,146 @@ test("--prompts-dir: .txt only, natural order, receipt file mirrors stdout", () 
   assert.deepEqual(onDisk.shards.map(s => s.shard), ["p1", "p2", "p10"]);
 });
 
-test("actual parallelism never exceeds --concurrency", { timeout: 90000 }, async () => {
+// One barrier bound for the probes (through the environment) and for this
+// test's own wait, so the two cannot disagree.
+const CONC_BARRIER_MS = 30000;
+const concLines = () => fs.existsSync(concLog) ? fs.readFileSync(concLog, "utf8").split("\n").filter(Boolean) : [];
+// Judge of a concurrency-probe timeline. Pure: it decides the real run and
+// the synthetic cases below, so what it rejects is tested, not assumed. END
+// is the probe's own marker written just before its receipt: it closes the
+// overlap window this judge measures, not the probe's operating-system exit.
+function assessConcurrency(lines, expected = 2) {
+  const parse = line => {
+    const p = line.split(" ");
+    if (p[0] === "TIMEOUT") return { kind: "TIMEOUT", detail: p[1], pid: p[2], ts: Number(p[3]) };
+    return { kind: p[0], pid: p[1], ts: Number(p[2]), detail: "" };
+  };
+  const events = lines.filter(Boolean).map(parse);
+  const problems = [];
+  for (const e of events) {
+    if (!["START", "RELEASED", "END", "TIMEOUT"].includes(e.kind) || !Number.isSafeInteger(e.ts)) problems.push(`malformed marker: ${JSON.stringify(e)}`);
+  }
+  const starts = events.filter(e => e.kind === "START").sort((a, b) => a.ts - b.ts);
+  const timeouts = events.filter(e => e.kind === "TIMEOUT");
+  if (timeouts.length) problems.push(`barrier timed out: ${timeouts.map(e => `${e.detail} (pid ${e.pid})`).join(", ")}`);
+  const markers = new Map();
+  for (const e of events) {
+    const m = markers.get(e.pid) || {};
+    m[e.kind] = (m[e.kind] ?? 0) + 1;
+    markers.set(e.pid, m);
+  }
+  for (const [pid, m] of markers) {
+    if ((m.START ?? 0) !== 1) problems.push(`pid ${pid}: ${m.START ?? 0} START markers, expected 1`);
+    // A probe that timed out ends without END on purpose.
+    if (!timeouts.some(e => e.pid === pid) && (m.END ?? 0) !== 1) problems.push(`pid ${pid}: ${m.END ?? 0} END markers, expected 1`);
+  }
+  if (starts.length < 2) problems.push(`fewer than two probes started (${starts.length})`);
+  let active = 0;
+  let peak = 0;
+  for (const e of events.slice().sort((a, b) => a.ts - b.ts)) {
+    if (e.kind === "START") { active++; peak = Math.max(peak, active); }
+    else if (e.kind === "END") active--;
+  }
+  if (peak !== expected) problems.push(`peak concurrency was ${peak}, expected exactly ${expected}`);
+  const gaps = starts.slice(1).map((e, i) => e.ts - starts[i].ts);
+  return { peak, problems, startGaps: gaps,
+    timeline: events.map(e => `${e.kind}${e.detail ? " " + e.detail : ""}@${e.ts}:${e.pid}`).join(" ") };
+}
+// The test's side of the barrier: the probes are released once two of them
+// have started, and never otherwise. Bounded; it stops when the batch is gone.
+async function releaseWhenTwoStarted(child, release, boundMs) {
+  const started = () => concLines().filter(line => line.startsWith("START ")).length;
+  const stopAt = Date.now() + boundMs;
+  while (Date.now() < stopAt && started() < 2 && child.exitCode === null) await new Promise(resolve => setTimeout(resolve, 20));
+  const released = started() >= 2;
+  if (released) fs.writeFileSync(release, "release\n");
+  return released;
+}
+async function runProbes(options) {
   if (fs.existsSync(concLog)) fs.unlinkSync(concLog);
   const release = path.join(root, "conc.release");
   fs.rmSync(release, { force: true });
   const files = ["c1.txt", "c2.txt", "c3.txt", "c4.txt"].map(name => shardFile(name, "CONC_PROBE " + name));
-  const child = spawn(process.execPath, [batch, ...files.flatMap(f => ["--prompt-file", f]), "--concurrency", "2"],
+  const child = spawn(process.execPath, [batch, ...files.flatMap(f => ["--prompt-file", f]), "--concurrency", String(options.concurrency)],
     { stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false,
       env: cleanEnv({ TMPDIR: archiveTmp, TMP: archiveTmp, TEMP: archiveTmp, ...fixtureEnv("zcode", fakeWrapper), FAKE_STATE_DIR: stateDir,
-        FAKE_PID_DIR: pidDir, FAKE_ARGS_DUMP: argsDump, FAKE_CONC_LOG: concLog, FAKE_CONC_RELEASE: release, ZCODE_BATCH_RETRY_MS: "10" }) });
+        FAKE_PID_DIR: pidDir, FAKE_ARGS_DUMP: argsDump, FAKE_CONC_LOG: concLog, FAKE_CONC_RELEASE: release,
+        FAKE_CONC_BARRIER_MS: String(options.barrierMs), ZCODE_BATCH_RETRY_MS: "10" }) });
   track(child);
   let stdout = "", stderr = "";
   child.stdout.on("data", chunk => { stdout += chunk; });
   child.stderr.on("data", chunk => { stderr += chunk; });
   const terminal = new Promise(resolve => child.once("close", (code, signal) => resolve({ code, signal })));
-  const started = () => { try { return fs.readFileSync(concLog, "utf8").split("\n").filter(line => line.startsWith("START ")).length; } catch { return 0; } };
   try {
-    // The probes block until this test releases them, and the release happens
-    // once two probes have started: how far apart a loaded host starts the two
-    // wrappers no longer decides the lower bound. Bounded: a batch that never
-    // runs two probes at once is released after 30 s and then fails below.
-    const stopAt = Date.now() + 30000;
-    while (Date.now() < stopAt && started() < 2 && child.exitCode === null) await new Promise(resolve => setTimeout(resolve, 20));
-    fs.writeFileSync(release, "release\n");
+    const released = await releaseWhenTwoStarted(child, release, options.barrierMs + 15000);
     const ended = await terminal;
-    const run = { status: ended.code, stdout, stderr };
-    assert.equal(run.status, 0, stdout + stderr);
-    assert.equal(receiptOf(run).status, "ok");
+    return { released, ended, stdout, stderr, release, verdict: assessConcurrency(concLines()) };
   } finally { await stop(child); }
-  const events = fs.readFileSync(concLog, "utf8").split("\n").filter(Boolean)
-    .map(line => { const [kind, pid, ts] = line.split(" "); return { kind, pid, ts: Number(ts) }; });
-  // Every probe leaves one START and one END marker from its own pid. END is
-  // the probe's own marker, written just before its receipt: it closes the
-  // overlap window this test measures, not the probe's operating-system exit.
-  // On a failure the gaps between launches are the evidence.
-  const starts = events.filter(e => e.kind === "START").sort((a, b) => a.ts - b.ts);
-  const ends = events.filter(e => e.kind === "END");
-  const timeline = events.slice().sort((a, b) => a.ts - b.ts).map(e => `${e.kind}@${e.ts}:${e.pid}`).join(" ");
-  const gaps = starts.slice(1).map((e, i) => e.ts - starts[i].ts);
-  assert.deepEqual(starts.map(e => e.pid).sort(), ends.map(e => e.pid).sort(), `probe markers: ${timeline}`);
-  assert.equal(starts.length, 4, `four probes must start: ${timeline}`);
-  assert.equal(new Set(starts.map(e => e.pid)).size, 4, `each probe is its own process: ${timeline}`);
-  let active = 0;
-  let peak = 0;
-  for (const event of events.slice().sort((a, b) => a.ts - b.ts)) {
-    if (event.kind === "START") { active++; peak = Math.max(peak, active); }
-    else if (event.kind === "END") active--;
-  }
-  assert.equal(peak, 2, `peak concurrency was ${peak}, expected exactly 2; START gaps ${gaps.join("/")} ms; ${timeline}`);
+}
+
+test("the concurrency judge rejects what it must reject, and accepts a meeting pair", () => {
+  const pair = (a, b, t) => [`START ${a} ${t}`, `START ${b} ${t + 10}`, `RELEASED ${a} ${t + 20}`, `RELEASED ${b} ${t + 21}`,
+    `END ${a} ${t + 270}`, `END ${b} ${t + 271}`];
+  // Two pairs that met, the second one seconds after the first: a loaded host.
+  assert.deepEqual(assessConcurrency([...pair(1, 2, 0), ...pair(3, 4, 2900)]).problems, []);
+  // Actual concurrency 1: every probe alone.
+  const serial = [1, 2, 3, 4].flatMap((pid, i) => [`START ${pid} ${i * 300}`, `RELEASED ${pid} ${i * 300 + 10}`, `END ${pid} ${i * 300 + 260}`]);
+  assert.deepEqual(assessConcurrency(serial).problems, ["peak concurrency was 1, expected exactly 2"]);
+  // More parallelism than allowed: three probes at once.
+  const crowd = ["START 1 0", "START 2 5", "START 3 10", "RELEASED 1 20", "RELEASED 2 21", "RELEASED 3 22", "END 1 270", "END 2 271", "END 3 272",
+    "START 4 300", "RELEASED 4 310", "END 4 560"];
+  assert.deepEqual(assessConcurrency(crowd).problems, ["peak concurrency was 3, expected exactly 2"]);
+  // A missing END makes the overlap count run over: two findings, both true.
+  assert.deepEqual(assessConcurrency([...pair(1, 2, 0).filter(l => !l.startsWith("END 1")), ...pair(3, 4, 500)]).problems,
+    ["pid 1: 0 END markers, expected 1", "peak concurrency was 3, expected exactly 2"]);
+  // An END without its START is counted as such, not as a negative act.
+  assert.deepEqual(assessConcurrency(["START 1 0", "START 2 10", "END 9 20", "END 1 270", "END 2 271"]).problems,
+    ["pid 9: 0 START markers, expected 1"]);
+  // A malformed marker is named; the judge still says what it saw.
+  const malformed = assessConcurrency(["START 1 not-a-number", "BOGUS 2 0"]);
+  assert.ok(malformed.problems.some(p => p.startsWith("malformed marker")), malformed.problems.join("; "));
+  assert.ok(malformed.problems.some(p => /peak concurrency was 1/.test(p)), malformed.problems.join("; "));
+  // A barrier that ran out is named, with its phase and pid.
+  assert.deepEqual(assessConcurrency(["START 1 0", "TIMEOUT release 1 30000", "START 2 30100"]).problems,
+    ["barrier timed out: release (pid 1)", "pid 2: 0 END markers, expected 1"]);
+});
+test("actual parallelism never exceeds --concurrency", { timeout: 120000 }, async () => {
+  const run = await runProbes({ concurrency: 2, barrierMs: CONC_BARRIER_MS });
+  assert.equal(run.released, true, `two probes never started together: ${run.verdict.timeline}`);
+  assert.equal(run.ended.code, 0, run.stdout + run.stderr);
+  assert.equal(receiptOf({ status: run.ended.code, stdout: run.stdout, stderr: run.stderr }).status, "ok",
+    "a probe that hit its barrier fails the batch instead of passing it");
+  assert.deepEqual(run.verdict.problems, [], `START gaps ${run.verdict.startGaps.join("/")} ms; ${run.verdict.timeline}`);
 });
 
+test("a batch that runs one shard at a time fails the parallelism check by its own barrier", { timeout: 60000 }, async () => {
+  // With concurrency 1 the second probe cannot start while the first one
+  // waits, so nothing is ever released: the first probe's wait runs out, it
+  // marks TIMEOUT and ends with an error receipt, the later probes fail at
+  // once, and the judge names the timeout and the peak. Nothing here is
+  // waited for beyond the short barrier.
+  const run = await runProbes({ concurrency: 1, barrierMs: 500 });
+  assert.equal(run.released, false, "two probes never ran at once");
+  assert.notEqual(run.ended.code, 0, run.stdout + run.stderr);
+  assert.equal(fs.existsSync(run.release), false, "the test released nothing");
+  assert.equal(run.verdict.peak, 1, run.verdict.timeline);
+  assert.ok(run.verdict.problems.some(p => /^barrier timed out: release \(pid \d+\)$/.test(p)), run.verdict.problems.join("; "));
+});
+
+test("a probe whose marker log cannot be written fails explicitly, neither hanging nor passing", { timeout: 30000 }, () => {
+  // A directory in the log's place is refused on every write (EISDIR): not
+  // one of the transient refusals the probe retries, so it fails at once.
+  const dir = path.join(root, "conc-as-directory");
+  fs.mkdirSync(dir, { recursive: true });
+  const run = spawnSync(process.execPath, [fakeWrapper, "--prompt-file", shardFile("c-direct.txt", "CONC_PROBE direct")], {
+    encoding: "utf8", timeout: 20000, windowsHide: true, shell: false,
+    env: cleanEnv({ TMPDIR: archiveTmp, TMP: archiveTmp, TEMP: archiveTmp, FAKE_STATE_DIR: stateDir, FAKE_CONC_LOG: dir,
+      FAKE_CONC_RELEASE: path.join(root, "never.release"), FAKE_CONC_BARRIER_MS: "500" }),
+  });
+  assert.notEqual(run.status, 0, "the failure is explicit");
+  assert.equal(run.stdout.trim(), "", "no success receipt is produced");
+  assert.match(run.stderr, /EISDIR|EPERM|EACCES/);
+});
 test("Phase 2: archive is exclusive and contains independently bound shard evidence", () => {
   const p = shardFile("phase2-archive.txt", "synthetic success");
   const output = path.join(root, "phase2-receipt.json");
@@ -511,6 +616,38 @@ test("Phase 2: a normal end never escalates and reports no force", () => {
   assert.equal(result.shards[0].local_cleanup, "confirmed");
   assert.equal(result.shards[0].supervisor_force_attempted, false);
   assert.equal(result.shards[0].supervisor_force_outcome, "not_attempted");
+});
+test("Phase 2: a taskkill.exe that cannot be started is recorded by its error code alone, never as started",
+  { skip: process.platform !== "win32" && "native Windows taskkill branch", timeout: 60000 }, () => {
+    // A hanging wrapper brings the batch to the escalation. A preload makes
+    // the one spawn of taskkill.exe throw synchronously, as a failed process
+    // creation can; everything else in the batch is the real code. The record
+    // must then say "error <code>" and not also "started" (V2.2.3).
+    const stub = path.join(root, "throw-on-taskkill.cjs");
+    fs.writeFileSync(stub, `"use strict";
+const cp = require("node:child_process"), real = cp.spawn;
+cp.spawn = function (file, args, options) {
+  if (String(file).toLowerCase().endsWith("\\\\taskkill.exe")) throw Object.assign(new Error("stubbed"), { code: "ESTUB" });
+  return real.call(this, file, args, options);
+};`);
+  const run = spawnSync(process.execPath, ["--require", stub, batch, "--prompt-file", shardFile("p2-no-taskkill.txt", "HANG_WRAPPER"),
+    "--supervisor-timeout-seconds", "1", "--batch-timeout-seconds", "12"], {
+    encoding: "utf8", windowsHide: true, shell: false, timeout: 45000,
+    env: cleanEnv({ TMPDIR: archiveTmp, TMP: archiveTmp, TEMP: archiveTmp, ...fixtureEnv("zcode", fakeWrapper), FAKE_STATE_DIR: stateDir,
+      FAKE_PID_DIR: pidDir, ZCODE_BATCH_RETRY_MS: "10" }),
+  });
+  const shard = receiptOf(run).shards[0];
+  assert.equal(shard.status, "timeout");
+  assert.equal(shard.supervisor_force_attempted, true, "the escalation branch was entered");
+  // Nothing could signal the tree, so the batch ended the attempt itself at
+  // its hard deadline: that kill is the only other statement allowed.
+  assert.match(shard.supervisor_force_outcome, /^taskkill error ESTUB(; SIGKILL (accepted|not accepted))?$/,
+    `one statement about the tool: ${shard.supervisor_force_outcome}`);
+  assert.equal(shard.supervisor_force_outcome.includes("started"), false);
+  assert.equal(shard.supervisor_tree_cleanup, "UNKNOWN");
+  assert.equal(shard.local_cleanup, "unconfirmed");
+  assert.ok(shard.supervisor_cleanup_ms >= 7800 && shard.supervisor_cleanup_ms < 15000,
+    `hard deadline honoured: cleanup took ${shard.supervisor_cleanup_ms} ms`);
 });
 // An unresolvable taskkill.exe cannot be staged natively for a batch process:
 // Node itself refuses to start when %SystemRoot% is not the real Windows

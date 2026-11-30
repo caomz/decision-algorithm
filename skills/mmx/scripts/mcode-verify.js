@@ -359,7 +359,8 @@ function sysTool(name) {
   const root = process.env.SystemRoot;
   if (!root) return null;
   const p = path.join(root, 'System32', name);
-  return fs.existsSync(p) ? p : null;
+  if (!path.isAbsolute(p)) return null;   // 相对根目录不参与解析
+  try { return fs.lstatSync(p).isFile() ? p : null; } catch { return null; }   // 目录或链接冒充的不是工具
 }
 
 function hardenDir(dir) {

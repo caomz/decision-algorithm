@@ -7,7 +7,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
-const { safeCmdArgument, npmShimEntry, mmxPackageEntry, linkedEntry, cliLaunch, withFetchLimitHint, findMmx, terminateChildTree } = require(path.join(__dirname, "..", "scripts", "mmx-chat.js"));
+const { safeCmdArgument, npmShimEntry, mmxPackageEntry, linkedEntry, cliLaunch, withFetchLimitHint, findMmx, terminateChildTree, systemTool } = require(path.join(__dirname, "..", "scripts", "mmx-chat.js"));
 const { cleanEnv, fixtureCliEnv } = require("./support/env.js");
 const { track, teardown } = require("./support/teardown.js");
 
@@ -1036,4 +1036,50 @@ test("V2.1: fixed CLI version records local identity and refuses a mismatch befo
     assert.equal(custom.status, "cli_version_mismatch");
     assert.equal(custom.cli_invoked, false);
   } finally { removeFakePackage(pkgRoot, pkgBin, entry); }
+});
+
+test("Windows: a root whose exit was observed is not targeted by its number again", () => {
+  let fallback = 0;
+  const child = { pid: 789, exitCode: 0, signalCode: null, kill() { fallback++; return false; } };
+  const calls = [];
+  assert.equal(terminateChildTree(child, true, false, "win32", (...args) => { calls.push(args); return { status: 0 }; },
+    process.kill, () => path.join("C:\\Windows", "System32", "taskkill.exe")), false);
+  assert.equal(calls.length, 0, "the tool is not started for an exited root: the number may be someone else's (V2.2.3)");
+  assert.equal(fallback, 1, "nothing is claimed: the tree cannot be walked after the root is gone");
+});
+
+// ---------------------------------------------------------------------------
+// systemTool(): only an absolute, regular file below System32 is the tool.
+// On Windows a directory's statSync().size is 0, so an existence check alone
+// used to accept a directory in the tool's place (V2.2.3).
+// ---------------------------------------------------------------------------
+function withSystemRoot(root, run) {
+  const saved = process.env.SystemRoot;
+  process.env.SystemRoot = root;
+  try { return run(); } finally { process.env.SystemRoot = saved; }
+}
+
+test("systemTool: an absolute regular file is the tool; a directory, an absent file or a relative root is not", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "system-tool-"));
+  try {
+    const fake = path.join(dir, "fake-root");
+    const tool = path.join(fake, "System32", "taskkill.exe");
+    fs.mkdirSync(tool, { recursive: true });
+    assert.equal(withSystemRoot(fake, () => systemTool("taskkill.exe")), null, "a directory in the tool's place is not the tool");
+    fs.rmdirSync(tool); fs.writeFileSync(tool, "not an executable\n");
+    // Whether it can start is the spawn's answer; resolving it claims nothing about that.
+    assert.equal(withSystemRoot(fake, () => systemTool("taskkill.exe")), tool);
+    const empty = path.join(dir, "empty-root"); fs.mkdirSync(path.join(empty, "System32"), { recursive: true });
+    assert.equal(withSystemRoot(empty, () => systemTool("taskkill.exe")), null, "an absent tool is not resolved, and no bare name is returned");
+    assert.equal(withSystemRoot("relative-root", () => systemTool("taskkill.exe")), null, "a relative root is never searched");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("systemTool: the real tool resolves to an absolute regular file below the real System32",
+  { skip: process.platform !== "win32" && "no SystemRoot below Windows on other platforms" }, () => {
+  const file = systemTool("taskkill.exe");
+  assert.equal(typeof file, "string");
+  assert.equal(path.isAbsolute(file), true);
+  assert.equal(fs.lstatSync(file).isFile(), true);
+  assert.deepEqual(file.split(path.sep).slice(-2), ["System32", "taskkill.exe"]);
 });
