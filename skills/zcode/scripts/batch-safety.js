@@ -123,7 +123,8 @@ function limitSeconds(n) { return Number.isSafeInteger(n) && n >= 1 && n <= 8640
 // signalled and there is no bare-name fallback.
 function systemTool(name) {
   const file = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", name);
-  return fs.existsSync(file) ? file : null;
+  if (!path.isAbsolute(file)) return null;        // a relative root is never searched
+  try { return fs.lstatSync(file).isFile() ? file : null; } catch { return null; }   // a directory or a link in its place is not the tool
 }
 
 function createBatch({ side, args, shards, fixedArgs, configFiles, supervisorSeconds, parseReceipt }) {
@@ -327,15 +328,24 @@ function createBatch({ side, args, shards, fixedArgs, configFiles, supervisorSec
                 // what the request came to, not whether the tree is gone; on
                 // Windows the tree can only be walked while the root is alive.
                 const pending = forceSteps.length;
-                force("taskkill started; exit not observed");
                 let settled = false;
                 const settle = text => { if (!settled) { settled = true; killerPending = false; forceSteps[pending] = text; } };
-                killerPending = true; killerWaitUntil = Date.now() + 1000;
-                const killer = spawn(taskkill, ["/PID", String(child.pid), "/T", "/F"],
-                  { stdio: "ignore", shell: false, windowsHide: true });
-                killer.on("error", error => settle(`taskkill error ${diagnosticCode(error)}`));
-                const t = setTimeout(() => { try { killer.kill(); } catch {} settle("taskkill timeout"); }, 2000);
-                t.unref(); killer.on("exit", code => { clearTimeout(t); settle(`taskkill exit ${Number.isInteger(code) ? code : "none"}`); }); killer.unref();
+                force("taskkill not started");
+                // "started" is recorded only once the process was created: a
+                // synchronous spawn failure replaces the placeholder with its
+                // error code, so one record never says both (V2.2.3).
+                let killer;
+                try {
+                  killer = spawn(taskkill, ["/PID", String(child.pid), "/T", "/F"],
+                    { stdio: "ignore", shell: false, windowsHide: true });
+                } catch (error) { killerPending = false; forceSteps[pending] = `taskkill error ${diagnosticCode(error)}`; }
+                if (killer) {
+                  killerPending = true; killerWaitUntil = Date.now() + 1000;
+                  forceSteps[pending] = "taskkill started; exit not observed";
+                  killer.on("error", error => settle(`taskkill error ${diagnosticCode(error)}`));
+                  const t = setTimeout(() => { try { killer.kill(); } catch {} settle("taskkill timeout"); }, 2000);
+                  t.unref(); killer.on("exit", code => { clearTimeout(t); settle(`taskkill exit ${Number.isInteger(code) ? code : "none"}`); }); killer.unref();
+                }
               } catch (error) { killerPending = false; force(`taskkill error ${diagnosticCode(error)}`); }
             }
           } else {

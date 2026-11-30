@@ -14,7 +14,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { cleanEnv } = require("./support/env.js");
-const { signalBatch, signalPosix, stopBatch } = require("../scripts/mmx-job.js");
+const { signalBatch, signalPosix, signalWithTaskkill, stopBatch } = require("../scripts/mmx-job.js");
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "mmx-job-signal-"));
 after(() => { try { fs.rmSync(sandbox, { recursive: true, force: true }); } catch {} });
@@ -120,10 +120,25 @@ async function withSystemRoot(root, run) {
   try { return await run(); } finally { process.env.SystemRoot = saved; }
 }
 
-test("Windows: taskkill's own non-zero exit for a pid that no longer exists is not a success", win32, async () => {
+test("Windows: a root whose exit was observed is never targeted by its number again", win32, async () => {
   const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore", env: cleanEnv(), windowsHide: true, shell: false });
   await new Promise(resolve => child.once("close", resolve));
-  assert.match(signalBatch(child, false), /^taskkill exit \d+$/);
+  // The number may belong to an unrelated process by now (pid reuse): the
+  // tool is not even started for it (V2.2.3).
+  const calls = [];
+  assert.equal(signalBatch(child, false), "root exited; not signalled");
+  assert.equal(signalWithTaskkill(child, (...args) => { calls.push(args); return { status: 0 }; }), "root exited; not signalled");
+  assert.deepEqual(calls, []);
+});
+
+test("Windows: taskkill's own result is read as it is: status 0 is an accepted request, anything else is not", win32, () => {
+  const child = fakeChild(() => assert.fail("a fake pid is never signalled"));
+  assert.equal(signalWithTaskkill(child, () => ({ status: 0 })), "");
+  assert.equal(signalWithTaskkill(child, () => ({ status: 128 })), "taskkill exit 128");
+  assert.equal(signalWithTaskkill(child, () => ({ error: errno("ENOENT", "spawn taskkill.exe"), status: null })), "ENOENT");
+  assert.equal(signalWithTaskkill(child, () => { throw errno("EACCES", "spawn"); }), "EACCES");
+  // A stand-in without the exit properties has not exited.
+  assert.notEqual(signalWithTaskkill(child, () => ({ status: 0 })), "root exited; not signalled");
 });
 
 test("Windows: an unresolvable taskkill.exe is reported and never falls back to a bare name", win32, async () => {
@@ -164,4 +179,25 @@ test("stopBatch: a batch that cannot be signalled is reported, never reported as
   assert.ok(elapsed < 15000, `grace was extended: ${Math.round(elapsed)} ms`);
   assert.equal(lines.join(""), "batch tree signal not delivered: taskkill.exe not found, taskkill.exe not found\n");
   assert.equal(child.unrefed, true, "a batch that did not close is unreferenced, not claimed as exited");
+});
+
+test("stopBatch: on Windows an exited root is not targeted again, and the unchanged wait for its close is kept",
+  { ...win32, timeout: 20000 }, async () => {
+  const missing = path.join(sandbox, "no-system32");
+  fs.mkdirSync(missing, { recursive: true });
+  const child = fakeChild(() => assert.fail("an exited root is never signalled"));
+  child.exitCode = 0; child.signalCode = null;
+  const lines = [];
+  const write = process.stderr.write;
+  process.stderr.write = (chunk, ...rest) => { lines.push(String(chunk)); return true; };
+  const began = performance.now();
+  try { await withSystemRoot(missing, () => stopBatch(child, () => false)); }
+  finally { process.stderr.write = write; }
+  // Nothing was attempted, so nothing is "not delivered". The waits are the
+  // unchanged CANCEL_GRACE_MS (5000) and CANCEL_KILL_WAIT_MS (2000).
+  assert.equal(lines.join(""), "");
+  const elapsed = performance.now() - began;
+  assert.ok(elapsed >= 6950, `grace was shortened: ${Math.round(elapsed)} ms`);
+  assert.ok(elapsed < 15000, `grace was extended: ${Math.round(elapsed)} ms`);
+  assert.equal(child.unrefed, true);
 });

@@ -512,7 +512,8 @@ function groupGone(child) {
 // signalled. Unresolvable means not signalled; there is no bare-name fallback.
 function systemTool(name) {
   const file = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", name);
-  return fs.existsSync(file) ? file : null;
+  if (!path.isAbsolute(file)) return null;        // a relative root is never searched
+  try { return fs.lstatSync(file).isFile() ? file : null; } catch { return null; }   // a directory or a link in its place is not the tool
 }
 // One signal request to a process this worker spawned. child.kill() does not
 // throw for most refusals: it returns false and emits 'error' with the errno
@@ -548,30 +549,43 @@ function signalPosix(child, force, killGroup = process.kill) {
 }
 // Windows: taskkill's own exit status tells whether it accepted the request.
 // It says nothing about whether the tree is gone.
-function signalWithTaskkill(pid) {
+// The root's number is targeted only until the root's exit was observed:
+// Windows may hand the number to an unrelated process afterwards, so an
+// exited root is never targeted again (V2.2.3).
+function signalWithTaskkill(child, run = spawnSync) {
+  if (exitObserved(child)) return "root exited; not signalled";
   const taskkill = systemTool("taskkill.exe");
   if (!taskkill) return "taskkill.exe not found";
   try {
-    const result = spawnSync(taskkill, ["/PID", String(pid), "/T", "/F"],
+    const result = run(taskkill, ["/PID", String(child.pid), "/T", "/F"],
       { windowsHide: true, shell: false, timeout: 2000, stdio: "ignore" });
     if (result.error) return result.error.code || "error";
     return result.status === 0 ? "" : `taskkill exit ${result.status}`;
   } catch (error) { return error.code || "error"; }
+}
+// A pid is only ours while the process has not been observed to exit. A
+// ChildProcess that never had the properties (a stand-in) has not.
+function exitObserved(child) {
+  return (child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null;
 }
 // Returns "" only when the signal request was accepted, otherwise the reason:
 // a refusal code (EPERM, ...), ESRCH when the target no longer existed, or a
 // platform-specific reason. Never a success for an unchecked call.
 function signalBatch(child, force) {
   if (!child || !child.pid) return "no pid";
-  return process.platform === "win32" ? signalWithTaskkill(child.pid) : signalPosix(child, force);
+  return process.platform === "win32" ? signalWithTaskkill(child) : signalPosix(child, force);
 }
 async function stopBatch(child, closed) {
   if (!child) return;
-  const undelivered = [signalBatch(child, false)];
+  // On Windows the root's number is not targeted once its exit was observed
+  // (pid reuse): only the close is awaited then. On POSIX the group is still
+  // signalled after the root is gone: members may outlive it.
+  const targetable = () => process.platform !== "win32" || !exitObserved(child);
+  const undelivered = targetable() ? [signalBatch(child, false)] : [];
   const deadline = Date.now() + CANCEL_GRACE_MS;
   while (Date.now() < deadline && (!closed() || groupGone(child) === false)) await pause(25);
   if (!closed() || groupGone(child) === false) {
-    undelivered.push(signalBatch(child, true));
+    if (targetable()) undelivered.push(signalBatch(child, true));
     const killDeadline = Date.now() + CANCEL_KILL_WAIT_MS;
     while (!closed() && Date.now() < killDeadline) await pause(25);
   }
@@ -776,4 +790,4 @@ if (require.main === module) {
     process.exitCode = EXIT_UNKNOWN;
   });
 }
-module.exports = { start, submit, status, waitForJob, cancel, verify, resolveArgs, signalBatch, signalPosix, stopBatch, ADMISSION };
+module.exports = { start, submit, status, waitForJob, cancel, verify, resolveArgs, signalBatch, signalPosix, signalWithTaskkill, stopBatch, ADMISSION };

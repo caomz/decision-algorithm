@@ -512,6 +512,38 @@ test("Phase 2: a normal end never escalates and reports no force", () => {
   assert.equal(result.shards[0].supervisor_force_attempted, false);
   assert.equal(result.shards[0].supervisor_force_outcome, "not_attempted");
 });
+test("Phase 2: a taskkill.exe that cannot be started is recorded by its error code alone, never as started",
+  { skip: process.platform !== "win32" && "native Windows taskkill branch", timeout: 60000 }, () => {
+    // A hanging wrapper brings the batch to the escalation. A preload makes
+    // the one spawn of taskkill.exe throw synchronously, as a failed process
+    // creation can; everything else in the batch is the real code. The record
+    // must then say "error <code>" and not also "started" (V2.2.3).
+    const stub = path.join(root, "throw-on-taskkill.cjs");
+    fs.writeFileSync(stub, `"use strict";
+const cp = require("node:child_process"), real = cp.spawn;
+cp.spawn = function (file, args, options) {
+  if (String(file).toLowerCase().endsWith("\\\\taskkill.exe")) throw Object.assign(new Error("stubbed"), { code: "ESTUB" });
+  return real.call(this, file, args, options);
+};`);
+  const run = spawnSync(process.execPath, ["--require", stub, batch, "--prompt-file", shardFile("p2-no-taskkill.txt", "HANG_WRAPPER"),
+    "--supervisor-timeout-seconds", "1", "--batch-timeout-seconds", "12"], {
+    encoding: "utf8", windowsHide: true, shell: false, timeout: 45000,
+    env: cleanEnv({ TMPDIR: archiveTmp, TMP: archiveTmp, TEMP: archiveTmp, ...fixtureEnv("zcode", fakeWrapper), FAKE_STATE_DIR: stateDir,
+      FAKE_PID_DIR: pidDir, ZCODE_BATCH_RETRY_MS: "10" }),
+  });
+  const shard = receiptOf(run).shards[0];
+  assert.equal(shard.status, "timeout");
+  assert.equal(shard.supervisor_force_attempted, true, "the escalation branch was entered");
+  // Nothing could signal the tree, so the batch ended the attempt itself at
+  // its hard deadline: that kill is the only other statement allowed.
+  assert.match(shard.supervisor_force_outcome, /^taskkill error ESTUB(; SIGKILL (accepted|not accepted))?$/,
+    `one statement about the tool: ${shard.supervisor_force_outcome}`);
+  assert.equal(shard.supervisor_force_outcome.includes("started"), false);
+  assert.equal(shard.supervisor_tree_cleanup, "UNKNOWN");
+  assert.equal(shard.local_cleanup, "unconfirmed");
+  assert.ok(shard.supervisor_cleanup_ms >= 7800 && shard.supervisor_cleanup_ms < 15000,
+    `hard deadline honoured: cleanup took ${shard.supervisor_cleanup_ms} ms`);
+});
 // An unresolvable taskkill.exe cannot be staged natively for a batch process:
 // Node itself refuses to start when %SystemRoot% is not the real Windows
 // directory (ncrypto::CSPRNG assertion), and on a healthy host the tool exists

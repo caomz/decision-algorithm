@@ -266,7 +266,8 @@ class EventParser {
 // means not signalled; there is no bare-name fallback.
 function systemTool(name) {
   const file = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", name);
-  return fs.existsSync(file) ? file : null;
+  if (!path.isAbsolute(file)) return null;        // a relative root is never searched
+  try { return fs.lstatSync(file).isFile() ? file : null; } catch { return null; }   // a directory or a link in its place is not the tool
 }
 
 async function terminateTree(child) {
@@ -493,4 +494,4 @@ if (require.main === module) main(process.argv.slice(2)).then(result => {
   process.exitCode = ["ok", "usage", "version"].includes(result.status) ? 0 : 1;
 }).catch(() => { process.stdout.write('{"status":"internal_error","complete":false}\n'); process.exitCode = 1; });
 
-module.exports = { EventParser, resolveLaunch, isolatedEnv, setupMacKeychain, DENIED_TOOLS, RUNTIME_CONFIG, CLI_MODES, checkInstall, parseArgs, resolveMode, terminateTree, main };
+module.exports = { EventParser, resolveLaunch, isolatedEnv, setupMacKeychain, DENIED_TOOLS, RUNTIME_CONFIG, CLI_MODES, checkInstall, parseArgs, resolveMode, terminateTree, systemTool, main };

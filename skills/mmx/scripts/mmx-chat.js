@@ -199,20 +199,31 @@ function batchCancelled() { return Boolean(process.env.ZMX_BATCH_CANCEL_FILE && 
 // takes the root-only fallback below; there is no bare-name fallback.
 function systemTool(name) {
   const file = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", name);
-  return fs.existsSync(file) ? file : null;
+  if (!path.isAbsolute(file)) return null;        // a relative root is never searched
+  try { return fs.lstatSync(file).isFile() ? file : null; } catch { return null; }   // a directory or a link in its place is not the tool
+}
+// A pid is only ours while the process has not been observed to exit. A
+// stand-in without the properties has not exited.
+function exitObserved(child) {
+  return (child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null;
 }
 function terminateChildTree(child, force, grouped, platform = process.platform, killTree = spawnSync, killGroup = process.kill,
   resolveTool = systemTool) {
   if (!child || !child.pid) return false;
   if (platform === "win32") {
-    const taskkill = resolveTool("taskkill.exe");
-    if (taskkill) {
-      try {
-        const killed = killTree(taskkill, ["/PID", String(child.pid), "/T", "/F"], {
-          stdio: "ignore", windowsHide: true, timeout: 2000, shell: false,
-        });
-        if (!killed.error && killed.status === 0) return true;
-      } catch {}
+    // The root's number is not targeted once its exit was observed: Windows
+    // may have handed it to an unrelated process (V2.2.3). The tree cannot be
+    // walked after the root is gone anyway, so nothing is claimed.
+    if (!exitObserved(child)) {
+      const taskkill = resolveTool("taskkill.exe");
+      if (taskkill) {
+        try {
+          const killed = killTree(taskkill, ["/PID", String(child.pid), "/T", "/F"], {
+            stdio: "ignore", windowsHide: true, timeout: 2000, shell: false,
+          });
+          if (!killed.error && killed.status === 0) return true;
+        } catch {}
+      }
     }
   } else if (grouped) {
     try {
@@ -841,5 +852,5 @@ if (require.main === module) {
     fail(error.envelope ?? { status: "api_error", exit_code: 1, code: null, error: "MMX wrapper failed locally." });
   }).finally(cleanup);
 } else {
-  module.exports = { safeCmdArgument, npmShimEntry, mmxPackageEntry, linkedEntry, cliLaunch, withFetchLimitHint, displayUrl, findMmx, terminateChildTree };
+  module.exports = { safeCmdArgument, npmShimEntry, mmxPackageEntry, linkedEntry, cliLaunch, withFetchLimitHint, displayUrl, findMmx, terminateChildTree, systemTool };
 }

@@ -7,20 +7,20 @@
     "agents/openai.yaml": "e9b77f7b33258700dfae902efc91a4058f7fc76f6d5f675641eb201fb9fd2052",
     "references/review-v1.schema.json": "f269a080098ecb4ab34ed8fd5aa4e76206ba662a6358be7fbd5451e9392bc546",
     "references/verification.md": "a1b159dbb3147b7c4c47dd1366466e41101a826ca68629396cd5079352b51837",
-    "scripts/batch-safety.js": "6b1cbc7f646546dbef246b9078bd95ec538d8789be1f2c93fc7aa2e9fdab8c3e",
+    "scripts/batch-safety.js": "136d62d99f69fe16735e8368e8f8cb3b71a1dd5bad3faa63124b9a0ebd00ad3d",
     "scripts/repin-release.js": "8f6530517272363e6fcc9f3e2d6f385109514c04c3bfd73aec09dc06bfaa4498",
     "scripts/review.js": "f4a6a4522bb5d07d48db6b3ac83bda25a08dff5bbd0cde7b05618d54520c9c83",
     "scripts/zcode-batch.js": "f361f621a80a944d66c49e5574a4f8310ce8ff992a0da7946495752131ed51d5",
-    "scripts/zcode-chat.js": "ab59ac623aa40dd9b052c6c6e82ecf378f99156b22793e8a270d139a15b2f36c",
+    "scripts/zcode-chat.js": "4970ec61d0e3048826c68e1d77424d9b85eba4027ee136de67424203cc2f76dc",
     "scripts/zcode-run.js": "b4fceac86283521fb799bb87033da53a97b6b1c5dcef7a5fe18c6d180d83b432",
     "tests/fixtures/fake-zcode.cjs": "a2e5648cdcf8d1fe270c012625553528366d01d89ff4e430424991b8d9a480df",
     "tests/repin-release.test.js": "2663a24bcd46ec01583e1656740bb585151f2bab87758f0750927d05a1bc8da0",
     "tests/review-golden.test.js": "e36ffebea6e6456f6b3c6362eab3429e43fa4beac9cf91e61e9155792ce6d04e",
     "tests/support/env.js": "0cbc3be42190e5609642d7902e78943e7e399fd87d91eacf5e8d56986948e50f",
     "tests/support/offline-test.js": "1c0421f4b04997dd5965f41c64b3212f9988cb5294d00bd03656180c91233f91",
-    "tests/support/teardown.js": "20b58bd19d9abf580eb984a5258c721afddcb3e8046b31b1ba5986bdaf45f3ee",
-    "tests/zcode-batch.test.js": "0ba55bb41722a94528b31dde7187d6a1f654b25c776a8511a7a8c31aeb3173f9",
-    "tests/zcode-chat.test.js": "2fde4abe097e6fc8fc0e927a49b146a3dc5768feaea264dc8d8b29d46ce2ba01"
+    "tests/support/teardown.js": "c625da30bbaa085b6a499b80b359895510d28368a747c68be49a97f6ad23aa77",
+    "tests/zcode-batch.test.js": "465818308f7b731aeea6a43c3b1859183ccbae142ba0a640282a3b7aa1ffe3f3",
+    "tests/zcode-chat.test.js": "b52873d77c279db9ba827c8a5b0367a06ff688791e76c4ebbd0f6501118bd40a"
   },
   "review_sha256": "f4a6a4522bb5d07d48db6b3ac83bda25a08dff5bbd0cde7b05618d54520c9c83"
 }
