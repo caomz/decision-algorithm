@@ -162,6 +162,19 @@ DURABLE_DEFAULT=DISABLED；REAL_BACKEND=DISABLED；REAL_PROVIDER=NOT_EVALUATED�
 
 验收运行零失败（Windows 原生）。**Linux CI 首次失败（run 46341272417，head `473a1b2`）**：Node 22 Linux 作业失败于 mmx 190 = 185 过 / **1 败** / 4 跳——`mmx-chat.test.js` 的 `Windows taskkill failure checks result and falls back` 对解析器返回的路径断言 `path.isAbsolute()`；POSIX 上没有 SystemRoot，Windows 风格回退值经宿主 path 模块拼接后不是 POSIX 绝对路径。分类：**测试缺陷**（`1def96d` 引入的平台相关断言，非产品缺陷）；zcode 106 = 104 / 0 / 2 通过，cross 未运行。修复 `79edd61`：改为平台无关地断言"不是裸名、等于解析器结果、以 `System32/taskkill.exe` 结尾"。开发期首次失败（探针模板拷贝未求值；两个新用例首轮失败；会合屏障改完后的标记 EPERM）均保留在证据记录与本机归档 `01-targeted/FAILURES.md`。
 
+### PID 存在性探测（2026-11-30 追加，负责人口径"那 4 处也修了"）
+
+统一语义（与 `mmx-job.test.js` 的 `pidState()` 和本机验证一致）：**只有 ESRCH 算不存在**；EPERM/EACCES 与一切不可判定的错误都算"活着"。两处生产代码的判定决定删除密钥目录 / 接管锁文件，必须失败保守，交给各自的 `STALE_MS`（24 h）/ `LIVE_TOO_OLD_MS`（2 h）窗口兜底回收；两处测试改为失败即报错，而不是假通过。
+
+| 位置 | 旧行为 | 修复 |
+| --- | --- | --- |
+| `skills/mmx/scripts/mcode-verify.js` `pidAlive()` | 非 EPERM 错误一律"已死"→ 清扫可能删除活实例的密钥目录 | 非 ESRCH 一律"活着"；新增 `mcode-verify-sweep.test.js` 端到端：活 pid / 受保护 pid 4 保留，已回收 pid / 损坏标记回收 |
+| `skills/get-biji/scripts/lock.js` `pidAlive()` | 同上 → 可能抢走活着持有者的锁 | 同上；`lock.test.cjs` 新增 pidAlive 单测（含注入 EPERM/EACCES/EINVAL/非 errno → 活着，ESRCH → 已死） |
+| `skills/mmx/tests/mmx-chat.test.js` 树挂子孙检查 | 任意异常=已死 → 断言可能假通过 | 三态：ESRCH=已死，EPERM/EACCES=活着，其他错误直接失败 |
+| `skills/mmx/tests/batch-cleanup.test.js` `alive()` | 同上 → 幸存者可能从列表消失 | 同上 |
+
+验证：get-biji `lock.test.cjs` 11 = 10 过 / 1 跳（darwin）、`format.test.cjs` 10 过；`dedupe.test.cjs` 在本会话因无符号链接权限于装载期 EPERM 失败——**HEAD 上即如此**（改动暂存后复测同样失败），环境问题非回归。mmx 定点 60 = 55 / 0 / 5，全量 **191 = 174 / 0 / 17**。get-biji 不在任何 CI 工作流里，测试只在本机跑。`teardown.js`（三个测试 support 目录共享）仍是 EPERM→活着、其他→不判活的旧形状：其失败方向是"少报一次清理失败"，不属本轮 4 处，未动。
+
 ### 状态（不变）
 
 DURABLE_DEFAULT=DISABLED；REAL_BACKEND=DISABLED；REAL_PROVIDER=NOT_EVALUATED；默认并发 1、自动重试 0；MMX 600/630/650 s 超时链未动；零真实供应方调用。

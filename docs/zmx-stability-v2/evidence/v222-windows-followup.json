@@ -6,6 +6,10 @@
     "start": "87b5328b2fb3e7f836e84f3bdbb1a963b38973ff",
     "commits": [
       {
+        "sha": "a0dba6517d9dd04dd8cfd7171b064467d84f9ca8",
+        "subject": "docs(zmx): keep the Linux CI first failure of the Windows follow-ups"
+      },
+      {
         "sha": "79edd6133932355ba5779c944ba18e8ce68a1980",
         "subject": "test(mmx): assert the resolved taskkill path without a host-absolute check"
       },
@@ -453,6 +457,93 @@
       "detail": "after the rendezvous change, 1 run per sample had peak 1 because a probe crashed on EPERM while appending its START marker; fixed with a bounded retry; 72/72 afterwards."
     }
   ],
+  "pid_probe_followup": {
+    "scope": "The four PID-existence sites that treated any exception as 'does not exist' (flagged on 2026-11-29, fixed on 2026-11-30 at the owner's request)",
+    "semantics": "Only ESRCH reads as gone (a reaped child answers kill(pid, 0) with ESRCH on this host; a protected process answers EPERM). EPERM/EACCES and every undecidable error read as alive: both production sites decide deletion (mcode-verify) or lock takeover (get-biji), so they fail safe; their documented STALE_MS / LIVE_TOO_OLD_MS windows reclaim later. The two test helpers fail loudly instead of passing.",
+    "sites": [
+      {
+        "file": "skills/mmx/scripts/mcode-verify.js",
+        "where": "pidAlive()",
+        "change": "non-ESRCH errors now read as alive instead of dead; the sweep no longer deletes a key directory whose pid probe is refused or undecidable"
+      },
+      {
+        "file": "skills/get-biji/scripts/lock.js",
+        "where": "pidAlive() (used by reclaimableHolder)",
+        "change": "same semantics; a refused or undecidable holder pid is not reclaimed until LIVE_TOO_OLD_MS"
+      },
+      {
+        "file": "skills/mmx/tests/mmx-chat.test.js",
+        "where": "tree-hang descendant check",
+        "change": "ESRCH = gone, EPERM/EACCES = alive, any other code fails the test"
+      },
+      {
+        "file": "skills/mmx/tests/batch-cleanup.test.js",
+        "where": "alive() helper for the survivor list",
+        "change": "same tri-state; a survivor can no longer vanish on an unknown error"
+      }
+    ],
+    "tests_added": [
+      "skills/mmx/tests/mcode-verify-sweep.test.js: end-to-end sweep run (valid --prompt-file, private TEMP with crafted mcv.* dirs, private HOME without provider config -> config_missing after the sweep): live pid kept, protected pid 4 kept, reaped pid reclaimed, corrupt marker pid reclaimed",
+      "skills/get-biji/tests/lock.test.cjs: pidAlive unit tests (live self, invalid pids, reaped child; injected EPERM/EACCES/EINVAL/non-errno -> alive, injected ESRCH -> gone)"
+    ],
+    "runs": [
+      {
+        "name": "get-biji lock.test.cjs",
+        "command": "node --test tests/lock.test.cjs",
+        "exit_code": 0,
+        "result": "11 = 10 pass / 0 fail / 1 skip (darwin)"
+      },
+      {
+        "name": "get-biji format.test.cjs",
+        "command": "node --test tests/format.test.cjs",
+        "exit_code": 0,
+        "result": "10 pass"
+      },
+      {
+        "name": "get-biji dedupe.test.cjs",
+        "command": "node --test tests/dedupe.test.cjs",
+        "exit_code": 1,
+        "result": "pre-existing at HEAD and unrelated: the file creates a symbolic link in setup and this session lacks the privilege (EPERM); it fails identically with the changes stashed"
+      },
+      {
+        "name": "mmx targeted (chat, batch-cleanup, sweep)",
+        "command": "node skills/mmx/tests/support/offline-test.js skills/mmx/tests/mmx-chat.test.js skills/mmx/tests/batch-cleanup.test.js skills/mmx/tests/mcode-verify-sweep.test.js",
+        "started_at": "2026-11-30T02:53:00.780Z",
+        "ended_at": "2026-11-30T02:54:11.206Z",
+        "elapsed_ms": 70416,
+        "exit_code": 0,
+        "tests": 60,
+        "pass": 55,
+        "fail": 0,
+        "skipped": 5,
+        "cancelled": 0,
+        "log": {
+          "file": "07-windows-followup/t6-pid-probe-sites.log",
+          "sha256_lf": "3d3bedf61c53908203290a58b7034ce391e92ac44e5cb63ab2bf579ab553108d",
+          "lines": 370
+        }
+      },
+      {
+        "name": "skills/mmx full",
+        "command": "node skills/mmx/tests/support/offline-test.js skills/mmx/tests/**/*.test.js",
+        "started_at": "2026-11-30T02:55:05.651Z",
+        "ended_at": "2026-11-30T02:56:24.638Z",
+        "elapsed_ms": 78977,
+        "exit_code": 0,
+        "tests": 191,
+        "pass": 174,
+        "fail": 0,
+        "skipped": 17,
+        "cancelled": 0,
+        "log": {
+          "file": "07-windows-followup/f6-mmx-full-pid.log",
+          "sha256_lf": "0eb6a1fa4ab9b0117bbad5c37358634a9c3b2f245b0255d6cb7ba4d0fef01372",
+          "lines": 1164
+        }
+      }
+    ],
+    "not_ci_covered": "get-biji tests are not part of any CI workflow; they were run locally on this host"
+  },
   "platform_facts": [
     "Node v22.23.4 on Windows aborts at start-up (Assertion failed: ncrypto::CSPRNG(nullptr, 0)) when %SystemRoot% does not name the real Windows directory. Below-SystemRoot tool resolution therefore never sees a missing taskkill.exe on a healthy host, and that branch cannot be simulated for a child process by faking SystemRoot.",
     "Appending to a log file that a sibling process is creating can fail with EPERM for a moment on Windows (1 in 80 concurrent launches under load)."
