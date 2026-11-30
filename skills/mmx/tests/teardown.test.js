@@ -8,6 +8,7 @@ const { test, after } = require("node:test");
 const assert = require("node:assert/strict");
 const childProcess = require("node:child_process");
 const fs = require("node:fs");
+const { cleanEnv } = require("./support/env.js");
 const { track, untrack, stop, teardown, presence, commandLine } = require("./support/teardown.js");
 
 after(() => teardown());
@@ -120,7 +121,7 @@ test("teardown: an unverifiable pid fails the run by name", async () => {
 
 test("teardown: a real owned process is identified by its command line, stopped and confirmed gone", { timeout: 30000 }, async () => {
   const child = childProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--teardown-real-marker"],
-    { stdio: "ignore", windowsHide: true, shell: false });
+    { stdio: "ignore", env: cleanEnv(), windowsHide: true, shell: false });
   const closed = new Promise(resolve => child.once("close", resolve));
   track({ pid: child.pid, marker: "--teardown-real-marker" });
   // The recorded target holds no handle in the helper, so the close that
@@ -130,7 +131,7 @@ test("teardown: a real owned process is identified by its command line, stopped 
 });
 
 test("teardown: a reaped real pid is gone", async () => {
-  const child = childProcess.spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore", windowsHide: true, shell: false });
+  const child = childProcess.spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore", env: cleanEnv(), windowsHide: true, shell: false });
   await new Promise(resolve => child.once("close", resolve));
   track({ pid: child.pid, marker: "--teardown-real-marker" });
   await teardown();
