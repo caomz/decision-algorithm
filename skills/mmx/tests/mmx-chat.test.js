@@ -469,10 +469,26 @@ test("Windows taskkill failure checks result and falls back", () => {
   let fallback = 0;
   const child = { pid: 123, kill() { fallback++; return true; } };
   const calls = [];
-  assert.equal(terminateChildTree(child, true, false, "win32", (...args) => { calls.push(args); return { status: 1 }; }), false);
+  const resolved = () => path.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
+  assert.equal(terminateChildTree(child, true, false, "win32", (...args) => { calls.push(args); return { status: 1 }; }, process.kill, resolved), false);
   assert.equal(fallback, 1);
   assert.deepEqual(calls[0][1], ["/PID", "123", "/T", "/F"]);
   assert.equal(calls[0][2].shell, false);
+  // taskkill.exe is never spawned by its bare name: the path handed to the
+  // tool call is the one resolved below SystemRoot. An allowlisted PATH that
+  // holds only the Node directory would not find a bare name (V2.2.2 W1).
+  assert.equal(path.isAbsolute(calls[0][0]), true);
+  assert.equal(calls[0][0], resolved());
+  assert.deepEqual(calls[0][0].split(path.sep).slice(-2), ["System32", "taskkill.exe"]);
+});
+
+test("Windows taskkill that cannot be resolved falls back to the root only and never tries a bare name", () => {
+  let fallback = 0;
+  const child = { pid: 456, kill(signal) { fallback++; assert.equal(signal, "SIGKILL"); return true; } };
+  const calls = [];
+  assert.equal(terminateChildTree(child, true, false, "win32", (...args) => { calls.push(args); return { status: 0 }; }, process.kill, () => null), false);
+  assert.equal(calls.length, 0, "no bare-name spawn and no other tool is tried");
+  assert.equal(fallback, 1, "the root-only fallback cannot confirm descendants were terminated");
 });
 
 test("POSIX CLI path with spaces, Chinese, and metacharacters is direct", () => {

@@ -7,11 +7,11 @@
     "agents/openai.yaml": "e9b77f7b33258700dfae902efc91a4058f7fc76f6d5f675641eb201fb9fd2052",
     "references/review-v1.schema.json": "f269a080098ecb4ab34ed8fd5aa4e76206ba662a6358be7fbd5451e9392bc546",
     "references/verification.md": "a1b159dbb3147b7c4c47dd1366466e41101a826ca68629396cd5079352b51837",
-    "scripts/batch-safety.js": "b9ca97e6f44501ef4ea245b961186362c146f1b391a3caa04bc072b2b21d2c1e",
+    "scripts/batch-safety.js": "6b1cbc7f646546dbef246b9078bd95ec538d8789be1f2c93fc7aa2e9fdab8c3e",
     "scripts/repin-release.js": "8f6530517272363e6fcc9f3e2d6f385109514c04c3bfd73aec09dc06bfaa4498",
     "scripts/review.js": "f4a6a4522bb5d07d48db6b3ac83bda25a08dff5bbd0cde7b05618d54520c9c83",
     "scripts/zcode-batch.js": "f361f621a80a944d66c49e5574a4f8310ce8ff992a0da7946495752131ed51d5",
-    "scripts/zcode-chat.js": "e78d339f143a808324869f74b8fb6e425297ce3377b1e1a01076a8bd023e936d",
+    "scripts/zcode-chat.js": "ab59ac623aa40dd9b052c6c6e82ecf378f99156b22793e8a270d139a15b2f36c",
     "scripts/zcode-run.js": "b4fceac86283521fb799bb87033da53a97b6b1c5dcef7a5fe18c6d180d83b432",
     "tests/fixtures/fake-zcode.cjs": "a2e5648cdcf8d1fe270c012625553528366d01d89ff4e430424991b8d9a480df",
     "tests/repin-release.test.js": "2663a24bcd46ec01583e1656740bb585151f2bab87758f0750927d05a1bc8da0",
@@ -20,7 +20,7 @@
     "tests/support/offline-test.js": "1c0421f4b04997dd5965f41c64b3212f9988cb5294d00bd03656180c91233f91",
     "tests/support/teardown.js": "20b58bd19d9abf580eb984a5258c721afddcb3e8046b31b1ba5986bdaf45f3ee",
     "tests/zcode-batch.test.js": "21b06c3fb65395ded967a42ae0885b60c6929460f46a665c8a70cef63f23621c",
-    "tests/zcode-chat.test.js": "5a0003a2f9d9aecb46cdaba7f223aad6219a538ff0e4a2d3b3143d52c8b6d478"
+    "tests/zcode-chat.test.js": "2fde4abe097e6fc8fc0e927a49b146a3dc5768feaea264dc8d8b29d46ce2ba01"
   },
   "review_sha256": "f4a6a4522bb5d07d48db6b3ac83bda25a08dff5bbd0cde7b05618d54520c9c83"
 }

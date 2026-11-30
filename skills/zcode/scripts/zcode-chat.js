@@ -260,13 +260,25 @@ class EventParser {
   }
 }
 
+// Windows system tools are resolved absolutely, never through PATH: under a
+// durable job the wrapper runs with an allowlisted PATH that holds only the
+// Node directory, where a bare "taskkill.exe" is never found. Unresolvable
+// means not signalled; there is no bare-name fallback.
+function systemTool(name) {
+  const file = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", name);
+  return fs.existsSync(file) ? file : null;
+}
+
 async function terminateTree(child) {
   if (!child.pid) return true;
   if (process.platform === "win32") {
     // An exited root or a successful taskkill does not prove descendants gone.
     if (child.exitCode !== null || child.signalCode !== null) return null;
-    try { spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"],
-      { stdio: "ignore", shell: false, windowsHide: true, timeout: 2000 }); } catch {}
+    const taskkill = systemTool("taskkill.exe");
+    if (taskkill) {
+      try { spawnSync(taskkill, ["/PID", String(child.pid), "/T", "/F"],
+        { stdio: "ignore", shell: false, windowsHide: true, timeout: 2000 }); } catch {}
+    }
     return null;
   }
   try { process.kill(-child.pid, "SIGTERM"); } catch (error) { return error.code === "ESRCH"; }
@@ -481,4 +493,4 @@ if (require.main === module) main(process.argv.slice(2)).then(result => {
   process.exitCode = ["ok", "usage", "version"].includes(result.status) ? 0 : 1;
 }).catch(() => { process.stdout.write('{"status":"internal_error","complete":false}\n'); process.exitCode = 1; });
 
-module.exports = { EventParser, resolveLaunch, isolatedEnv, setupMacKeychain, DENIED_TOOLS, RUNTIME_CONFIG, CLI_MODES, checkInstall, parseArgs, resolveMode, main };
+module.exports = { EventParser, resolveLaunch, isolatedEnv, setupMacKeychain, DENIED_TOOLS, RUNTIME_CONFIG, CLI_MODES, checkInstall, parseArgs, resolveMode, terminateTree, main };

@@ -4,9 +4,9 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { spawnSync, spawn } = require("node:child_process");
 const { createHash } = require("node:crypto");
-const { resolveLaunch, isolatedEnv, setupMacKeychain, resolveMode, DENIED_TOOLS } = require("../scripts/zcode-chat.js");
+const { resolveLaunch, isolatedEnv, setupMacKeychain, resolveMode, DENIED_TOOLS, terminateTree } = require("../scripts/zcode-chat.js");
 const { validateReview, strictJson } = require("../scripts/review.js");
 const { cleanEnv, fixtureCliEnv } = require("./support/env.js");
 
@@ -412,4 +412,50 @@ test("SKILL.md, the release manifest and the wrapper agree on one version", () =
   const reported = JSON.parse(spawnSync(process.execPath, [wrapper, "--version"], { encoding: "utf8", env: cleanEnv() }).stdout);
   assert.equal(declared[1], manifest.version);
   assert.equal(reported.version, manifest.version);
+});
+
+// ---------------------------------------------------------------------------
+// Windows: the tree terminator resolves taskkill.exe below SystemRoot and never
+// spawns a bare name (under a durable job the PATH holds only the Node
+// directory). Both cases use a short-lived Node child this test owns; the
+// result is null either way, because a successful taskkill still does not
+// prove that descendants are gone.
+// ---------------------------------------------------------------------------
+const win32 = { skip: process.platform !== "win32" && "native Windows taskkill branch" };
+function liveChild() {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"],
+    { stdio: "ignore", env: cleanEnv(), windowsHide: true, shell: false });
+  child.closed = new Promise(resolve => child.once("close", resolve));
+  return child;
+}
+const pidAlive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; } };
+// systemTool() resolves the tool below SystemRoot at call time; the sandbox
+// stays in place until the async run has settled.
+async function withSystemRoot(dir, run) {
+  const saved = process.env.SystemRoot;
+  process.env.SystemRoot = dir;
+  try { return await run(); } finally { process.env.SystemRoot = saved; }
+}
+
+test("Windows: terminateTree ends a live root through the tool resolved below SystemRoot and claims no cleanup", win32, async () => {
+  const child = liveChild();
+  try {
+    assert.equal(pidAlive(child.pid), true);
+    assert.equal(await terminateTree(child), null, "an exited root or a successful taskkill does not prove descendants gone");
+    await child.closed;
+    assert.equal(pidAlive(child.pid), false);
+  } finally { try { child.kill("SIGKILL"); } catch {} await child.closed; }
+});
+
+test("Windows: an unresolvable taskkill.exe signals nothing, never falls back to a bare name and still claims no cleanup", win32, async () => {
+  const missing = path.join(root, "no-system32");
+  fs.mkdirSync(missing, { recursive: true });
+  const child = liveChild();
+  try {
+    // The test PATH does contain System32: a bare name would be found there
+    // and would kill the root. The root must stay alive.
+    assert.equal(await withSystemRoot(missing, () => terminateTree(child)), null);
+    await new Promise(resolve => setTimeout(resolve, 500));
+    assert.equal(pidAlive(child.pid), true, "nothing may be signalled when the tool cannot be resolved");
+  } finally { try { child.kill("SIGKILL"); } catch {} await child.closed; }
 });
