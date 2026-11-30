@@ -22,7 +22,7 @@ const EXIT_UNKNOWN = 2;
 // Format 4 binds the completion record to the shard archive plan. Jobs written
 // by earlier formats no longer verify after the upgrade and report unknown, as
 // any job does once its pinned runtime scripts change.
-const FORMAT = 4;
+const FORMAT = 5;
 const CANCEL_GRACE_MS = 5000;
 const CANCEL_KILL_WAIT_MS = 2000;
 const HASH = /^[a-f0-9]{64}$/;
@@ -408,6 +408,12 @@ function readExecution(job, requestDigest, request) {
       execution.ended_ms < execution.started_ms ||
       !["child_exit", "cancelled", "spawn_error", "slot_busy", "supervisor_timeout"].includes(execution.reason) ||
       typeof execution.batch_started !== "boolean" || typeof execution.batch_exit_observed !== "boolean" ||
+      typeof execution.batch_spawn_requested !== "boolean" ||
+      !(execution.batch_spawn_error === null || typeof execution.batch_spawn_error === "string") ||
+      !(execution.signal_delivery === null || (typeof execution.signal_delivery === "object" &&
+        Array.isArray(execution.signal_delivery.undelivered) &&
+        execution.signal_delivery.undelivered.every(item => typeof item === "string") &&
+        typeof execution.signal_delivery.closed === "boolean")) ||
       ![true, false, null].includes(execution.termination_confirmed) ||
       ![true, false, null].includes(execution.batch_group_gone) ||
       !(execution.exit_code === null || Number.isInteger(execution.exit_code)) ||
@@ -416,12 +422,26 @@ function readExecution(job, requestDigest, request) {
       typeof execution.slot_release_eligible !== "boolean" ||
       typeof execution.receipt_exists !== "boolean" || !execution.outputs) throw new Error("execution schema");
   const started = readJson(path.join(job, "started.json"));
-  if (started.started_ms !== execution.started_ms || started.batch_started !== execution.batch_started) throw new Error("execution start mismatch");
-  if (!execution.batch_started && (execution.exit_code !== null || execution.signal !== null ||
-      !["cancelled", "slot_busy"].includes(execution.reason) || execution.batch_exit_observed ||
-      execution.termination_confirmed !== true)) throw new Error("unstarted execution");
-  if (execution.batch_started && !["cancelled", "supervisor_timeout"].includes(execution.reason) && !execution.batch_exit_observed) throw new Error("unobserved exit");
-  if (execution.batch_started && execution.termination_confirmed === true) throw new Error("unproven descendant termination");
+  if (started.started_ms !== execution.started_ms || started.batch_spawn_requested !== execution.batch_spawn_requested) throw new Error("execution start mismatch");
+  // Three lifecycles are distinct (V2.2.3): never asked to start, asked and
+  // failed to start, and started.
+  if (!execution.batch_spawn_requested) {
+    if (execution.batch_started || execution.batch_exit_observed || execution.exit_code !== null || execution.signal !== null ||
+        !["cancelled", "slot_busy"].includes(execution.reason) || execution.termination_confirmed !== true ||
+        execution.signal_delivery !== null) throw new Error("unstarted execution");
+  } else if (!execution.batch_started) {
+    // Creation was requested and never observed: it failed with a reported
+    // code, and what was attempted has closed. No process ran under this job.
+    if (typeof execution.batch_spawn_error !== "string" || !execution.batch_spawn_error || !execution.batch_exit_observed ||
+        execution.termination_confirmed === false || execution.batch_group_gone !== null) throw new Error("failed spawn record");
+  } else {
+    if (execution.batch_spawn_error !== null) throw new Error("spawn error after a started process");
+    if (!["cancelled", "supervisor_timeout"].includes(execution.reason) && !execution.batch_exit_observed) throw new Error("unobserved exit");
+    if (execution.termination_confirmed === true) throw new Error("unproven descendant termination");
+  }
+  // A cancellation of a launched batch carries what its signals came to; nothing else does.
+  const cancelled = ["cancelled", "supervisor_timeout"].includes(execution.reason);
+  if (execution.batch_spawn_requested ? cancelled !== (execution.signal_delivery !== null) : execution.signal_delivery !== null) throw new Error("delivery record mismatch");
   for (const name of ["stdout.json", "stderr.log"]) matchesFingerprint(path.join(job, name), execution.outputs[name]);
   let archiveBinding = "none_no_receipt";
   if (execution.receipt_exists) {
@@ -581,19 +601,37 @@ async function stopBatch(child, closed) {
   // (pid reuse): only the close is awaited then. On POSIX the group is still
   // signalled after the root is gone: members may outlive it.
   const targetable = () => process.platform !== "win32" || !exitObserved(child);
-  const undelivered = targetable() ? [signalBatch(child, false)] : [];
+  const attempted = targetable() ? [signalBatch(child, false)] : [];
   const deadline = Date.now() + CANCEL_GRACE_MS;
   while (Date.now() < deadline && (!closed() || groupGone(child) === false)) await pause(25);
   if (!closed() || groupGone(child) === false) {
-    if (targetable()) undelivered.push(signalBatch(child, true));
+    if (targetable()) attempted.push(signalBatch(child, true));
     const killDeadline = Date.now() + CANCEL_KILL_WAIT_MS;
     while (!closed() && Date.now() < killDeadline) await pause(25);
   }
   // A batch that did not close after a signal that was not accepted is
   // diagnosable, never silent, and is not reported as terminated.
-  const failed = undelivered.filter(Boolean);
-  if (!closed() && failed.length) process.stderr.write(`batch tree signal not delivered: ${failed.join(", ")}\n`);
+  const undelivered = attempted.filter(Boolean);
+  if (!closed() && undelivered.length) process.stderr.write(`batch tree signal not delivered: ${undelivered.join(", ")}\n`);
   if (!closed()) child.unref();
+  // The facts of the attempt, for the execution record: whether the batch was
+  // observed to close, and every signal request that was not accepted.
+  return { closed: closed(), undelivered };
+}
+// What the worker observed about the batch process, in the order it can be
+// observed. A ChildProcess object is a request to start, not a process:
+// "started" is the 'spawn' event, the exit is the 'close' event, and a failed
+// creation is an 'error' event before either (V2.2.3). A refused kill() is
+// never a spawn error.
+function batchFacts({ child, spawned, closed, spawnError }) {
+  const requested = child !== null;
+  return {
+    batch_spawn_requested: requested,
+    batch_started: requested && spawned === true,
+    batch_spawn_error: requested && spawned !== true && spawnError ? spawnError : null,
+    batch_exit_observed: closed !== null,
+    exit_code: closed?.code ?? null, signal: closed?.signal ?? null,
+  };
 }
 async function waitForJob(jobPath, waitMs = 1000) {
   if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 60000) throw new Error("wait must be 0..60000 ms");
@@ -622,7 +660,7 @@ async function worker(jobPath) {
   let err;
   try { err = fs.openSync(path.join(job, "stderr.log"), "wx", 0o600); }
   catch (error) { fs.closeSync(out); throw error; }
-  let child = null, reason = "child_exit", closed = null, spawnError = null, exited;
+  let child = null, reason = "child_exit", closed = null, spawnError = null, spawned = false, delivery = null, exited;
   let slot = null, slotReleaseEligible = false, slotError = null;
   const slotAbort = new AbortController();
   let requested = fs.existsSync(path.join(job, "cancel.request"));
@@ -653,7 +691,10 @@ async function worker(jobPath) {
         windowsHide: true, stdio: ["ignore", out, err], env: fixtureEnv(job, request),
       });
       if (child) {
-        // A refused kill() is reported by stopBatch(); it is not a spawn error.
+        // A ChildProcess object is a request to start, not a process: "started"
+        // is its 'spawn' event. A refused kill() is reported by stopBatch();
+        // it is not a spawn error.
+        child.once("spawn", () => { spawned = true; });
         child.once("error", error => { if (error.syscall !== "kill") spawnError = error.code || "error"; });
         exited = new Promise(resolve => {
           child.once("close", (code, signal) => { closed = { code, signal }; resolve(); });
@@ -671,7 +712,7 @@ async function worker(jobPath) {
   } finally { fs.closeSync(out); fs.closeSync(err); }
   try {
     writeOnce(path.join(job, "started.json"), { supervisor_pid: process.pid,
-      batch_pid: child?.pid ?? null, started_ms, batch_started: child !== null });
+      batch_pid: child?.pid ?? null, started_ms, batch_spawn_requested: child !== null });
     if (child) {
       if (fs.existsSync(path.join(job, "cancel.request"))) requestCancel();
       const timedOut = new Promise(resolve => { deadline = setTimeout(() => {
@@ -680,7 +721,10 @@ async function worker(jobPath) {
       await Promise.race([exited, cancellation, timedOut]);
       if (requested) {
         if (reason !== "supervisor_timeout") reason = "cancelled";
-        await stopBatch(child, () => closed !== null);
+        // What the signals came to is part of the record, not only a line on
+        // stderr: status() and verify() can tell a refused delivery from an
+        // observed close (V2.2.3).
+        delivery = await stopBatch(child, () => closed !== null);
       } else if (spawnError) reason = "spawn_error";
     }
   } catch (error) {
@@ -721,12 +765,12 @@ async function worker(jobPath) {
   writeOnce(path.join(job, "execution.json"), {
     format: FORMAT, request_sha256: requestDigest, started_ms, ended_ms: Date.now(), reason,
     slot_acquired: slot !== null, slot_released: false, slot_release_eligible: slotReleaseEligible, slot_error: slotError,
-    batch_started: child !== null, batch_exit_observed: closed !== null,
-    exit_code: closed?.code ?? null, signal: closed?.signal ?? null, receipt_exists, outputs,
+    ...batchFacts({ child, spawned, closed, spawnError }),
+    receipt_exists, outputs,
     // Exiting the batch/group cannot prove that a detached provider descendant
     // stopped. Report this uncertainty instead of treating signal delivery as proof.
     termination_confirmed: child ? (requested ? false : null) : true,
-    batch_group_gone: groupGone(child), ...(spawnError ? { spawn_error: spawnError } : {}),
+    batch_group_gone: groupGone(child), signal_delivery: delivery,
   });
   // The completion record states the shard evidence it promises: the plan
   // that defines the expected archive set. The set is checked here before
@@ -790,4 +834,4 @@ if (require.main === module) {
     process.exitCode = EXIT_UNKNOWN;
   });
 }
-module.exports = { start, submit, status, waitForJob, cancel, verify, resolveArgs, signalBatch, signalPosix, signalWithTaskkill, stopBatch, ADMISSION };
+module.exports = { start, submit, status, waitForJob, cancel, verify, resolveArgs, signalBatch, signalPosix, signalWithTaskkill, stopBatch, batchFacts, ADMISSION };
