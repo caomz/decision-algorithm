@@ -59,7 +59,17 @@ else {
 }
 `);
 const posix = { skip: process.platform === "win32" && "POSIX process-group fixture; native Windows lifecycle remains gated" };
-const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; } };
+// Only ESRCH proves a recorded pid is gone. EPERM/EACCES mean it exists but
+// cannot be signalled, so it stays on the survivor list; any other result is
+// an error and never reads as gone (a survivor must not vanish from this list).
+const alive = pid => {
+  try { process.kill(pid, 0); return true; }
+  catch (error) {
+    if (error.code === "ESRCH") return false;
+    if (error.code === "EPERM" || error.code === "EACCES") return true;
+    throw new Error(`pid ${pid}: existence unknown (${error.code})`);
+  }
+};
 const pidOf = tag => fs.existsSync(path.join(pidDir, tag + ".pid")) ? Number(fs.readFileSync(path.join(pidDir, tag + ".pid"), "utf8")) : null;
 const launched = tag => fs.existsSync(path.join(pidDir, tag + ".launched"));
 
@@ -89,6 +99,9 @@ test("phase A: a wrapper failure envelope is a normal end; later shards still ru
   assert.equal(r.shards[1].status, "ok");
   assert.equal(launched("normal-failure-OK"), true, "a business failure must not stop independent shards");
   assert.equal(r.receipt.batch.halted, null);
+  // A normal end never escalates: no force was attempted and none is reported.
+  assert.equal(r.shards[0].supervisor_force_attempted, false);
+  assert.equal(r.shards[0].supervisor_force_outcome, "not_attempted");
 });
 
 test("phase A: a wrapper that dies without a receipt leaves cleanup unconfirmed and no later shard starts", () => {
@@ -112,6 +125,16 @@ test("phase A: a supervisor timeout with a surviving child stops the batch and l
   assert.equal(r.shards[1].status, "not_started");
   assert.equal(launched("timeout-OK"), false);
   assert.deepEqual(r.survivors, [], "no descendant recorded by this test may outlive the batch");
+  // Entering the escalation branch and what the signal call returned are two
+  // separate facts, and neither is a cleaned tree: the receipt states the
+  // outcome it observed and keeps the tree UNKNOWN.
+  assert.equal(r.shards[0].supervisor_force_attempted, true);
+  assert.match(r.shards[0].supervisor_force_outcome,
+    /^(taskkill (exit \d+|started; exit not observed)|process group SIGKILL accepted)$/,
+    `unexpected force outcome: ${r.shards[0].supervisor_force_outcome}`);
+  assert.equal(r.shards[0].supervisor_tree_cleanup, "UNKNOWN");
+  assert.equal(r.receipt.batch.halted, "cleanup_unconfirmed");
+  assert.equal(r.receipt.shards[0].retried, false, "nothing is replayed");
 });
 
 test("phase A: a same-group descendant is killed after the root exited, and the batch still stops", posix, () => {

@@ -1,0 +1,527 @@
+{
+  "format": 1,
+  "round": "V2.2.2 final close-out of PR #42",
+  "purpose": "Evidence of the close-out round requested by the independent review of PR #42. Supersedes nothing: the first-failure records of the 2026-11-29 10:25 round stay in v222-windows-acceptance.json and in 09; corrections are marked there.",
+  "sha": {
+    "review_baseline_head": "283d31685bbba9a83023fb4036ff23ca6369439d",
+    "original_base": "7f50073c4b63142c84e2e068e92c3a49296e352c",
+    "start": "283d31685bbba9a83023fb4036ff23ca6369439d",
+    "code_under_test": "ac6620a59a50d40988e581305695bfbeb42d7ac0",
+    "code_under_test_tree": "d76e3690f90ef662afc3c983c304d189075b26f1",
+    "commits": [
+      {
+        "sha": "ac6620a59a50d40988e581305695bfbeb42d7ac0",
+        "subject": "test(zmx): verify fixture lifecycle and source normalization"
+      },
+      {
+        "sha": "8c52d1fcec2621240e7276ba17632da2dcaf28bc",
+        "subject": "test(mmx): harden durable cancellation and archive verification"
+      },
+      {
+        "sha": "34141961822fd88f65d8eee21a4e1db45780d2e3",
+        "subject": "fix(mmx): preserve accurate cancellation delivery diagnostics"
+      }
+    ],
+    "note": "every acceptance run below executed on a clean worktree at code_under_test; the commit that adds this record changes documentation only"
+  },
+  "environment": {
+    "os": "Microsoft Windows 11 家庭版 10.0.26200 (Windows native, no WSL)",
+    "powershell": "7.6.3 Core",
+    "cpu": "13th Gen Intel(R) Core(TM) i7-1360P, 16 logical processors",
+    "node": "v22.23.4",
+    "git": "2.55.0.windows.3 (core.autocrlf=true, no .gitattributes)",
+    "python": "3.12.10 at C:\\Users\\AI\\AppData\\Local\\Programs\\Python\\Python312\\python.exe; pytest 9.1.1; ruff 0.12.10 (run with -p no:devtools: a broken global devtools plugin, not a repo dependency)",
+    "core_autocrlf": true,
+    "cli": "zcode-app-cli and mmx-cli are installed under D:\\hyperframes-video-mz\\node-global; NOT invoked in this round (package.json version could not be read through that path; the 2026-11-29 10:25 round recorded zcode-app-cli 3.18.1-46 / mmx 1.0.29)",
+    "isolation": "Launcher mirrors the CI env -i (PATH = Node dir + System32 + Windows, private HOME/TEMP sandbox, CI=true, LANG=C.UTF-8); 17 whitelisted keys. The official offline entry per suite refuses to start if a provider launcher is installed beside node (none is).",
+    "host_load": "the host ran 47 unrelated node.exe processes during the run; Node start-up and timers were at times delayed by hundreds of ms. The tests' own patience bounds (FIXTURE_DEADLINE_MS etc.) were not changed.",
+    "difference_from_ci": "CI: Node 22.23.5 / Python 3.11 on Linux (plus node --check only on macOS/Windows). Here: Node 22.23.4 / Python 3.12.10 on native Windows."
+  },
+  "acceptance": {
+    "order": "sequential; no two heavy suites at the same time",
+    "runs": [
+      {
+        "step": 1,
+        "name": "signal, archive and PID checks (targeted)",
+        "command": "node skills/mmx/tests/support/offline-test.js skills/mmx/tests/mmx-job-signal.test.js skills/mmx/tests/mmx-job.test.js",
+        "started_at": "2026-11-29T13:10:33.536Z",
+        "ended_at": "2026-11-29T13:11:34.505Z",
+        "elapsed_ms": 60962,
+        "exit_code": 0,
+        "killed_by_watchdog": false,
+        "tests": 60,
+        "pass": 53,
+        "fail": 0,
+        "skipped": 7,
+        "cancelled": 0,
+        "log": {
+          "file": "01-targeted/s1-signal-archive-pid.log",
+          "sha256_lf": "3c1890b61d0f345cb18382be697b659b25ad1fd88761c30936a58c0219d237ff",
+          "lines": 373
+        }
+      },
+      {
+        "step": 2,
+        "name": "durable active-cancel (targeted by test name)",
+        "command": "node skills/mmx/tests/support/offline-test.js --test-name-pattern=cancel|pid probe|placeholder|replay skills/mmx/tests/mmx-job.test.js",
+        "started_at": "2026-11-29T13:11:46.167Z",
+        "ended_at": "2026-11-29T13:12:02.372Z",
+        "elapsed_ms": 16202,
+        "exit_code": 0,
+        "killed_by_watchdog": false,
+        "tests": 10,
+        "pass": 8,
+        "fail": 0,
+        "skipped": 2,
+        "cancelled": 0,
+        "log": {
+          "file": "01-targeted/s2-durable-active-cancel.log",
+          "sha256_lf": "f1a9be971325d5824d4e88740e63f254df22feea6d969a68656a91427eb58dcf",
+          "lines": 72
+        }
+      },
+      {
+        "step": 3,
+        "name": "W2 stdin lifecycle probe",
+        "command": "node skills/mmx/tests/support/offline-test.js skills/mmx/tests/mmx-job-fixture.test.js",
+        "started_at": "2026-11-29T13:12:14.642Z",
+        "ended_at": "2026-11-29T13:12:28.025Z",
+        "elapsed_ms": 13379,
+        "exit_code": 0,
+        "killed_by_watchdog": false,
+        "tests": 5,
+        "pass": 5,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "log": {
+          "file": "01-targeted/s3-w2-fixture-lifecycle.log",
+          "sha256_lf": "0663e75d77b2a0630dbd9feaa2aacce402c893b6c2c13f417b380c92c8733995",
+          "lines": 45
+        },
+        "scenarios": {
+          "eof-before-delay": {
+            "receipts": 1,
+            "exit_observed": true,
+            "close_observed": true,
+            "receipt_at_ms": 1402,
+            "eof_at_ms": "541",
+            "fixture_stdin_ended": true,
+            "exit_code": 0,
+            "receipt_to_exit_ms": 44
+          },
+          "eof-within-grace": {
+            "receipts": 1,
+            "exit_observed": true,
+            "close_observed": true,
+            "receipt_at_ms": 619,
+            "eof_at_ms": "613",
+            "fixture_stdin_ended": true,
+            "exit_code": 0,
+            "receipt_to_exit_ms": 38
+          },
+          "stdin-never-closed": {
+            "receipts": 1,
+            "exit_observed": true,
+            "close_observed": true,
+            "receipt_at_ms": 4285,
+            "eof_at_ms": "null",
+            "fixture_stdin_ended": false,
+            "exit_code": 0,
+            "receipt_to_exit_ms": 43
+          },
+          "eof-near-grace": {
+            "receipts": 1,
+            "exit_observed": true,
+            "close_observed": true,
+            "receipt_at_ms": 2614,
+            "eof_at_ms": "2609",
+            "fixture_stdin_ended": true,
+            "exit_code": 0,
+            "receipt_to_exit_ms": 40
+          },
+          "transport-failure": {
+            "receipts": 1,
+            "exit_observed": true,
+            "close_observed": true,
+            "receipt_at_ms": 2265,
+            "eof_at_ms": "2020",
+            "fixture_stdin_ended": true,
+            "exit_code": 1,
+            "receipt_to_exit_ms": 48
+          }
+        }
+      },
+      {
+        "step": 4,
+        "name": "skills/zcode full",
+        "command": "node skills/zcode/tests/support/offline-test.js skills/zcode/tests/**/*.test.js",
+        "started_at": "2026-11-29T13:12:44.183Z",
+        "ended_at": "2026-11-29T13:13:29.635Z",
+        "elapsed_ms": 45447,
+        "exit_code": 0,
+        "killed_by_watchdog": false,
+        "tests": 103,
+        "pass": 97,
+        "fail": 0,
+        "skipped": 6,
+        "cancelled": 0,
+        "log": {
+          "file": "02-full/s4-zcode-full.log",
+          "sha256_lf": "34ebaf7dcf827497a6b8be4bf34eb796e65384c95924b1de784f8eb45c432880",
+          "lines": 628
+        }
+      },
+      {
+        "step": 5,
+        "name": "skills/mmx full",
+        "command": "node skills/mmx/tests/support/offline-test.js skills/mmx/tests/**/*.test.js",
+        "started_at": "2026-11-29T13:13:41.100Z",
+        "ended_at": "2026-11-29T13:14:35.272Z",
+        "elapsed_ms": 54167,
+        "exit_code": 0,
+        "killed_by_watchdog": false,
+        "tests": 189,
+        "pass": 172,
+        "fail": 0,
+        "skipped": 17,
+        "cancelled": 0,
+        "log": {
+          "file": "02-full/s5-mmx-full.log",
+          "sha256_lf": "c7b66ccfb97e5a680c3b63d38e983d721f6c8bbfc4a9fc53b945ddbbbd18ec7c",
+          "lines": 1152
+        },
+        "w2_scenarios_under_suite_load": {
+          "eof-before-delay": {
+            "receipts": 1,
+            "exit_observed": true,
+            "close_observed": true,
+            "receipt_at_ms": 1107,
+            "eof_at_ms": "60",
+            "fixture_stdin_ended": true,
+            "exit_code": 0,
+            "receipt_to_exit_ms": 126
+          },
+          "eof-within-grace": {
+            "receipts": 1,
+            "exit_observed": true,
+            "close_observed": true,
+            "receipt_at_ms": 649,
+            "eof_at_ms": "637",
+            "fixture_stdin_ended": true,
+            "exit_code": 0,
+            "receipt_to_exit_ms": 298
+          },
+          "stdin-never-closed": {
+            "receipts": 1,
+            "exit_observed": true,
+            "close_observed": true,
+            "receipt_at_ms": 2299,
+            "eof_at_ms": "null",
+            "fixture_stdin_ended": false,
+            "exit_code": 0,
+            "receipt_to_exit_ms": 58
+          },
+          "eof-near-grace": {
+            "receipts": 1,
+            "exit_observed": true,
+            "close_observed": true,
+            "receipt_at_ms": 2106,
+            "eof_at_ms": "2095",
+            "fixture_stdin_ended": true,
+            "exit_code": 0,
+            "receipt_to_exit_ms": 45
+          },
+          "transport-failure": {
+            "receipts": 1,
+            "exit_observed": true,
+            "close_observed": true,
+            "receipt_at_ms": 276,
+            "eof_at_ms": "17",
+            "fixture_stdin_ended": true,
+            "exit_code": 1,
+            "receipt_to_exit_ms": 83
+          }
+        }
+      },
+      {
+        "step": 6,
+        "name": "skills/zcode-mmx-review full",
+        "command": "node skills/zcode-mmx-review/tests/support/offline-test.js skills/zcode-mmx-review/tests/**/*.test.js",
+        "started_at": "2026-11-29T13:14:50.089Z",
+        "ended_at": "2026-11-29T13:15:38.986Z",
+        "elapsed_ms": 48892,
+        "exit_code": 0,
+        "killed_by_watchdog": false,
+        "tests": 282,
+        "pass": 275,
+        "fail": 0,
+        "skipped": 7,
+        "cancelled": 0,
+        "log": {
+          "file": "02-full/s6-cross-full.log",
+          "sha256_lf": "0ee3f5237ec868a24862055a24caade97c4496816daa639a01a8d115baebda96",
+          "lines": 1903
+        }
+      },
+      {
+        "step": 7,
+        "name": "Python tests (CI commands with -p no:devtools)",
+        "runs": [
+          {
+            "command": "C:/Users/AI/AppData/Local/Programs/Python/Python312/python.exe -m pytest tests -q -p no:cacheprovider -p no:devtools",
+            "started_at": "2026-11-29T13:16:35.745Z",
+            "ended_at": "2026-11-29T13:16:41.780Z",
+            "elapsed_ms": 6031,
+            "exit_code": 0,
+            "result": "151 passed in 4.48s"
+          },
+          {
+            "command": "C:/Users/AI/AppData/Local/Programs/Python/Python312/python.exe -m pytest skills/modern-thinking-tools/tests -q -p no:cacheprovider -p no:devtools",
+            "started_at": "2026-11-29T13:16:42.207Z",
+            "ended_at": "2026-11-29T13:16:46.968Z",
+            "elapsed_ms": 4759,
+            "exit_code": 0,
+            "result": "19 passed, 1 skipped in 3.25s"
+          },
+          {
+            "command": "C:/Users/AI/AppData/Local/Programs/Python/Python312/python.exe -m pytest skills/lead-acquisition-coach/tests -q -p no:cacheprovider -p no:devtools",
+            "started_at": "2026-11-29T13:16:47.384Z",
+            "ended_at": "2026-11-29T13:16:58.901Z",
+            "elapsed_ms": 11515,
+            "exit_code": 0,
+            "result": "8 passed in 10.07s"
+          }
+        ]
+      },
+      {
+        "step": 7,
+        "name": "static check",
+        "runs": [
+          {
+            "command": "python -m ruff check <every .py this branch touches> tests skills/lead-acquisition-coach/scripts skills/lead-acquisition-coach/tests skills/modern-thinking-tools skills/decision-algorithm skills/mmx/scripts",
+            "result": "All checks passed!",
+            "exit_code": 0
+          },
+          {
+            "command": "python -m ruff check .",
+            "result": "1 pre-existing I001 at .github/scripts/zmx-userns-exec.py:13 (introduced by 7ee762b, before the base; file not touched by this branch)",
+            "exit_code": 1
+          }
+        ],
+        "log": "03-python/s7d-ruff.log"
+      },
+      {
+        "step": 8,
+        "name": "offline doctor",
+        "command": "C:/Users/AI/.workbuddy/binaries/node/versions/22.23.4-6/node.exe skills/zcode-mmx-review/scripts/review-run.js doctor --offline --json",
+        "exit_code": 0,
+        "result": {
+          "status": "ok",
+          "mode": "offline",
+          "platform": "win32",
+          "checks_ok": "19/19",
+          "real_api": "not_called",
+          "cli": "unchecked",
+          "note": "proves only that the manifest matches local files; it does not vouch for provenance or CLI readiness"
+        }
+      },
+      {
+        "step": 9,
+        "name": "release pin consistency (independent re-hash)",
+        "manifest_version": "1.5.1",
+        "files": 19,
+        "lf_match": 19,
+        "mismatches": [],
+        "crlf_on_disk": 19,
+        "note": "digests in .zcode-release.json are taken over LF-normalized bytes; all 19 files are CRLF on disk under core.autocrlf"
+      },
+      {
+        "step": 10,
+        "name": "git diff / git diff --check / leftover test processes",
+        "result": "clean worktree before each run (dirty = empty in every meta); git diff --check clean for the three code commits; no test-owned process left behind (probe markers and worktree paths: 0 node.exe; teardown unconfirmed: 0; ESOCKTNOSUPPORT: 0)"
+      }
+    ],
+    "first_failures_during_acceptance": 0,
+    "log_hygiene": "TAP logs only; no host environment value was inherited by any run (whitelist), and no key/token/secret/proxy value from the host environment appears in the logs"
+  },
+  "development_first_failures": {
+    "note": "Kept as recorded in the local archive 01-targeted/FAILURES.md. All four were defects in the new tests or probes themselves, found before the acceptance runs and fixed; none was a product defect and none was hidden by a re-run.",
+    "items": [
+      {
+        "id": "F-D1",
+        "where": "skills/mmx/tests/mmx-job-signal.test.js",
+        "kind": "test defect",
+        "detail": "run 1 passed vacuously (options passed as two arguments, body never ran); run 2 exit 1 (13/1): a sync finally restored SystemRoot before the async stopBatch settled, so the second signal reached the real taskkill (exit 128); fixed (async helper); run 3 14/14, grace 7037 ms"
+      },
+      {
+        "id": "F-D2",
+        "where": "probes/force-outcome-probe.js (outside the repo)",
+        "kind": "probe defect",
+        "detail": "run 1 omitted the offline fixture contract: the batch reached the production wrapper mmx-chat.js, which found no launcher on the Node-only PATH and returned cli_missing (mmx-chat.js:699-702): zero CLI starts, zero provider requests; run 2: wrapper lacked require('node:fs'), child_error; runs 3-4 valid"
+      },
+      {
+        "id": "F-D3",
+        "where": "skills/mmx/tests/mmx-job-fixture.test.js",
+        "kind": "test defect",
+        "detail": "run 1 exit 1 (0/5): a timestamp field shadowed the parsed receipt in the result object; run 2 5/5"
+      },
+      {
+        "id": "F-D4",
+        "where": "skills/lead-acquisition-coach/tests/test_source_verify.py",
+        "kind": "test defect",
+        "detail": "run 1 (2 failed/6 passed): byte slicing broke multi-byte UTF-8, so the fixture failed to decode instead of failing the hash; fixed (character-level change); run 2 8 passed"
+      }
+    ]
+  },
+  "native_observations": {
+    "escalation_force_outcome": {
+      "platform": "win32",
+      "node": "v22.23.4",
+      "rounds": [
+        {
+          "outcome": "taskkill exit 0",
+          "cleanup_ms": 5712,
+          "local_cleanup": "unconfirmed",
+          "tree": "UNKNOWN"
+        },
+        {
+          "outcome": "taskkill exit 0",
+          "cleanup_ms": 5726,
+          "local_cleanup": "unconfirmed",
+          "tree": "UNKNOWN"
+        },
+        {
+          "outcome": "taskkill exit 0",
+          "cleanup_ms": 5752,
+          "local_cleanup": "unconfirmed",
+          "tree": "UNKNOWN"
+        },
+        {
+          "outcome": "taskkill exit 0",
+          "cleanup_ms": 5707,
+          "local_cleanup": "unconfirmed",
+          "tree": "UNKNOWN"
+        }
+      ],
+      "before_bounded_wait": "taskkill started; exit not observed in 4/4 rounds (the wrapper closes before taskkill's own exit is delivered)"
+    },
+    "pid_zero_probe": {
+      "platform": "win32",
+      "node": "v22.23.4",
+      "cases": {
+        "live_child": "alive",
+        "after_close": "ESRCH",
+        "after_close_300ms": "ESRCH",
+        "pid_99999999_never_allocated": "ESRCH",
+        "pid_4_system": "EPERM",
+        "pid_0_self_group": "alive(self)"
+      }
+    },
+    "placeholder_on_windows": "the cancelled batch leaves an ordinary 0-byte receipt.json natively; a directory in its place has statSync().size 0 on Windows, which the old receiptWritten() took as a legitimate placeholder"
+  },
+  "review_items": [
+    {
+      "item": "signalBatch delivery contract",
+      "status": "FIXED",
+      "where": "skills/mmx/scripts/mmx-job.js signalChild()/signalPosix()/signalWithTaskkill()/signalBatch(), worker error listener",
+      "tests": [
+        "mmx-job-signal.test.js (14)",
+        "cancel after the batch started observes the batch exit and keeps the slot held"
+      ]
+    },
+    {
+      "item": "Windows escalation diagnostics",
+      "status": "FIXED",
+      "where": "skills/mmx/scripts/batch-safety.js supervisor_force_outcome",
+      "tests": [
+        "batch-cleanup.test.js phase A timeout case",
+        "force-outcome-probe (native, 4/4 taskkill exit 0)"
+      ]
+    },
+    {
+      "item": "PID probe false pass",
+      "status": "FIXED",
+      "where": "skills/mmx/tests/mmx-job.test.js pidState()",
+      "tests": [
+        "pid probe: only ESRCH reads as gone..."
+      ]
+    },
+    {
+      "item": "event file readiness race",
+      "status": "FIXED",
+      "where": "skills/mmx/tests/mmx-job.test.js publishedJson()/awaitRecord()/awaitBatchStart()",
+      "tests": [
+        "cancel after the batch started...",
+        "two jobs in different directories share one cross-session slot",
+        "permanent worker claim survives a supervisor crash...",
+        "completion publication failure..."
+      ]
+    },
+    {
+      "item": "cancel semantics",
+      "status": "VERIFIED_EXISTING (strengthened)",
+      "where": "skills/mmx/tests/mmx-job.test.js",
+      "tests": [
+        "cancel after the batch started..."
+      ]
+    },
+    {
+      "item": "archive integrity boundary",
+      "status": "FIXED (lstat hardening) + tests",
+      "where": "skills/mmx/scripts/mmx-job.js receiptWritten(); six 'archive:' tests",
+      "tests": [
+        "archive: ... (6)"
+      ]
+    },
+    {
+      "item": "W2 fixture lifecycle",
+      "status": "VERIFIED_EXISTING",
+      "where": "skills/mmx/scripts/mmx-job-fixture.js (unchanged)",
+      "tests": [
+        "mmx-job-fixture.test.js (5)"
+      ]
+    },
+    {
+      "item": "W3 parallelism",
+      "status": "VERIFIED_EXISTING (strengthened; first-failure cause NOT_EVALUATED)",
+      "where": "skills/zcode/tests/zcode-batch.test.js",
+      "tests": [
+        "actual parallelism never exceeds --concurrency"
+      ]
+    },
+    {
+      "item": "W5 LF normalization",
+      "status": "VERIFIED_EXISTING (tests + contract statement)",
+      "where": "skills/lead-acquisition-coach/scripts/read_source.py, validate_package.py, README.md, tests/test_source_verify.py"
+    },
+    {
+      "item": "W6 comment",
+      "status": "FIXED (comment only)",
+      "where": "tests/test_decision_finalizer.py"
+    },
+    {
+      "item": "same-origin helpers in other skills",
+      "status": "NOT_FIXED (recorded as independent follow-ups)",
+      "where": "skills/zcode/scripts/batch-safety.js:283, zcode-chat.js:268, mmx-chat.js:200, mcode-verify.js:276, mmx-chat.test.js:389, batch-cleanup.test.js:62, get-biji/scripts/lock.js:49"
+    },
+    {
+      "item": "macOS native offline acceptance",
+      "status": "NOT_EVALUATED"
+    },
+    {
+      "item": "POSIX branch of the cancel-after-start path on a native POSIX host",
+      "status": "NOT_EVALUATED (Linux CI only; unit coverage of signalPosix() with fakes runs on every platform)"
+    },
+    {
+      "item": "real provider / real CLI",
+      "status": "NOT_EVALUATED (zero calls)"
+    }
+  ],
+  "external_archive": {
+    "path": "D:/python_code/github_my/zmx-v221-acceptance/windows-zmx-v221-acceptance-20261129-1025",
+    "verified": "SHA256SUMS.txt lists 156 files; all 156 verify OK (sha256sum -c after LF normalization); the archive holds exactly those files",
+    "this_round": "D:/python_code/github_my/zmx-v221-acceptance/windows-zmx-v222-closeout-20261129-2035 (outside the repo: probes/, 01-targeted/, 02-full/, 03-python/, 04-doctor-pin/, sandbox/; a SHA256SUMS.txt is written for it at the end of the round)"
+  },
+  "gates": "DURABLE_DEFAULT=DISABLED; REAL_BACKEND=DISABLED; REAL_PROVIDER=NOT_EVALUATED; default concurrency 1; automatic retries 0; MMX request/wrapper/supervisor 600/630/650 s unchanged; Windows durable slot release not supported (conservative hold kept)"
+}

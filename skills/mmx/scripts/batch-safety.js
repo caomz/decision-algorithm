@@ -78,6 +78,11 @@ function finishArchive(archive, envelope) {
 function archiveErrorCode(err) {
   return typeof err?.code === "string" ? err.code : "IO";
 }
+// A diagnostic code for the public receipt: an errno-like code only, never an
+// error message, a command line or a path.
+function diagnosticCode(err) {
+  return typeof err?.code === "string" && /^[A-Z0-9_]{1,32}$/.test(err.code) ? err.code : "ERR";
+}
 
 function sourceBytes(file) {
   const real = fs.realpathSync(file), before = fs.lstatSync(real);
@@ -97,6 +102,14 @@ function writeOnce(file, bytes) {
   finally { fs.closeSync(fd); }
 }
 function limitSeconds(n) { return Number.isSafeInteger(n) && n >= 1 && n <= 86400; }
+// Windows system tools are resolved absolutely, never through PATH: under the
+// durable job this batch runs with an allowlisted PATH that holds only the Node
+// directory, so a bare "taskkill.exe" is never found. Unresolvable means not
+// signalled and there is no bare-name fallback.
+function systemTool(name) {
+  const file = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", name);
+  return fs.existsSync(file) ? file : null;
+}
 
 function createBatch({ side, args, shards, fixedArgs, configFiles, supervisorSeconds, parseReceipt }) {
   const concurrency = args.concurrency ?? 1;
@@ -168,6 +181,16 @@ function createBatch({ side, args, shards, fixedArgs, configFiles, supervisorSec
       let code = null, signal = null, closed = false, overflow = false, stderrPresent = false, spawned = false;
       let bytes = 0, chunks = [], deadline, escalation, hardDeadline;
       let signalSent = false, forceAttempted = false;
+      // Entering the escalation branch is not a delivered signal, and a
+      // delivered signal is not a cleaned tree (supervisor_tree_cleanup stays
+      // UNKNOWN). Each force step records what the call actually returned, in
+      // fixed words plus numeric or errno codes only.
+      const forceSteps = [];
+      const force = text => { forceSteps.push(text); };
+      const forceReport = () => forceSteps.length ? forceSteps.join("; ") : "not_attempted";
+      // child.kill() returns false with no event when the target is gone and
+      // emits 'error' for a refusal; neither is a throw, so both are spelled out.
+      const killResult = accepted => accepted === true ? "accepted" : "not accepted";
       // The wrapper root leads a private process group on POSIX. Whether that
       // group is gone is the only descendant fact this supervisor can observe
       // itself. The production wrappers start the CLI in a further group of
@@ -188,8 +211,18 @@ function createBatch({ side, args, shards, fixedArgs, configFiles, supervisorSec
       const stoppedReceipt = () => errorReceipt(reason === "cancelled" ? "cancelled" :
         reason === "output_limit" || reason === "archive_error" ? "child_error" : "timeout", reason);
       let settling = false, survivorObserved = false;
-      function finish(receipt, captureHash = null, binding = false, structure = false) {
+      // Windows: true while the escalation's taskkill has started but its own
+      // exit is not observed yet, and until when finish() may wait for that.
+      let killerPending = false, killerWaitUntil = 0, killerWait = null;
+      function finish(receipt, captureHash = null, binding = false, structure = false, final = false) {
         if (done) return;
+        // The tool's own exit status is part of the cleanup record and normally
+        // arrives moments after the tree dies. Wait briefly for it: at most
+        // 1 s, and never past the hard deadline (final).
+        if (killerPending && !final && Date.now() < killerWaitUntil) {
+          if (!killerWait) killerWait = setTimeout(() => { killerWait = null; finish(receipt, captureHash, binding, structure); }, 20);
+          return;
+        }
         // A member of the batch-owned group that outlives the wrapper root is
         // cleaned up first, within a bounded grace, so the recorded lifecycle
         // describes the settled state rather than the instant the root exited.
@@ -197,14 +230,17 @@ function createBatch({ side, args, shards, fixedArgs, configFiles, supervisorSec
           settling = true; survivorObserved = true;
           clearTimeout(deadline);
           const stopSettling = Date.now() + CLEANUP_MS;
-          const kill = setTimeout(() => { try { process.kill(-child.pid, "SIGKILL"); forceAttempted = true; } catch {} }, 1500);
+          const kill = setTimeout(() => {
+            try { process.kill(-child.pid, "SIGKILL"); forceAttempted = true; force("settling process group SIGKILL accepted"); }
+            catch (error) { force(`settling process group SIGKILL ${diagnosticCode(error)}`); }
+          }, 1500);
           const poll = setInterval(() => {
             if (ownedGroup() !== "present" || Date.now() >= stopSettling) { clearTimeout(kill); clearInterval(poll); finish(receipt, captureHash, binding, structure); }
           }, 25);
           return;
         }
         done = true;
-        clearTimeout(deadline); clearTimeout(escalation); clearTimeout(hardDeadline);
+        clearTimeout(deadline); clearTimeout(escalation); clearTimeout(hardDeadline); clearTimeout(killerWait);
         active.delete(cancel);
         const ended = performance.now();
         const transport = !reason && closed && rootExited && code === 0 && signal === null && binding &&
@@ -240,6 +276,7 @@ function createBatch({ side, args, shards, fixedArgs, configFiles, supervisorSec
           supervisor_timeout_ms: supervisorSeconds * 1000, supervisor_cleanup_timeout_ms: CLEANUP_MS,
           supervisor_timeout_origin: reason === "supervisor_timeout" ? "supervisor" : reason === "batch_timeout" ? "batch" : reason ?? "none",
           supervisor_signal_sent: signalSent, supervisor_force_attempted: forceAttempted,
+          supervisor_force_outcome: forceReport(),
           local_wrapper_exit: rootExited ? "OBSERVED" : "UNKNOWN",
           supervisor_tree_cleanup: "UNKNOWN", stderr_present: stderrPresent, capture_truncated: overflow,
           captured_stdout_sha256: captureHash, raw_receipt_file: receipt.status === "ok" && captureHash && binding && structure ? j.label + ".raw.json" : null,
@@ -265,21 +302,46 @@ function createBatch({ side, args, shards, fixedArgs, configFiles, supervisorSec
           if (rootExited && (!grouped || ownedGroup() === "absent")) return;
           forceAttempted = true;
           if (process.platform === "win32") {
-            try {
-              const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"],
-                { stdio: "ignore", shell: false, windowsHide: true });
-              killer.on("error", () => {});
-              const t = setTimeout(() => { try { killer.kill(); } catch {} }, 2000);
-              t.unref(); killer.on("exit", () => clearTimeout(t)); killer.unref();
-            } catch {}
+            // Resolved absolutely: under the durable job this batch runs with a
+            // PATH that holds only the Node directory, where a bare name is
+            // never found. The hard deadline below still bounds the attempt.
+            const taskkill = systemTool("taskkill.exe");
+            if (!taskkill) force("taskkill.exe not found");
+            else {
+              try {
+                // Pending until the tool's own exit is observed. Its status is
+                // what the request came to, not whether the tree is gone; on
+                // Windows the tree can only be walked while the root is alive.
+                const pending = forceSteps.length;
+                force("taskkill started; exit not observed");
+                let settled = false;
+                const settle = text => { if (!settled) { settled = true; killerPending = false; forceSteps[pending] = text; } };
+                killerPending = true; killerWaitUntil = Date.now() + 1000;
+                const killer = spawn(taskkill, ["/PID", String(child.pid), "/T", "/F"],
+                  { stdio: "ignore", shell: false, windowsHide: true });
+                killer.on("error", error => settle(`taskkill error ${diagnosticCode(error)}`));
+                const t = setTimeout(() => { try { killer.kill(); } catch {} settle("taskkill timeout"); }, 2000);
+                t.unref(); killer.on("exit", code => { clearTimeout(t); settle(`taskkill exit ${Number.isInteger(code) ? code : "none"}`); }); killer.unref();
+              } catch (error) { killerPending = false; force(`taskkill error ${diagnosticCode(error)}`); }
+            }
           } else {
-            try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} }
+            try { process.kill(-child.pid, "SIGKILL"); force("process group SIGKILL accepted"); }
+            catch (error) {
+              force(`process group SIGKILL ${diagnosticCode(error)}`);
+              // child.kill() returns false instead of throwing for most refusals.
+              try { force(`SIGKILL ${killResult(child.kill("SIGKILL"))}`); }
+              catch (killError) { force(`SIGKILL ${diagnosticCode(killError)}`); }
+            }
           }
         }, 5000);
         hardDeadline = setTimeout(() => {
           if (child) {
-            if (!rootExited) { forceAttempted = true; try { child.kill("SIGKILL"); } catch {} }
-            finish(stoppedReceipt());
+            if (!rootExited) {
+              forceAttempted = true;
+              try { force(`SIGKILL ${killResult(child.kill("SIGKILL"))}`); }
+              catch (error) { force(`SIGKILL ${diagnosticCode(error)}`); }
+            }
+            finish(stoppedReceipt(), null, false, false, true);
             child.stdout?.destroy(); child.stderr?.destroy(); child.unref();
           } else finish(stoppedReceipt());
         }, CLEANUP_MS);

@@ -24,10 +24,11 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 // test's patience, not a property under test: every until() returns the
 // moment its condition holds, so passing runs are not slowed, and no
 // assertion is weakened by a larger bound. The original 6 s bound was
-// exceeded on a loaded host (five F02 cases at once); even 15 s was exceeded
-// when the whole cross-review suite ran concurrently, because the worker's
-// per-record fsyncs are slow on Windows while a real-time scanner walks the
-// same files. 30 s is ~10x the unloaded duration and ~3x the observed loaded
+// exceeded on a loaded host (five F02 cases at once) and even 15 s was
+// exceeded when the whole cross-review suite ran concurrently. The cause of
+// those exceedances was never isolated: slow per-record fsync on Windows and
+// a real-time scanner walking the same files were suspected, not measured
+// separately. 30 s is ~10x the unloaded duration and ~3x the observed loaded
 // duration. Timeouts that ARE under test (slot waits, fixture delays,
 // supervisor deadlines) are separate production-side values.
 const FIXTURE_DEADLINE_MS = 30000;
@@ -53,6 +54,45 @@ function cliAsync(args) {
 function read(job, file) { return JSON.parse(fs.readFileSync(path.join(job, file), "utf8")); }
 function fp(file) { const b = fs.readFileSync(file); return { bytes: b.length, sha256: createHash("sha256").update(b).digest("hex") }; }
 function fixtureEvent(job, event) { return read(job, "receipt.json.shards/000.input/" + event + ".json"); }
+// A record is not published by its existence. started.json is linked
+// atomically by the worker; fixture-start.json is written in place and can be
+// observed empty or partial. Returns the parsed record once it parses and
+// passes `valid`, or null while it is not published yet.
+function publishedJson(file, valid = () => true) {
+  let bytes;
+  try { bytes = fs.readFileSync(file); } catch (error) { if (error.code === "ENOENT") return null; throw error; }
+  let value;
+  try { value = JSON.parse(bytes.toString("utf8")); } catch { return null; }
+  return valid(value) ? value : null;
+}
+const isPid = pid => Number.isSafeInteger(pid) && pid > 0;
+async function awaitRecord(file, valid) {
+  return until(() => publishedJson(file, valid));
+}
+// The batch has started once both of its records are published and complete:
+// the worker's started.json and the fixture's own fixture-start.json, each
+// with the fields the tests bind to. Same bounded wait as every other state.
+async function awaitBatchStart(job) {
+  const started = await awaitRecord(path.join(job, "started.json"), s => s.batch_started === true && isPid(s.batch_pid));
+  const event = await awaitRecord(path.join(job, "receipt.json.shards/000.input/fixture-start.json"),
+    e => isPid(e.pid) && Number.isSafeInteger(e.started_ms));
+  return { started, event, observed_ms: Date.now() };
+}
+// Existence of a recorded pid. Only ESRCH proves that it no longer exists
+// (verified on this platform by the pid probe test below: a reaped child
+// answers kill(pid, 0) with ESRCH). EPERM/EACCES mean the pid exists but
+// cannot be signalled, so it stays "alive or uncertain"; any other result is
+// an error and never reads as gone. Recorded pids are probed with signal 0
+// only: a test never terminates a pid it did not spawn.
+function pidState(pid, kill = process.kill) {
+  assert.ok(isPid(pid), `recorded pid must be a positive integer, got ${pid}`);
+  try { kill(pid, 0); return "alive"; }
+  catch (error) {
+    if (error.code === "ESRCH") return "gone";
+    if (error.code === "EPERM" || error.code === "EACCES") return "alive";
+    throw new Error(`pid ${pid}: existence unknown (${error.code})`);
+  }
+}
 
 test("durable admission is disabled by default and rejects real before input/output access", () => {
   assert.equal(ADMISSION.default_enabled, false);
@@ -142,7 +182,7 @@ test("host submitter exits while detached worker completes and a new session que
 test("two jobs in different directories share one cross-session slot", { skip: process.platform === "win32" }, async () => {
   const c = setup(); const opts = [...c.options, "--fixture-delay-ms", "300"];
   const a = start(path.join(c.dir, "first"), opts).job_dir;
-  await until(() => fs.existsSync(path.join(a, "receipt.json.shards/000.input/fixture-start.json")));
+  await awaitBatchStart(a);
   const b = start(path.join(c.dir, "second"), opts).job_dir;
   await Promise.all([finished(a), finished(b)]);
   assert.ok(fixtureEvent(b, "fixture-start").started_ms >= fixtureEvent(a, "fixture-end").ended_ms);
@@ -231,6 +271,69 @@ test("cancel while queued preserves the other owner and never starts the batch",
   assert.equal(fs.existsSync(path.join(job, "receipt.json")), false);
 });
 
+test("cancel after the batch started observes the batch exit and keeps the slot held", async () => {
+  const c = setup(); const slotRoot = path.join(c.dir, "slots");
+  const options = [...c.options, "--fixture-delay-ms", "15000"];
+  const job = start(path.join(c.dir, "job"), options).job_dir;
+  const launchBefore = fs.readFileSync(path.join(job, "launch.json"));
+  // Both records are published and complete, and both processes exist,
+  // all before the cancel is requested.
+  const { started, event, observed_ms } = await awaitBatchStart(job);
+  const batchPid = started.batch_pid, fixturePid = event.pid;
+  assert.equal(pidState(batchPid), "alive"); assert.equal(pidState(fixturePid), "alive");
+  const cancelledAt = Date.now();
+  assert.ok(observed_ms >= event.started_ms && cancelledAt >= observed_ms, "the cancel follows the batch start");
+  assert.equal(cancel(job).status, "cancel_requested");
+  const r = await finished(job);
+  assert.equal(r.execution.reason, "cancelled"); assert.equal(r.execution.batch_exit_observed, true);
+  assert.equal(r.execution.termination_confirmed, false); assert.equal(r.execution.slot_released, false);
+  assert.equal(r.execution.slot_release_eligible, false);
+  assert.equal(r.execution.spawn_error, undefined, "a cancelled batch had no spawn error");
+  // The receipt is whatever the batch wrote before it ended: a cancelled
+  // envelope (the POSIX cooperative path), or nothing but the ordinary
+  // 0-byte file it reserves before a shard starts (the Windows hard kill).
+  // Both are consistent lifecycles; neither is a completion.
+  const receiptBytes = fs.statSync(path.join(job, "receipt.json")).size;
+  assert.equal(r.execution.receipt_exists, receiptBytes > 0);
+  const report = verify(job);
+  assert.equal(report.integrity, "match");
+  assert.equal(report.shard_archive_binding,
+    receiptBytes > 0 ? "completion_bound_plan_and_per_shard_records" : "none_no_receipt");
+  assert.equal(report.termination_confirmed, false, "an observed exit of the batch is not a confirmed termination");
+  // Only the two pids this job recorded are checked, with signal 0.
+  await until(() => pidState(batchPid) === "gone" && pidState(fixturePid) === "gone");
+  assert.equal(fs.existsSync(path.join(slotRoot, "mmx/slot-0")), true);
+  // One launch intent only: the cancel started nothing new and replayed nothing.
+  assert.equal(archiveEntries(shardsOf(job)).filter(f => f.endsWith(".started.json")).length, 1);
+  assert.deepEqual(fs.readFileSync(path.join(job, "launch.json")), launchBefore, "no new worker was launched");
+  const executionBefore = fs.readFileSync(path.join(job, "execution.json"));
+  assert.equal(start(job, options).reused, true);
+  // Exit code 2 here is the replay refusal of a second worker, not the exit
+  // code of the cancelled worker: that one is detached and this test does not
+  // observe it.
+  const replay = cli(["worker", job]);
+  assert.equal(replay.status, 2); assert.equal(JSON.parse(replay.stdout).status, "supervisor_error");
+  assert.deepEqual(fs.readFileSync(path.join(job, "execution.json")), executionBefore);
+});
+
+test("pid probe: only ESRCH reads as gone, an unsignallable pid stays alive and an unknown result is an error", async () => {
+  // Real process, signal 0 only: the owned child is alive, then gone once
+  // its exit was observed. This is the platform fact the probe relies on.
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 100)"],
+    { stdio: "ignore", env: cleanEnv(), windowsHide: true, shell: false });
+  const closed = new Promise(resolve => child.once("close", resolve));
+  assert.equal(pidState(child.pid), "alive");
+  await closed;
+  assert.equal(pidState(child.pid), "gone");
+  // Refusals are never read as "gone".
+  const refuse = code => () => { throw Object.assign(new Error(code), { code }); };
+  assert.equal(pidState(1, refuse("EPERM")), "alive");
+  assert.equal(pidState(1, refuse("EACCES")), "alive");
+  assert.equal(pidState(1, refuse("ESRCH")), "gone");
+  for (const code of ["EINVAL", "EAGAIN", "ENOSYS", "UNKNOWN"]) assert.throws(() => pidState(1, refuse(code)), /existence unknown/, code);
+  for (const bad of [0, -1, 1.5, NaN, "123", null, undefined]) assert.throws(() => pidState(bad), /positive integer/, String(bad));
+});
+
 test("slot deadline leaves a terminal no-launch record without stealing a stale owner", async () => {
   const c = setup(); const owner = await require("../scripts/mmx-provider-slot.js").acquireMmxSlot({ root: path.join(c.dir, "slots") });
   const job = start(path.join(c.dir, "job"), [...c.options, "--slot-wait-ms", "10"]).job_dir;
@@ -248,8 +351,7 @@ test("failed transport retains its slot and cannot replay using its existing key
 test("permanent worker claim survives a supervisor crash with uncertain completion", { skip: process.platform === "win32" }, async () => {
   const c = setup(); const options = [...c.options, "--fixture-delay-ms", "400"];
   const job = start(path.join(c.dir, "job"), options).job_dir;
-  await until(() => fs.existsSync(path.join(job, "receipt.json.shards/000.input/fixture-start.json")));
-  const started = read(job, "started.json"); process.kill(started.supervisor_pid, "SIGKILL");
+  const { started } = await awaitBatchStart(job); process.kill(started.supervisor_pid, "SIGKILL");
   await until(() => fs.existsSync(path.join(job, "receipt.json.shards/000.input/fixture-end.json")));
   assert.equal(status(job).status, "unknown"); assert.equal(fs.existsSync(path.join(job, "worker.lock")), true);
   assert.equal(fs.existsSync(path.join(c.dir, "slots/mmx/slot-0")), true);
@@ -274,7 +376,7 @@ test("SIGHUP after submitter disconnect does not cancel the worker", { skip: pro
 
 test("completion publication failure retains the slot and cannot restart the worker", async () => {
   const c = setup(); const job = start(path.join(c.dir, "job"), [...c.options, "--fixture-delay-ms", "400"]).job_dir;
-  await until(() => fs.existsSync(path.join(job, "receipt.json.shards/000.input/fixture-start.json")));
+  await awaitBatchStart(job);
   fs.mkdirSync(path.join(job, "completion.json"));
   await until(() => fs.existsSync(path.join(job, "execution.json")));
   assert.equal(status(job).status, "unknown");
@@ -419,4 +521,116 @@ test("F02: a job written by an earlier record format is not silently upgraded", 
   fs.writeFileSync(path.join(job, "request-digest.json"), JSON.stringify(fp(requestFile)));
   assert.equal(status(job).status, "unknown");
   assert.equal(verify(job).integrity, "corrupt");
+});
+
+// ---------------------------------------------------------------------------
+// Archive integrity boundary. The batch reserves receipt.json exclusively
+// before a shard starts. An ordinary 0-byte reservation is a placeholder: a
+// lifecycle recorded without a receipt is consistent with it. Anything else
+// in its place, and any receipt the records did not declare, is refused.
+// ---------------------------------------------------------------------------
+const record = (job, file, value) => fs.writeFileSync(path.join(job, file), JSON.stringify(value, null, 2) + "\n");
+// Re-bind the completion records to the current execution and completion
+// bytes, as a consistent rewrite would do, so that only the changed receipt
+// decides the outcome.
+function rebind(job) {
+  const completion = read(job, "completion.json"); completion.execution = fp(path.join(job, "execution.json"));
+  record(job, "completion.json", completion);
+  const confirmed = read(job, "completion-confirmed.json"); confirmed.completion = fp(path.join(job, "completion.json"));
+  record(job, "completion-confirmed.json", confirmed);
+}
+async function cancelledLifecycle() {
+  const c = setup(); const job = start(path.join(c.dir, "job"), [...c.options, "--fixture-delay-ms", "15000"]).job_dir;
+  await awaitBatchStart(job); assert.equal(cancel(job).status, "cancel_requested"); await finished(job); return job;
+}
+// A lifecycle without a receipt, as the worker records a batch that died
+// before writing its envelope. The Windows hard kill leaves exactly that
+// natively. The POSIX cooperative cancel writes a cancelled envelope instead,
+// so there the bound records are re-declared in the worker's own record shape.
+async function lifecycleWithoutReceipt(t) {
+  const job = await cancelledLifecycle();
+  const execution = read(job, "execution.json"), native = execution.receipt_exists === false;
+  if (!native) {
+    execution.receipt_exists = false; execution.outputs["receipt.json"] = null;
+    record(job, "execution.json", execution);
+    const completion = read(job, "completion.json"); completion.shard_plan = null;
+    record(job, "completion.json", completion);
+    rebind(job);
+    fs.truncateSync(path.join(job, "receipt.json"), 0);
+  }
+  t?.diagnostic(native ? "placeholder left natively by the cancelled batch" : "placeholder re-declared from a POSIX cancelled envelope");
+  const stat = fs.lstatSync(path.join(job, "receipt.json"));
+  assert.ok(stat.isFile() && stat.size === 0, "an ordinary empty placeholder");
+  return job;
+}
+
+test("archive: an ordinary empty placeholder verifies without a receipt, and that match does not cover the shard archive", async t => {
+  const job = await lifecycleWithoutReceipt(t);
+  const report = verify(job);
+  assert.equal(report.integrity, "match");
+  assert.equal(report.state, "cancelled");
+  assert.equal(report.shard_archive_binding, "none_no_receipt");
+  assert.equal(read(job, "execution.json").receipt_exists, false);
+  // The match binds the lifecycle records only. Without a receipt the shard
+  // archive is not bound, so damage inside it is not detected by this
+  // integrity result: it is not a statement about that directory.
+  const unbound = path.join(shardsOf(job), "000.input", "fixture-start.json");
+  assert.equal(fs.existsSync(unbound), true);
+  fs.unlinkSync(unbound);
+  assert.equal(verify(job).integrity, "match", "an unbound archive entry lies outside a no-receipt match");
+});
+
+test("archive: a bound receipt truncated to 0 bytes is corrupt", async () => {
+  const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job);
+  if (process.platform !== "win32") await until(() => status(job).execution?.slot_released === true);
+  assert.equal(verify(job).integrity, "match");
+  fs.truncateSync(path.join(job, "receipt.json"), 0);
+  assert.equal(verify(job).integrity, "corrupt", "the records promise bytes that are gone");
+  assert.equal(status(job).status, "unknown");
+});
+
+test("archive: a non-empty but incomplete receipt is not a valid completion record", async () => {
+  const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job);
+  if (process.platform !== "win32") await until(() => status(job).execution?.slot_released === true);
+  const receiptFile = path.join(job, "receipt.json");
+  fs.truncateSync(receiptFile, Math.floor(fs.statSync(receiptFile).size / 2));
+  assert.ok(fs.statSync(receiptFile).size > 0);
+  assert.equal(verify(job).integrity, "corrupt", "the bound bytes changed");
+  // Re-bound as a consistent rewrite would be, the truncated envelope still
+  // fails: the execution cannot be read against an incomplete receipt.
+  const execution = read(job, "execution.json"); execution.outputs["receipt.json"] = fp(receiptFile);
+  record(job, "execution.json", execution); rebind(job);
+  assert.equal(verify(job).integrity, "corrupt", "an incomplete envelope never passes");
+  assert.equal(status(job).status, "unknown");
+});
+
+test("archive: a receipt that appears after the records declared none is refused", async t => {
+  const job = await lifecycleWithoutReceipt(t);
+  assert.equal(verify(job).integrity, "match");
+  fs.writeFileSync(path.join(job, "receipt.json"), '{"status":"cancelled"}\n');
+  assert.equal(verify(job).integrity, "corrupt", "a receipt the execution did not declare");
+  assert.equal(status(job).status, "unknown");
+  assert.equal(cli(["worker", job]).status, 2, "and nothing restarts to make sense of it");
+});
+
+test("archive: a placeholder that is not an ordinary file is refused", async t => {
+  const job = await lifecycleWithoutReceipt(t);
+  const file = path.join(job, "receipt.json");
+  fs.unlinkSync(file); fs.mkdirSync(file);
+  assert.equal(verify(job).integrity, "corrupt", "a directory in its place is not a placeholder");
+  assert.equal(status(job).status, "unknown");
+  // The ordinary empty file is the placeholder again.
+  fs.rmdirSync(file); fs.writeFileSync(file, "");
+  assert.equal(verify(job).integrity, "match");
+});
+
+test("archive: a placeholder replaced by a symbolic link is refused", { skip: process.platform === "win32" }, async t => {
+  const job = await lifecycleWithoutReceipt(t);
+  const file = path.join(job, "receipt.json"), target = path.join(root, "placeholder-target");
+  fs.writeFileSync(target, "");
+  fs.unlinkSync(file); fs.symlinkSync(target, file);
+  assert.equal(verify(job).integrity, "corrupt", "a link to an empty file is not an ordinary placeholder");
+  assert.equal(status(job).status, "unknown");
+  fs.writeFileSync(target, '{"status":"cancelled"}\n');
+  assert.equal(verify(job).integrity, "corrupt", "nor is a link to a non-empty file");
 });

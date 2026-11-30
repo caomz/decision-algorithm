@@ -193,15 +193,27 @@ function cleanup() {
 
 let cancelCurrentRequest = null;
 function batchCancelled() { return Boolean(process.env.ZMX_BATCH_CANCEL_FILE && fs.existsSync(process.env.ZMX_BATCH_CANCEL_FILE)); }
-function terminateChildTree(child, force, grouped, platform = process.platform, killTree = spawnSync, killGroup = process.kill) {
+// Windows system tools are resolved absolutely, never through PATH: under a
+// durable job the wrapper runs with an allowlisted PATH that holds only the
+// Node directory, where a bare "taskkill.exe" is never found. Unresolvable
+// takes the root-only fallback below; there is no bare-name fallback.
+function systemTool(name) {
+  const file = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", name);
+  return fs.existsSync(file) ? file : null;
+}
+function terminateChildTree(child, force, grouped, platform = process.platform, killTree = spawnSync, killGroup = process.kill,
+  resolveTool = systemTool) {
   if (!child || !child.pid) return false;
   if (platform === "win32") {
-    try {
-      const killed = killTree("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], {
-        stdio: "ignore", windowsHide: true, timeout: 2000, shell: false,
-      });
-      if (!killed.error && killed.status === 0) return true;
-    } catch {}
+    const taskkill = resolveTool("taskkill.exe");
+    if (taskkill) {
+      try {
+        const killed = killTree(taskkill, ["/PID", String(child.pid), "/T", "/F"], {
+          stdio: "ignore", windowsHide: true, timeout: 2000, shell: false,
+        });
+        if (!killed.error && killed.status === 0) return true;
+      } catch {}
+    }
   } else if (grouped) {
     try {
       killGroup(-child.pid, force ? "SIGKILL" : "SIGTERM");

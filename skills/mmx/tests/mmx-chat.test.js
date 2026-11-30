@@ -385,9 +385,17 @@ test("a timed-out subprocess tree does not survive the wrapper", async () => {
   // If a later assertion fails, teardown still proves and stops the descendant.
   track({ pid, marker: "mmx-chat-contract-tree-hang" });
   await new Promise((resolve) => setTimeout(resolve, 100));
-  let alive = true;
-  try { process.kill(pid, 0); } catch { alive = false; }
-  assert.equal(alive, false, `descendant process ${pid} survived timeout`);
+  // Only ESRCH proves the recorded pid is gone: a refusal (EPERM/EACCES)
+  // means alive but unsignallable, and an unknown result must not read as
+  // dead. Anything else fails this test instead of passing it.
+  let state;
+  try { process.kill(pid, 0); state = "alive"; }
+  catch (error) {
+    if (error.code === "ESRCH") state = "gone";
+    else if (error.code === "EPERM" || error.code === "EACCES") state = "alive";
+    else throw new Error(`pid ${pid}: existence unknown (${error.code})`);
+  }
+  assert.equal(state, "gone", `descendant process ${pid} survived timeout (${state})`);
 });
 
 test("missing CLI and argument failures remain structured", () => {
@@ -469,10 +477,28 @@ test("Windows taskkill failure checks result and falls back", () => {
   let fallback = 0;
   const child = { pid: 123, kill() { fallback++; return true; } };
   const calls = [];
-  assert.equal(terminateChildTree(child, true, false, "win32", (...args) => { calls.push(args); return { status: 1 }; }), false);
+  const resolved = () => path.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
+  assert.equal(terminateChildTree(child, true, false, "win32", (...args) => { calls.push(args); return { status: 1 }; }, process.kill, resolved), false);
   assert.equal(fallback, 1);
   assert.deepEqual(calls[0][1], ["/PID", "123", "/T", "/F"]);
   assert.equal(calls[0][2].shell, false);
+  // taskkill.exe is never spawned by its bare name: the path handed to the
+  // tool call is the one resolved below SystemRoot. An allowlisted PATH that
+  // holds only the Node directory would not find a bare name (V2.2.2 W1).
+  // The shape is asserted relative to the host path module, so the check
+  // means the same on POSIX, where the resolver has no SystemRoot.
+  assert.notEqual(calls[0][0], "taskkill.exe");
+  assert.equal(calls[0][0], resolved());
+  assert.deepEqual(calls[0][0].split(path.sep).slice(-2), ["System32", "taskkill.exe"]);
+});
+
+test("Windows taskkill that cannot be resolved falls back to the root only and never tries a bare name", () => {
+  let fallback = 0;
+  const child = { pid: 456, kill(signal) { fallback++; assert.equal(signal, "SIGKILL"); return true; } };
+  const calls = [];
+  assert.equal(terminateChildTree(child, true, false, "win32", (...args) => { calls.push(args); return { status: 0 }; }, process.kill, () => null), false);
+  assert.equal(calls.length, 0, "no bare-name spawn and no other tool is tried");
+  assert.equal(fallback, 1, "the root-only fallback cannot confirm descendants were terminated");
 });
 
 test("POSIX CLI path with spaces, Chinese, and metacharacters is direct", () => {
