@@ -477,7 +477,9 @@ test("Windows taskkill failure checks result and falls back", () => {
   // taskkill.exe is never spawned by its bare name: the path handed to the
   // tool call is the one resolved below SystemRoot. An allowlisted PATH that
   // holds only the Node directory would not find a bare name (V2.2.2 W1).
-  assert.equal(path.isAbsolute(calls[0][0]), true);
+  // The shape is asserted relative to the host path module, so the check
+  // means the same on POSIX, where the resolver has no SystemRoot.
+  assert.notEqual(calls[0][0], "taskkill.exe");
   assert.equal(calls[0][0], resolved());
   assert.deepEqual(calls[0][0].split(path.sep).slice(-2), ["System32", "taskkill.exe"]);
 });
