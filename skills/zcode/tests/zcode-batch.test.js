@@ -79,26 +79,53 @@ const bind = receipt => ({ ...receipt, batch_attempt_id: process.env.ZMX_BATCH_A
   batch_config_sha256: configIndex < 0 ? "" : digest(fs.readFileSync(argv[configIndex + 1])) });
 const emit = receipt => { process.stdout.write(JSON.stringify(bind(receipt)) + "\\n"); };
 if (prompt.includes("CONC_PROBE")) {
-  const log = process.env.FAKE_CONC_LOG;
-  if (log) fs.appendFileSync(log, "START " + process.pid + " " + Date.now() + "\\n");
-  // Hold until a second probe has started (bounded), so two shards overlap even
-  // when a loaded host delays a launch. The batch, not this wrapper, still caps
-  // the parallelism the test measures.
-  const startedAt = Date.now();
+  // Parallelism probe. START is written at once; the probe then blocks until
+  // the test process releases the pair (it writes the release file once two
+  // probes have started), so the lower bound does not depend on how far apart
+  // a loaded host starts two wrappers: on 2026-11-30 the first pair started
+  // 2933 ms apart under a synthetic load, beyond a former 2000 ms barrier,
+  // and the measured peak was 1. The batch, not this wrapper, still caps the
+  // parallelism the test measures. Every wait below is bounded.
+  const log = process.env.FAKE_CONC_LOG, release = process.env.FAKE_CONC_RELEASE;
+  if (!log || !release) return emit(ok());
+  // Appending to the shared marker log can be refused for a moment on Windows
+  // while the sibling probe creates or opens it (EPERM, observed 1 in 80
+  // launches under load): retry briefly instead of crashing the probe.
+  const mark = async kind => {
+    for (let attempt = 0; ; attempt++) {
+      try { fs.appendFileSync(log, kind + " " + process.pid + " " + Date.now() + "\\n"); return; }
+      catch (error) {
+        if (attempt >= 20 || !["EPERM", "EBUSY", "EACCES"].includes(error.code)) throw error;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    }
+  };
+  const counts = () => {
+    const out = { START: 0, RELEASED: 0, END: 0 };
+    try {
+      for (const line of fs.readFileSync(log, "utf8").split("\\n")) for (const kind of Object.keys(out)) if (line.startsWith(kind + " ")) out[kind]++;
+    } catch {}
+    return out;
+  };
+  const until = async (ready, boundMs, next) => {
+    const began = Date.now();
+    while (!ready() && Date.now() - began < boundMs) await new Promise(resolve => setTimeout(resolve, 10));
+    return next();
+  };
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   // END closes the overlap window the test measures; it is the probe's own
   // marker written just before its receipt, not the process close.
-  const finish = () => {
-    if (log) fs.appendFileSync(log, "END " + process.pid + " " + Date.now() + "\\n");
-    emit(ok());
-  };
-  const hold = () => {
-    if (!log) return setTimeout(finish, 250);
-    let starts = 0;
-    try { starts = fs.readFileSync(log, "utf8").split("\\n").filter(line => line.startsWith("START ")).length; } catch {}
-    if (starts >= 2 || Date.now() - startedAt >= 2000) return setTimeout(finish, 250);
-    setTimeout(hold, 10);
-  };
-  hold();
+  (async () => {
+    await mark("START");
+    await until(() => fs.existsSync(release), 15000, async () => {
+      await mark("RELEASED");
+      // Hold only once a second released probe is alive: both probes of a pair
+      // are alive at that moment by construction, then for a fixed window.
+      await until(() => { const c = counts(); return c.RELEASED - c.END >= 2; }, 5000, () => pause(250));
+      await mark("END");
+      emit(ok());
+    });
+  })();
   return;
 }
 if (prompt.includes("OK_SIGNAL_EXIT")) {
@@ -369,22 +396,43 @@ test("--prompts-dir: .txt only, natural order, receipt file mirrors stdout", () 
   assert.deepEqual(onDisk.shards.map(s => s.shard), ["p1", "p2", "p10"]);
 });
 
-test("actual parallelism never exceeds --concurrency", () => {
+test("actual parallelism never exceeds --concurrency", { timeout: 90000 }, async () => {
   if (fs.existsSync(concLog)) fs.unlinkSync(concLog);
+  const release = path.join(root, "conc.release");
+  fs.rmSync(release, { force: true });
   const files = ["c1.txt", "c2.txt", "c3.txt", "c4.txt"].map(name => shardFile(name, "CONC_PROBE " + name));
-  const run = runBatch(["--prompt-file", files[0], "--prompt-file", files[1], "--prompt-file", files[2], "--prompt-file", files[3], "--concurrency", "2"]);
-  assert.equal(run.status, 0);
+  const child = spawn(process.execPath, [batch, ...files.flatMap(f => ["--prompt-file", f]), "--concurrency", "2"],
+    { stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false,
+      env: cleanEnv({ TMPDIR: archiveTmp, TMP: archiveTmp, TEMP: archiveTmp, ...fixtureEnv("zcode", fakeWrapper), FAKE_STATE_DIR: stateDir,
+        FAKE_PID_DIR: pidDir, FAKE_ARGS_DUMP: argsDump, FAKE_CONC_LOG: concLog, FAKE_CONC_RELEASE: release, ZCODE_BATCH_RETRY_MS: "10" }) });
+  track(child);
+  let stdout = "", stderr = "";
+  child.stdout.on("data", chunk => { stdout += chunk; });
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  const terminal = new Promise(resolve => child.once("close", (code, signal) => resolve({ code, signal })));
+  const started = () => { try { return fs.readFileSync(concLog, "utf8").split("\n").filter(line => line.startsWith("START ")).length; } catch { return 0; } };
+  try {
+    // The probes block until this test releases them, and the release happens
+    // once two probes have started: how far apart a loaded host starts the two
+    // wrappers no longer decides the lower bound. Bounded: a batch that never
+    // runs two probes at once is released after 30 s and then fails below.
+    const stopAt = Date.now() + 30000;
+    while (Date.now() < stopAt && started() < 2 && child.exitCode === null) await new Promise(resolve => setTimeout(resolve, 20));
+    fs.writeFileSync(release, "release\n");
+    const ended = await terminal;
+    const run = { status: ended.code, stdout, stderr };
+    assert.equal(run.status, 0, stdout + stderr);
+    assert.equal(receiptOf(run).status, "ok");
+  } finally { await stop(child); }
   const events = fs.readFileSync(concLog, "utf8").split("\n").filter(Boolean)
     .map(line => { const [kind, pid, ts] = line.split(" "); return { kind, pid, ts: Number(ts) }; });
   // Every probe leaves one START and one END marker from its own pid. END is
   // the probe's own marker, written just before its receipt: it closes the
   // overlap window this test measures, not the probe's operating-system exit.
+  // On a failure the gaps between launches are the evidence.
   const starts = events.filter(e => e.kind === "START").sort((a, b) => a.ts - b.ts);
   const ends = events.filter(e => e.kind === "END");
   const timeline = events.slice().sort((a, b) => a.ts - b.ts).map(e => `${e.kind}@${e.ts}:${e.pid}`).join(" ");
-  // On a lower-bound failure the gaps between launches are the evidence.
-  // The first failure of 2026-11-29 (peak 1 under host load) kept no such
-  // timeline, so its cause stays unconfirmed.
   const gaps = starts.slice(1).map((e, i) => e.ts - starts[i].ts);
   assert.deepEqual(starts.map(e => e.pid).sort(), ends.map(e => e.pid).sort(), `probe markers: ${timeline}`);
   assert.equal(starts.length, 4, `four probes must start: ${timeline}`);
@@ -393,7 +441,7 @@ test("actual parallelism never exceeds --concurrency", () => {
   let peak = 0;
   for (const event of events.slice().sort((a, b) => a.ts - b.ts)) {
     if (event.kind === "START") { active++; peak = Math.max(peak, active); }
-    else active--;
+    else if (event.kind === "END") active--;
   }
   assert.equal(peak, 2, `peak concurrency was ${peak}, expected exactly 2; START gaps ${gaps.join("/")} ms; ${timeline}`);
 });
@@ -445,7 +493,31 @@ test("Phase 2: supervisor bounds an unresponsive wrapper without replay", { time
   assert.equal(result.shards[0].retried, false);
   assert.equal(result.gate, "NOT_EVALUATED");
   assert.ok(Date.now() - before < 15000);
+  // Entering the escalation branch and what the signal call returned are two
+  // facts, and neither is a cleaned tree: the outcome is stated, the tree
+  // stays UNKNOWN and the shard's cleanup stays unconfirmed.
+  assert.equal(result.shards[0].supervisor_force_attempted, true);
+  assert.match(result.shards[0].supervisor_force_outcome,
+    /^(taskkill (exit \d+|started; exit not observed)|process group SIGKILL accepted)$/,
+    `unexpected force outcome: ${result.shards[0].supervisor_force_outcome}`);
+  assert.equal(result.shards[0].supervisor_tree_cleanup, "UNKNOWN");
+  assert.equal(result.shards[0].local_cleanup, "unconfirmed");
 });
+test("Phase 2: a normal end never escalates and reports no force", () => {
+  const result = receiptOf(runBatch(["--prompt-file", shardFile("p2-calm.txt", "REVIEW_PASS calm"),
+    "--mode", "review", "--evidence-ids-file", idsFile]));
+  assert.equal(result.gate, "PASS");
+  assert.equal(result.shards[0].status, "ok");
+  assert.equal(result.shards[0].local_cleanup, "confirmed");
+  assert.equal(result.shards[0].supervisor_force_attempted, false);
+  assert.equal(result.shards[0].supervisor_force_outcome, "not_attempted");
+});
+// An unresolvable taskkill.exe cannot be staged natively for a batch process:
+// Node itself refuses to start when %SystemRoot% is not the real Windows
+// directory (ncrypto::CSPRNG assertion), and on a healthy host the tool exists
+// below the real one. That branch stays "reported, never silent" and is
+// covered by the unit tests of the resolver; the source guard in
+// zcode-mmx-review keeps the bare name out of every production script.
 test("Phase 2: batch budget prevents new shard launch after expiration", { timeout: 16000 }, () => {
   const files = [shardFile("p2-first.txt", "HANG_WRAPPER"), shardFile("p2-queued.txt", "never launched")];
   const result = receiptOf(runBatch([...files.flatMap(f => ["--prompt-file", f]), "--concurrency", "1",

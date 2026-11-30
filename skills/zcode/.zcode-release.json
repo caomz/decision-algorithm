@@ -19,7 +19,7 @@
     "tests/support/env.js": "0cbc3be42190e5609642d7902e78943e7e399fd87d91eacf5e8d56986948e50f",
     "tests/support/offline-test.js": "1c0421f4b04997dd5965f41c64b3212f9988cb5294d00bd03656180c91233f91",
     "tests/support/teardown.js": "20b58bd19d9abf580eb984a5258c721afddcb3e8046b31b1ba5986bdaf45f3ee",
-    "tests/zcode-batch.test.js": "21b06c3fb65395ded967a42ae0885b60c6929460f46a665c8a70cef63f23621c",
+    "tests/zcode-batch.test.js": "0ba55bb41722a94528b31dde7187d6a1f654b25c776a8511a7a8c31aeb3173f9",
     "tests/zcode-chat.test.js": "2fde4abe097e6fc8fc0e927a49b146a3dc5768feaea264dc8d8b29d46ce2ba01"
   },
   "review_sha256": "f4a6a4522bb5d07d48db6b3ac83bda25a08dff5bbd0cde7b05618d54520c9c83"
