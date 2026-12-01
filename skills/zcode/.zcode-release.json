@@ -3,7 +3,7 @@
   "version": "1.5.1",
   "files": {
     "README.md": "6f0c25ab487d0abddef0806badf8b563b2ea03d63797acef4e076a47e02ba494",
-    "SKILL.md": "eb5d7132167ae3d85d1273934ad2cbc995123b27e6bffce4d10dfa673fd30df5",
+    "SKILL.md": "212a4624e853ca11c1e0f92fc67709ab70a79104d2d4e49af964c8bc65ab3db3",
     "agents/openai.yaml": "e9b77f7b33258700dfae902efc91a4058f7fc76f6d5f675641eb201fb9fd2052",
     "references/review-v1.schema.json": "f269a080098ecb4ab34ed8fd5aa4e76206ba662a6358be7fbd5451e9392bc546",
     "references/verification.md": "a1b159dbb3147b7c4c47dd1366466e41101a826ca68629396cd5079352b51837",

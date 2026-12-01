@@ -41,6 +41,7 @@ node <MMX_SKILL_DIR>/scripts/mmx-batch.js --prompt-file <f1> [--prompt-file <f2>
 
 - **材料大小**：batch 默认单片上限 16384 字节，`--shard-max-bytes` 可设 8192–16384。超限在启动 wrapper 前拒绝；不自动按字节切开逻辑单元，保留原输出预算。
 - 每片仍是一次完整 `mmx-chat.js` 调用（单发语义不变，wrapper 契约原样继承）。批级回执含每片完整回执、`batch` 统计与**传输层 gate**：全片 `status=ok` 且 `complete` 且未截断 → `PASS`；任一片截断/超时/失败 → `NOT_EVALUATED`（与 zcode-mmx-review 的 COMPLETED 语义对齐）。findings 级 P1/P2 判定仍由宿主完成，批级 gate 不冒充内容判定。
+- **单方 gate 边界（NEW-04）**：单方 chat/batch 的批级 `gate` 不是双模型 `REVIEW_GATE`；双模型 PASS 只能由 `review-run.js` 聚合两方有效票产生。
 - **重试边界**：预算不足、截断、额度、超时、网络失败或终态未知时均不自动重发。本阶段不提供自动付费重试入口；同材料的再次评审取决于当前会话授权，且必须先核对原任务证据；UNKNOWN 只查询，不重发。
 - **监督时限**：单片默认 有效 wrapper 时限 + 20 秒；批次默认按片数与并发计算、上限 86400 秒。可显式使用 `--supervisor-timeout-seconds` / `--batch-timeout-seconds`（1–86400 秒）；另有 8 秒监督清理预算，超时不自动重发。
 - **NEVER 裸调 `mmx text chat` 送评审**：CLI 自身默认 `--max-tokens 4096`，服务端思考轻易超限（2026-11-18 实证：6 断言评审即截断）；一切评审调用必须经 `mmx-chat.js` / `mmx-batch.js`。
