@@ -46,6 +46,7 @@ node <ZCODE_SKILL_DIR>/scripts/zcode-batch.js --prompt-file <f1> [--prompt-file 
 
 - 每片仍是一次完整 `zcode-chat.js` 调用（guarded 权限、独立 HOME/cwd、零工具校验、每片独立 `zcode-text-*` 证据目录原样继承）。**不要给批量传 `--output-dir`**：每片由 wrapper 自建目录，全部证据保留。
 - 批级回执含每片完整回执与**双 gate**：`transport_gate`（全片 `status=ok`、`complete` 且未截断）与内容 `gate`（任一片 `review_gate=FAIL` → FAIL，即使他片传输失败也保留确定发现；全 PASS → PASS；其余 NOT_EVALUATED；chat 模式恒 NOT_EVALUATED）。
+- **单方 gate 边界（NEW-04）**：单方 chat/batch 的 `transport_gate` 与内容 `gate` 不是双模型 `REVIEW_GATE`；双模型 PASS 只能由 `review-run.js` 聚合两方有效票产生。
 - `status=ok` 时退出 0，即使内容 gate 为 `FAIL`（P1 发现是有效审核结果，与单片一致）；传输或批处理失败退出 1。
 - **重试边界**：额度、超时、网络失败、未知终态和其他失败均不自动重发；内容 FAIL 是有效评审结果，不是传输失败。
 - **监督时限**：单片默认 请求时限 + 45 秒；批次默认按片数与并发计算、上限 86400 秒。可显式使用 `--supervisor-timeout-seconds` / `--batch-timeout-seconds`（1–86400 秒）；另有 8 秒监督清理预算，超时不自动重发。
