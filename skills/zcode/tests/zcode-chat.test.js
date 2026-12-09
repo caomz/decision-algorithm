@@ -6,7 +6,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawnSync, spawn } = require("node:child_process");
 const { createHash } = require("node:crypto");
-const { resolveLaunch, isolatedEnv, setupMacKeychain, resolveMode, DENIED_TOOLS, terminateTree, systemTool } = require("../scripts/zcode-chat.js");
+const { resolveLaunch, isolatedEnv, setupMacKeychain, resolveMode, DENIED_TOOLS, terminateTree, systemTool, ISOLATED_INSTRUCTIONS, EFFORT_LEVELS, removePluginCache } = require("../scripts/zcode-chat.js");
 const { validateReview, strictJson } = require("../scripts/review.js");
 const { cleanEnv, fixtureCliEnv } = require("./support/env.js");
 
@@ -34,6 +34,7 @@ function run(scenario = "ok", options = {}) {
     args.push("--mode", options.review, "--evidence-ids-file", ids);
   }
   if (options.timeout) args.push("--timeout-seconds", String(options.timeout));
+  if (options.effort) args.push("--effort", options.effort);
   const result = spawnSync(process.execPath, args, {
     env: cleanEnv({ ZCODE_MODEL: "must-not-reach-child", FAKE_UNTRUSTED: "must-not-reach-child", ...fixtureCliEnv(cli) }),
     encoding: "utf8", timeout: 15000, maxBuffer: 8 * 1024 * 1024,
@@ -218,6 +219,91 @@ test("default request timeout matches the MMX-paired 1200 seconds", () => {
   const { parseArgs } = require("../scripts/zcode-chat.js");
   assert.equal(parseArgs(["--prompt-file", "x"]).timeout, 1200);
   assert.equal(parseArgs(["--prompt-file", "x", "--timeout-seconds", "60"]).timeout, 60);
+});
+test("the working directory carries the wrapper's own instructions, so no ancestor rules are found", () => {
+  // The CLI stops at the first AGENTS.md it finds walking up from the working
+  // directory. Under %LOCALAPPDATA%\Temp that walk used to reach the user's home.
+  const { output } = run();
+  const sentinel = path.join(output, "work", "AGENTS.md");
+  assert.equal(fs.readFileSync(sentinel, "utf8"), ISOLATED_INSTRUCTIONS);
+  assert.ok(ISOLATED_INSTRUCTIONS.startsWith("# Isolated text-only session\n"));
+  assert.ok(ISOLATED_INSTRUCTIONS.includes("Answer only from the material supplied in the request."));
+  assert.ok(Buffer.byteLength(ISOLATED_INSTRUCTIONS) < 1024, "the sentinel replaces thousands of characters, so it must stay short");
+  if (process.platform !== "win32") assert.equal(fs.statSync(sentinel).mode & 0o777, 0o600);
+});
+test("--effort is validated, handed to the CLI only when asked, and recorded", () => {
+  const { parseArgs } = require("../scripts/zcode-chat.js");
+  assert.equal(parseArgs(["--prompt-file", "x"]).effort, undefined);
+  for (const level of EFFORT_LEVELS) assert.equal(parseArgs(["--prompt-file", "x", "--effort", level]).effort, level);
+  for (const level of ["ultra", "auto", "HIGH", ""]) assert.throws(() => parseArgs(["--prompt-file", "x", "--effort", level]), { status: "usage_error" });
+  assert.throws(() => parseArgs(["--prompt-file", "x", "--effort"]), { status: "usage_error" });
+  assert.throws(() => isolatedEnv("/scratch/home", {}, "auto"), { status: "usage_error" });
+  // A value in the caller's own environment never reaches the CLI on its own.
+  assert.equal(isolatedEnv("/scratch/home", { ZCODE_CLI_PROMPT_EFFORT: "max" }).ZCODE_CLI_PROMPT_EFFORT, undefined);
+  assert.equal(isolatedEnv("/scratch/home", {}, "high").ZCODE_CLI_PROMPT_EFFORT, "high");
+  const asked = run("effort", { effort: "high" });
+  assert.equal(asked.receipt.status, "ok");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(asked.output, "launch.json"), "utf8")).reasoning_effort, "high");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(run().output, "launch.json"), "utf8")).reasoning_effort, null);
+  const rejected = run("ok", { effort: "ultra" });
+  assert.equal(rejected.receipt.status, "usage_error");
+  assert.equal(rejected.receipt.cli_invoked, false);
+});
+test("usage lists the optional effort levels", () => {
+  const usage = JSON.parse(spawnSync(process.execPath, [wrapper, "--help"], { encoding: "utf8", env: cleanEnv() }).stdout).usage;
+  assert.ok(usage.includes("[--effort low|medium|high|xhigh|max]"));
+});
+test("the plugin cache is removed once the CLI has closed and the result is reported", () => {
+  const { receipt, output } = run("cache");
+  assert.equal(receipt.status, "ok");
+  assert.equal(receipt.plugin_cache_removed, true);
+  const plugins = path.join(output, "home/.zcode/cli/plugins");
+  assert.equal(fs.existsSync(path.join(plugins, "cache")), false);
+  // Everything else the CLI wrote in its profile is run evidence and stays.
+  assert.deepEqual(fs.readdirSync(plugins), ["marketplaces.json"]);
+  for (const name of ["home/.zcode/cli/config.json", "stdout.ndjson", "stderr.log", "receipt.json", "prompt.txt", "launch.json", "progress.json", "work/AGENTS.md"]) {
+    assert.ok(fs.existsSync(path.join(output, name)), name);
+  }
+  // Nothing to remove is also a clean result.
+  assert.equal(run().receipt.plugin_cache_removed, true);
+});
+test("a cache that cannot be removed is reported as left in place", { skip: process.platform === "win32" || process.getuid?.() === 0 }, () => {
+  const { receipt, output } = run("cache_locked");
+  assert.equal(receipt.status, "ok", "a leftover cache never changes the review result");
+  assert.equal(receipt.plugin_cache_removed, false);
+  assert.equal(fs.readFileSync(path.join(output, "home/.zcode/cli/plugins/cache/zcode-plugins-official/demo/plugin.js"), "utf8"), "// regenerable marketplace cache\n");
+  fs.chmodSync(path.join(output, "home/.zcode/cli/plugins"), 0o700);
+});
+test("a plain file in place of the cache directory is never removed", () => {
+  const directory = path.join(root, `cache-shape-${counter++}`);
+  fs.mkdirSync(path.join(directory, "home/.zcode/cli/plugins"), { recursive: true });
+  fs.writeFileSync(path.join(directory, "home/.zcode/cli/plugins/cache"), "not a directory");
+  assert.equal(removePluginCache(directory), false);
+  assert.equal(fs.readFileSync(path.join(directory, "home/.zcode/cli/plugins/cache"), "utf8"), "not a directory");
+});
+test("a link in place of the cache directory is neither followed nor removed", { skip: process.platform === "win32" }, () => {
+  const directory = path.join(root, `cache-link-${counter++}`);
+  const target = path.join(root, `cache-target-${counter++}`);
+  fs.mkdirSync(path.join(directory, "home/.zcode/cli/plugins"), { recursive: true });
+  fs.mkdirSync(target);
+  fs.writeFileSync(path.join(target, "keep.txt"), "must survive\n");
+  const link = path.join(directory, "home/.zcode/cli/plugins/cache");
+  fs.symlinkSync(target, link, "dir");
+  assert.equal(removePluginCache(directory), false);
+  assert.equal(fs.readFileSync(path.join(target, "keep.txt"), "utf8"), "must survive\n");
+  fs.rmSync(link);
+});
+test("CLI-internal stream retries are counted, on success and on timeout", () => {
+  // Three of 96 real calls restarted the provider stream on their own while the
+  // usage block still reported a single model request.
+  const recovered = run("recovery").receipt;
+  assert.equal(recovered.status, "ok");
+  assert.equal(recovered.stream_retries, 1);
+  assert.equal(run().receipt.stream_retries, 0);
+  // Long enough for the fake CLI to emit its events before the deadline.
+  const timedOut = run("hang_recovery", { timeout: 1 }).receipt;
+  assert.equal(timedOut.status, "timeout");
+  assert.equal(timedOut.stream_retries, 1);
 });
 
 function finding(kind, severity, evidence_refs = ["E1"]) {

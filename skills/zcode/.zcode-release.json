@@ -1,26 +1,26 @@
 {
   "format": 1,
-  "version": "1.5.1",
+  "version": "1.6.0",
   "files": {
-    "README.md": "6f0c25ab487d0abddef0806badf8b563b2ea03d63797acef4e076a47e02ba494",
-    "SKILL.md": "212a4624e853ca11c1e0f92fc67709ab70a79104d2d4e49af964c8bc65ab3db3",
+    "README.md": "4c2b877a0c8223785867bfae626f31c40a92c338b529389f4cacb1ec7b762195",
+    "SKILL.md": "ba223bedf0608bab1bd2add8cdc405b75a97c9ed3dc0fd24a591be7500d1181a",
     "agents/openai.yaml": "e9b77f7b33258700dfae902efc91a4058f7fc76f6d5f675641eb201fb9fd2052",
     "references/review-v1.schema.json": "f269a080098ecb4ab34ed8fd5aa4e76206ba662a6358be7fbd5451e9392bc546",
-    "references/verification.md": "a1b159dbb3147b7c4c47dd1366466e41101a826ca68629396cd5079352b51837",
+    "references/verification.md": "cd48668aca3c61bec1ead1aecf9e15462f997943b0c3a134f40f417ec6087ba4",
     "scripts/batch-safety.js": "136d62d99f69fe16735e8368e8f8cb3b71a1dd5bad3faa63124b9a0ebd00ad3d",
     "scripts/repin-release.js": "8f6530517272363e6fcc9f3e2d6f385109514c04c3bfd73aec09dc06bfaa4498",
     "scripts/review.js": "f4a6a4522bb5d07d48db6b3ac83bda25a08dff5bbd0cde7b05618d54520c9c83",
     "scripts/zcode-batch.js": "f361f621a80a944d66c49e5574a4f8310ce8ff992a0da7946495752131ed51d5",
-    "scripts/zcode-chat.js": "4970ec61d0e3048826c68e1d77424d9b85eba4027ee136de67424203cc2f76dc",
+    "scripts/zcode-chat.js": "37fd3cc60d63529c3678459a2d9a04de0f64b56e4c69f0ea30c090c57b4b6ef7",
     "scripts/zcode-run.js": "b4fceac86283521fb799bb87033da53a97b6b1c5dcef7a5fe18c6d180d83b432",
-    "tests/fixtures/fake-zcode.cjs": "a2e5648cdcf8d1fe270c012625553528366d01d89ff4e430424991b8d9a480df",
+    "tests/fixtures/fake-zcode.cjs": "6ef057ac5b4ec1459784c94951c851deef32b977f3279b35242e457388acfeed",
     "tests/repin-release.test.js": "2663a24bcd46ec01583e1656740bb585151f2bab87758f0750927d05a1bc8da0",
     "tests/review-golden.test.js": "e36ffebea6e6456f6b3c6362eab3429e43fa4beac9cf91e61e9155792ce6d04e",
     "tests/support/env.js": "0cbc3be42190e5609642d7902e78943e7e399fd87d91eacf5e8d56986948e50f",
     "tests/support/offline-test.js": "1c0421f4b04997dd5965f41c64b3212f9988cb5294d00bd03656180c91233f91",
     "tests/support/teardown.js": "c625da30bbaa085b6a499b80b359895510d28368a747c68be49a97f6ad23aa77",
     "tests/zcode-batch.test.js": "e8c5779655009d605f98176318362a895557c891dcc6fc36bba29d4f69f98d05",
-    "tests/zcode-chat.test.js": "b52873d77c279db9ba827c8a5b0367a06ff688791e76c4ebbd0f6501118bd40a"
+    "tests/zcode-chat.test.js": "b17b3ee6c361430c8cab7fe34e6816efbac8083b57dfa21448f40838c98224c2"
   },
   "review_sha256": "f4a6a4522bb5d07d48db6b3ac83bda25a08dff5bbd0cde7b05618d54520c9c83"
 }

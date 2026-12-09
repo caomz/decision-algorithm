@@ -29,8 +29,21 @@ exports.run = scenario => {
     config.features.mcp === false && config.features.memory === false && config.features.subagent === false &&
     config.features.skill === false && config.plugins.enabled === false && config.hooks.enabled === false &&
     config.memory.use === false && config.skills.enabled === false &&
+    // The wrapper's own instructions must be the first AGENTS.md the CLI finds.
+    fs.readFileSync(path.join(work, "AGENTS.md"), "utf8").startsWith("# Isolated text-only session") &&
+    // An effort override reaches the child only when the caller asked for one.
+    (scenario === "effort" ? process.env.ZCODE_CLI_PROMPT_EFFORT === "high" : !process.env.ZCODE_CLI_PROMPT_EFFORT) &&
     ["Bash", "Read", "Write", "Edit", "Agent", "Task", "Skill", "js", "CreateSession", "CreateWorkflow", "ToolSearch", "SendMessage"].every(name => denied.includes(name));
   if (!isolated) { process.stderr.write("isolation failed"); process.exitCode = 8; return; }
+  if (scenario === "cache" || scenario === "cache_locked") {
+    // The real CLI unpacks its official marketplace into every fresh profile.
+    const plugins = path.join(home, ".zcode/cli/plugins");
+    const cache = path.join(plugins, "cache/zcode-plugins-official/demo");
+    fs.mkdirSync(cache, { recursive: true });
+    fs.writeFileSync(path.join(cache, "plugin.js"), "// regenerable marketplace cache\n");
+    fs.writeFileSync(path.join(plugins, "marketplaces.json"), "{}\n");
+    if (scenario === "cache_locked") fs.chmodSync(path.join(plugins, "cache"), 0o500);
+  }
   if (scenario === "kill_wrapper") { process.kill(process.ppid, "SIGKILL"); return; }
   if (scenario === "hang" || scenario === "tree") {
     if (scenario === "tree") {
@@ -52,6 +65,14 @@ exports.run = scenario => {
   if (scenario === "network_events") {
     output += emit("session.updated", { providerId: "fake-provider", modelId: "GLM-test", querySource: "main_turn", type: "request_start", requestHeaderCount: 0 });
     output += emit("session.updated", { providerId: "fake-provider", modelId: "GLM-test", querySource: "main_turn", type: "response_headers", responseHeaderCount: 0 });
+  }
+  if (scenario === "recovery" || scenario === "hang_recovery") {
+    // Shape copied from a real 2026-12-08 run: one stream restart, four events.
+    output += emit("streamRecovery.updated", { failureKind: "provider_timeout", message: "Model stream ended before a finish reason (EOF).", retryNumber: 1, maxRetries: 10, failedRequestId: "req_fake" });
+    output += emit("streamRecovery.updated", { reason: "no_tool_committed" });
+    output += emit("streamRecovery.updated", { discardedReasoningBytes: 13369, discardedTextBytes: 0 });
+    output += emit("streamRecovery.updated", { retryNumber: 1, maxRetries: 10, streamMode: "sse" });
+    if (scenario === "hang_recovery") { process.stdout.write(output); setInterval(() => {}, 1000); return; }
   }
   if (scenario === "tool") output += emit("tool.updated", { kind: "started", toolName: "Bash" });
   if (scenario === "permission") output += emit("permission.requested", {});

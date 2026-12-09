@@ -8,7 +8,7 @@ const { createHash } = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 const { buildPrompt, validateReview, validateIds, strictJson } = require("./review.js");
 
-const VERSION = "1.5.1";
+const VERSION = "1.6.0";
 const SUPPORTED_CLI = "0.17.1";
 // The CLI accepts build/edit/plan/yolo/guarded. This wrapper only ever uses the
 // two read-only modes: macOS keeps the plan mode it was accepted with, Windows
@@ -36,6 +36,25 @@ const RUNTIME_CONFIG = Object.freeze({
   memory: { use: false }, plugins: { enabled: false }, skills: { enabled: false, includeInstructions: false },
   hooks: { enabled: false }, modelStream: { idleTimeoutMs: 600000 },
 });
+// The CLI looks for AGENTS.md in the working directory and then in every ancestor
+// up to the filesystem root whenever it finds no project root. An evidence
+// directory under %LOCALAPPDATA%\Temp therefore reaches the user's home, and the
+// user's own global rules were injected into every review: over 96 real calls on
+// 2026-12-09 a median of 6,087 injected characters per request against a median
+// 1,408-character review prompt, and 17 of 78 answers then discussed an unrelated
+// cross-check workflow. The first file found ends the search, so the working
+// directory carries its own short instructions.
+const ISOLATED_INSTRUCTIONS = [
+  "# Isolated text-only session",
+  "",
+  "This directory is a disposable workspace for one text-only request. No other project or user rules apply here.",
+  "Answer only from the material supplied in the request. Tools are disabled in this session; do not assume that any other workflow, gate or cross-check exists.",
+  "",
+].join("\n");
+// Reasoning effort levels the CLI accepts through ZCODE_CLI_PROMPT_EFFORT. The
+// wrapper sets none unless asked, so the effective level stays the CLI's own
+// default (a real GLM-5.3 request on 2026-12-09 was sent with effort "max").
+const EFFORT_LEVELS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
 
 function fail(status) { throw Object.assign(new Error(status), { status }); }
 function privateWrite(file, contents) { fs.writeFileSync(file, contents, { mode: 0o600, flag: "wx" }); }
@@ -168,7 +187,8 @@ function resolveShimEntry(directory, packageName, scriptName) {
   return entry;
 }
 
-function isolatedEnv(home, env = process.env) {
+function isolatedEnv(home, env = process.env, effort) {
+  if (effort !== undefined && !EFFORT_LEVELS.includes(effort)) fail("usage_error");
   const childEnv = {};
   const allowed = /^(PATH|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|TEMP|TMP|TMPDIR|LANG|LC_ALL|LC_CTYPE|TERM|SSL_CERT_FILE|SSL_CERT_DIR)$/i;
   for (const [key, value] of Object.entries(env)) if (allowed.test(key)) childEnv[key] = value;
@@ -180,6 +200,8 @@ function isolatedEnv(home, env = process.env) {
     ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE || path.join(dataBase, ".zcode/v2/provider_config.json"),
     ZCODE_STORAGE_DIR: path.join(home, ".zcode/cli"), ZCODE_LOG_DIR: path.join(home, "logs"),
     ZCODE_SESSION_DB_PATH: path.join(home, "sessions.db"),
+    // An effort requested by the caller is the one setting the wrapper adds itself.
+    ...(effort === undefined ? {} : { ZCODE_CLI_PROMPT_EFFORT: effort }),
     ...Object.fromEntries(["ZCODE_HTTP_PROXY", "ZCODE_NO_PROXY", "ZCODE_AGENT_CA_CERT"].filter(key => env[key]).map(key => [key, env[key]])),
   };
 }
@@ -207,7 +229,7 @@ function setupMacKeychain(home, platform = process.platform, run = spawnSync) {
 }
 
 class EventParser {
-  constructor() { this.events = []; this.result = null; this.completeTurn = null; this.models = []; this.reasons = []; this.requests = 0; }
+  constructor() { this.events = []; this.result = null; this.completeTurn = null; this.models = []; this.reasons = []; this.requests = 0; this.streamRetries = 0; }
   accept(line) {
     if (!line.trim()) return;
     const event = strictJson(line);
@@ -236,6 +258,11 @@ class EventParser {
       if (payload.resultType !== "success") fail("schema_mismatch");
       this.completeTurn = event;
     }
+    // The CLI restarts a failed provider stream by itself, which is one more
+    // provider request than the wrapper asked for. One restart emits several
+    // streamRecovery.updated events carrying the same retryNumber, so the
+    // highest retryNumber is the number of restarts.
+    if (event.type === "streamRecovery.updated" && Number.isSafeInteger(payload.retryNumber) && payload.retryNumber > this.streamRetries) this.streamRetries = payload.retryNumber;
     if (event.type === "result") this.result = event;
     else this.events.push({ sessionId: event.sessionId, turnId: event.turnId });
   }
@@ -268,6 +295,20 @@ function systemTool(name) {
   const file = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", name);
   if (!path.isAbsolute(file)) return null;        // a relative root is never searched
   try { return fs.lstatSync(file).isFile() ? file : null; } catch { return null; }   // a directory or a link in its place is not the tool
+}
+
+// The CLI unpacks its official plugin marketplace into every fresh profile even
+// with plugins disabled (66.9 MB in 1,142 files per call, measured 2026-12-09).
+// It is a regenerable cache rather than run evidence, so it is removed once the
+// CLI has closed. A link in its place is neither followed nor removed, and a
+// failed removal is reported in the receipt instead of retried.
+function removePluginCache(directory) {
+  const cache = path.join(directory, "home", ".zcode", "cli", "plugins", "cache");
+  let stat;
+  try { stat = fs.lstatSync(cache); } catch { return true; }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+  try { fs.rmSync(cache, { recursive: true, maxRetries: 3, retryDelay: 50 }); } catch { return false; }
+  return !fs.existsSync(cache);
 }
 
 async function terminateTree(child) {
@@ -303,7 +344,7 @@ function resolveMode(env = process.env, platform = process.platform) {
 
 function parseArgs(argv) {
   const args = { mode: "chat", timeout: 1200 };
-  const names = { "--prompt-file": "prompt", "--mode": "mode", "--evidence-ids-file": "ids", "--cli-path": "cli", "--output-dir": "output", "--timeout-seconds": "timeout" };
+  const names = { "--prompt-file": "prompt", "--mode": "mode", "--evidence-ids-file": "ids", "--cli-path": "cli", "--output-dir": "output", "--timeout-seconds": "timeout", "--effort": "effort" };
   const seen = new Set();
   for (let i = 0; i < argv.length; i++) {
     const key = names[argv[i]];
@@ -312,16 +353,18 @@ function parseArgs(argv) {
   }
   args.timeout = Number(args.timeout);
   if (!args.prompt || !["chat", "review", "challenge"].includes(args.mode) || !(args.timeout > 0 && args.timeout <= 21600) ||
+      (args.effort !== undefined && !EFFORT_LEVELS.includes(args.effort)) ||
       (args.mode !== "chat" && !args.ids) || (args.mode === "chat" && args.ids)) fail("usage_error");
   return args;
 }
 
 async function main(argv, deps = {}) {
   if (argv.length === 1 && argv[0] === "--version") return { status: "version", version: VERSION };
-  if (!argv.length || (argv.length === 1 && argv[0] === "--help")) return { status: "usage", usage: "node zcode-chat.js --prompt-file FILE [--mode chat|review|challenge --evidence-ids-file FILE] [--output-dir NEW_DIR] [--timeout-seconds 1200] [--cli-path EXECUTABLE]" };
+  if (!argv.length || (argv.length === 1 && argv[0] === "--help")) return { status: "usage", usage: "node zcode-chat.js --prompt-file FILE [--mode chat|review|challenge --evidence-ids-file FILE] [--output-dir NEW_DIR] [--timeout-seconds 1200] [--effort low|medium|high|xhigh|max] [--cli-path EXECUTABLE]" };
   const receipt = { status: "input_error", cli_invoked: false, exit_code: null, signal: null, complete: false, model: null, stop_reason: null, truncated: null, usage: null, review_gate: "NOT_EVALUATED" };
   let child;
   let directory;
+  let parser;
   let signalCancelled = false;
   const onEarlySignal = () => { signalCancelled = true; };
   process.on("SIGINT", onEarlySignal); process.on("SIGTERM", onEarlySignal);
@@ -376,15 +419,16 @@ async function main(argv, deps = {}) {
     const work = path.join(directory, "work");
     fs.mkdirSync(path.join(home, ".zcode/cli"), { recursive: true, mode: 0o700 });
     fs.mkdirSync(work, { mode: 0o700 });
+    privateWrite(path.join(work, "AGENTS.md"), ISOLATED_INSTRUCTIONS);
     privateWrite(path.join(home, ".zcode/cli/config.json"), JSON.stringify(RUNTIME_CONFIG));
     receipt.auth_environment = (deps.setupMacKeychain || setupMacKeychain)(home);
     privateWrite(path.join(directory, "prompt.txt"), prompt);
-    privateWrite(path.join(directory, "launch.json"), JSON.stringify({ wrapper_version: VERSION, cli_version: receipt.cli_version, launcher: cli, entry: launch.entry, entry_sha256: hashFile(launch.entry), runtime: launch.command, mode, denied_tools: DENIED_TOOLS, timeout_seconds: args.timeout, shared_auth_data: true }, null, 2));
+    privateWrite(path.join(directory, "launch.json"), JSON.stringify({ wrapper_version: VERSION, cli_version: receipt.cli_version, launcher: cli, entry: launch.entry, entry_sha256: hashFile(launch.entry), runtime: launch.command, mode, denied_tools: DENIED_TOOLS, timeout_seconds: args.timeout, reasoning_effort: args.effort ?? null, shared_auth_data: true }, null, 2));
     const attachedFile = path.join(work, "attached-material.txt");
     privateWrite(attachedFile, prompt);
     const stdoutFd = fs.openSync(path.join(directory, "stdout.ndjson"), "wx", 0o600);
     const stderrFd = fs.openSync(path.join(directory, "stderr.log"), "wx", 0o600);
-    const parser = new EventParser();
+    parser = new EventParser();
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let pending = "", bytes = 0, problem = null, termination;
     // The CLI takes the prompt on the command line, and Windows caps a command
@@ -396,7 +440,7 @@ async function main(argv, deps = {}) {
       ? [...launch.prefix, "--prompt", ATTACHED_PROMPT, "--attach", attachedFile, "--cwd", work, "--mode", mode, "--output-format", "stream-json", "--workflow-mode", "disabled", "--toolsearch-mode", "off", "--disallowed-tools", DENIED_TOOLS.join(","), "--no-color"]
       : [...launch.prefix, "--prompt", prompt, "--cwd", work, "--mode", mode, "--output-format", "stream-json", "--workflow-mode", "disabled", "--toolsearch-mode", "off", "--disallowed-tools", DENIED_TOOLS.join(","), "--no-color"];
     if (batchCancelled()) fail("cancelled");
-    child = spawn(launch.command, cliArgs, { cwd: work, env: isolatedEnv(home), shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });    receipt.cli_invoked = Boolean(child.pid);
+    child = spawn(launch.command, cliArgs, { cwd: work, env: isolatedEnv(home, process.env, args.effort), shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });    receipt.cli_invoked = Boolean(child.pid);
     progress("running");
     let cleanupDeadline, finishClose;
     const closed = new Promise(resolve => {
@@ -478,6 +522,10 @@ async function main(argv, deps = {}) {
     receipt.review_gate = "NOT_EVALUATED";
     if (child?.pid && child.exitCode === null && child.signalCode === null) receipt.cleanup_confirmed = await terminateTree(child);
   }
+  if (parser) receipt.stream_retries = parser.streamRetries;
+  // The CLI has closed by now; its plugin cache is the one part of the run
+  // directory that is not kept as evidence.
+  if (directory) receipt.plugin_cache_removed = removePluginCache(directory);
   if (directory) {
     try {
       atomicJson(path.join(directory, "progress.json"), { phase: "finished", wrapper_pid: process.pid, cli_pid: child?.pid ?? null, updated_at: new Date().toISOString(), status: receipt.status, complete: receipt.complete });
@@ -494,4 +542,4 @@ if (require.main === module) main(process.argv.slice(2)).then(result => {
   process.exitCode = ["ok", "usage", "version"].includes(result.status) ? 0 : 1;
 }).catch(() => { process.stdout.write('{"status":"internal_error","complete":false}\n'); process.exitCode = 1; });
 
-module.exports = { EventParser, resolveLaunch, isolatedEnv, setupMacKeychain, DENIED_TOOLS, RUNTIME_CONFIG, CLI_MODES, checkInstall, parseArgs, resolveMode, terminateTree, systemTool, main };
+module.exports = { EventParser, resolveLaunch, isolatedEnv, setupMacKeychain, DENIED_TOOLS, RUNTIME_CONFIG, ISOLATED_INSTRUCTIONS, EFFORT_LEVELS, CLI_MODES, checkInstall, parseArgs, resolveMode, terminateTree, removePluginCache, systemTool, main };
