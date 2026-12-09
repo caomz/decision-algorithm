@@ -1,7 +1,7 @@
 ---
 name: zcode
 description: Use the ZCode CLI for text-only chat, review, challenge, or an explicitly requested second opinion. Applies to "/zcode", "用 ZCode 问一下", "通过 zcode cli 交叉验证" and review workflows that name ZCode.
-version: 1.6.0
+version: 1.6.1
 ---
 
 # /zcode — ZCode 文本复核
@@ -69,7 +69,7 @@ node <ZCODE_SKILL_DIR>/scripts/zcode-batch.js --prompt-file <f1> [--prompt-file 
 - **规则文件**：隔离工作目录自带一份简短的 `AGENTS.md`。CLI 从工作目录逐级向上查找规则文件，找不到项目根时一直查到文件系统根；证据目录位于用户目录之下，用户主目录里的全局规则因此曾进入每一次评审请求。哨兵文件让查找在第一层结束，进入请求的只有 wrapper 自己的几句说明。
 - **插件缓存**：CLI 每次调用都会向隔离用户目录解包官方插件缓存（实测每次约 67 MB），插件关闭时也是如此。CLI 退出后 wrapper 删除这份可再生、不属于证据的缓存，并在回执 `plugin_cache_removed` 中记录结果：`true` 表示运行目录里已没有它，`false` 表示它仍在。其余运行文件一律保留。
 - **CLI 内部重试**：回执 `stream_retries` 是 CLI 自行重启上游数据流的次数。每次重启都是一次 wrapper 没有发起的模型请求，`usage.modelRequestCount` 不会把它计入；它不改变 gate，但统计请求次数时必须算上。
-- **推理强度**：可选 `--effort low|medium|high|xhigh|max` 经 `ZCODE_CLI_PROMPT_EFFORT` 传给 CLI，并记入 `launch.json` 的 `reasoning_effort`。不传时 wrapper 不设置该变量，沿用 CLI 默认。实测 GLM-5.3 的默认请求带 `effort=max`，推理占输出内容的绝大部分；降低强度对耗时和审查质量的影响尚未实测。回执不回显实际生效的强度，以 CLI 自己的请求日志为准。该参数只用于单片调用，`zcode-batch.js` 不透传。
+- **推理强度**：可选 `--effort low|medium|high|xhigh|max` 作为 CLI 自己的 `--effort` 参数透传给命令行，并记入 `launch.json` 的 `reasoning_effort`。不传时沿用 CLI 默认。实测 GLM-5.3 的默认请求带 `effort=max`，推理占输出内容的绝大部分；降低强度对耗时和审查质量的影响尚未实测。经环境变量 `ZCODE_CLI_PROMPT_EFFORT` 传递已被真实调用证伪（请求仍为 `max`），因此 wrapper 只透传命令行参数。回执不回显实际生效的强度，以 CLI 自己的请求日志为准。该参数只用于单片调用，`zcode-batch.js` 不透传。
 
 当前适配 ZCode `0.17.1`（本机 `zcode --version` 输出两行，取其中的 `zcode-runtime` 版本）。真实验收结论以对应完整回执为准。其他版本先按参考文档重新验收，不降级权限继续调用。独立安装清单存在时调用前核对文件哈希；清单按 LF 归一化内容计算，Mac 与 Windows 共用同一份。安装到新会话后，Codex 使用 `$zcode`，Claude 使用 `/zcode`。
 

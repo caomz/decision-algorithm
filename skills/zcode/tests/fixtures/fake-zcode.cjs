@@ -31,10 +31,12 @@ exports.run = scenario => {
     config.memory.use === false && config.skills.enabled === false &&
     // The wrapper's own instructions must be the first AGENTS.md the CLI finds.
     fs.readFileSync(path.join(work, "AGENTS.md"), "utf8").startsWith("# Isolated text-only session") &&
-    // An effort override reaches the child only when the caller asked for one.
-    (scenario === "effort" ? process.env.ZCODE_CLI_PROMPT_EFFORT === "high" : !process.env.ZCODE_CLI_PROMPT_EFFORT) &&
+    // The effort level must travel on the CLI's own --effort flag, not as an
+    // environment variable (the env var was measured to have no effect).
+    (args.includes("--effort") ? value("--effort") : undefined) === (scenario === "effort" ? "high" : undefined) &&
     ["Bash", "Read", "Write", "Edit", "Agent", "Task", "Skill", "js", "CreateSession", "CreateWorkflow", "ToolSearch", "SendMessage"].every(name => denied.includes(name));
   if (!isolated) { process.stderr.write("isolation failed"); process.exitCode = 8; return; }
+  if (scenario === "effort") fs.writeFileSync(path.join(path.dirname(work), "child-argv.json"), JSON.stringify(process.argv.slice(2)));
   if (scenario === "cache" || scenario === "cache_locked") {
     // The real CLI unpacks its official marketplace into every fresh profile.
     const plugins = path.join(home, ".zcode/cli/plugins");

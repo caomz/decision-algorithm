@@ -82,8 +82,9 @@ function assertDelivery(record, P) {
 // 1.5.1 changed the supervisor status check and the manifest re-pin, not delivery.
 // 1.6.0 added the work-directory instruction file, the plugin-cache cleanup,
 // --effort and the stream_retries receipt field; delivery itself is unchanged.
+// 1.6.1 forwards --effort as a CLI argument instead of an environment variable.
 test("the wrapper advertises the version this delivery contract was written for", () => {
-  assert.match(wrapperSource, /VERSION = "1\.6\.0"/);
+  assert.match(wrapperSource, /VERSION = "1\.6\.1"/);
 });
 
 test("P of exactly 24576 bytes stays on argv", () => {

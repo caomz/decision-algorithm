@@ -10,7 +10,7 @@
 
 本机 `zcode --version` 输出两行：`zcode-app-cli 3.18.1-46` 与 `zcode-runtime 0.17.1`。受支持的契约是 runtime 版本，取第二行的 `zcode-runtime`；单行输出（如 `zcode 0.17.1`）按原样比较。
 
-子进程通过原 `ZCODE_DATA_BASE_DIR` 和 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` 引用既有 provider/认证数据，不读取其内容到报告。CLI 自身按既有机制认证；wrapper 不执行登录、登出或配置迁移命令。用户目录、session DB、存储和日志独立，provider 数据根共享。仅转发必要 PATH/系统、语言、证书和明确的 `ZCODE_HTTP_PROXY`、`ZCODE_NO_PROXY`、`ZCODE_AGENT_CA_CERT`；用户运行配置中的网络设置不会自动继承。只有调用方传入 `--effort` 时，wrapper 才自行设置 `ZCODE_CLI_PROMPT_EFFORT`；调用方环境里的同名变量不会传给 CLI。
+子进程通过原 `ZCODE_DATA_BASE_DIR` 和 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` 引用既有 provider/认证数据，不读取其内容到报告。CLI 自身按既有机制认证；wrapper 不执行登录、登出或配置迁移命令。用户目录、session DB、存储和日志独立，provider 数据根共享。仅转发必要 PATH/系统、语言、证书和明确的 `ZCODE_HTTP_PROXY`、`ZCODE_NO_PROXY`、`ZCODE_AGENT_CA_CERT`；用户运行配置中的网络设置不会自动继承。wrapper 不转发任何推理强度环境变量；调用方传入 `--effort` 时，级别以 CLI 自己的 `--effort` 参数出现在子进程命令行上，并记入 `launch.json` 的 `reasoning_effort`。
 
 macOS 的 Security.framework 按子进程 HOME 查找默认 Keychain，空白用户目录会导致 `CREDENTIAL_SECURE_STORAGE_UNAVAILABLE`。启动前在原用户环境执行只读的 `security default-keychain -d user`，在私有临时 HOME 的 `Library/Keychains/login.keychain-db` 链接该现有文件。不复制 Keychain、不设置新的系统默认 Keychain、不绕过系统解锁或访问控制。查找失败在请求前返回 `auth_environment_error`。运行目录保留这个认证链接，归档时不可跟随符号链接复制其目标。假 CLI 测试通过显式依赖注入跳过真实 Keychain 查询；适配本身用合成 Keychain 文件测试。
 
@@ -83,7 +83,7 @@ NDJSON 逐行解析并检查唯一末尾 result、匹配的会话/回合和成�
 
 **规则文件**：CLI 先在 working directory 查找 `AGENTS.md`，找不到时逐级向上，直到文件系统根；只有识别出项目根才提前停止。证据目录位于 `%LOCALAPPDATA%\Temp` 之下，查找因此到达了用户主目录。wrapper 现在在工作目录放一份自己的简短说明，让查找在第一层结束。
 
-**推理强度**：CLI 启动时读取 `ZCODE_CLI_PROMPT_EFFORT`，取值为 `low`、`medium`、`high`、`xhigh`、`max`，`auto` 等同未设置。`--effort` 只负责把这个变量交给 CLI；某个模型支持哪些档位，以 CLI 自己的校验为准。降低强度对耗时和审查质量的影响没有实测数据。
+**推理强度**：CLI 的 `--prompt` 运行支持 `--effort <level>`（帮助原文：`Select the model reasoning effort for this --prompt run; auto keeps the default`）。启动环境变量 `ZCODE_CLI_PROMPT_EFFORT` 经真实调用证伪：设置后请求仍带 `effort=max`，因此 1.6.1 改为把 CLI 自己的 `--effort` 参数放到子进程命令行上。某个模型支持哪些档位，以 CLI 自己的校验为准。降低强度对耗时和审查质量的影响没有实测数据。
 
 ## 离线验收
 

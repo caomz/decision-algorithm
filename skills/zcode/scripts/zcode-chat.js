@@ -8,7 +8,7 @@ const { createHash } = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 const { buildPrompt, validateReview, validateIds, strictJson } = require("./review.js");
 
-const VERSION = "1.6.0";
+const VERSION = "1.6.1";
 const SUPPORTED_CLI = "0.17.1";
 // The CLI accepts build/edit/plan/yolo/guarded. This wrapper only ever uses the
 // two read-only modes: macOS keeps the plan mode it was accepted with, Windows
@@ -51,9 +51,10 @@ const ISOLATED_INSTRUCTIONS = [
   "Answer only from the material supplied in the request. Tools are disabled in this session; do not assume that any other workflow, gate or cross-check exists.",
   "",
 ].join("\n");
-// Reasoning effort levels the CLI accepts through ZCODE_CLI_PROMPT_EFFORT. The
-// wrapper sets none unless asked, so the effective level stays the CLI's own
-// default (a real GLM-5.3 request on 2026-12-09 was sent with effort "max").
+// Reasoning effort levels accepted by the CLI's own --effort flag for --prompt
+// runs (low/medium/high/xhigh/max per the CLI help; "auto" keeps the default).
+// Passing ZCODE_CLI_PROMPT_EFFORT as an environment variable was tried first and
+// did not work: a real call on 2026-12-09 still went out with effort "max".
 const EFFORT_LEVELS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
 
 function fail(status) { throw Object.assign(new Error(status), { status }); }
@@ -187,8 +188,7 @@ function resolveShimEntry(directory, packageName, scriptName) {
   return entry;
 }
 
-function isolatedEnv(home, env = process.env, effort) {
-  if (effort !== undefined && !EFFORT_LEVELS.includes(effort)) fail("usage_error");
+function isolatedEnv(home, env = process.env) {
   const childEnv = {};
   const allowed = /^(PATH|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|TEMP|TMP|TMPDIR|LANG|LC_ALL|LC_CTYPE|TERM|SSL_CERT_FILE|SSL_CERT_DIR)$/i;
   for (const [key, value] of Object.entries(env)) if (allowed.test(key)) childEnv[key] = value;
@@ -200,8 +200,6 @@ function isolatedEnv(home, env = process.env, effort) {
     ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE || path.join(dataBase, ".zcode/v2/provider_config.json"),
     ZCODE_STORAGE_DIR: path.join(home, ".zcode/cli"), ZCODE_LOG_DIR: path.join(home, "logs"),
     ZCODE_SESSION_DB_PATH: path.join(home, "sessions.db"),
-    // An effort requested by the caller is the one setting the wrapper adds itself.
-    ...(effort === undefined ? {} : { ZCODE_CLI_PROMPT_EFFORT: effort }),
     ...Object.fromEntries(["ZCODE_HTTP_PROXY", "ZCODE_NO_PROXY", "ZCODE_AGENT_CA_CERT"].filter(key => env[key]).map(key => [key, env[key]])),
   };
 }
@@ -439,8 +437,11 @@ async function main(argv, deps = {}) {
     const cliArgs = promptBytes > ARGV_PROMPT_LIMIT
       ? [...launch.prefix, "--prompt", ATTACHED_PROMPT, "--attach", attachedFile, "--cwd", work, "--mode", mode, "--output-format", "stream-json", "--workflow-mode", "disabled", "--toolsearch-mode", "off", "--disallowed-tools", DENIED_TOOLS.join(","), "--no-color"]
       : [...launch.prefix, "--prompt", prompt, "--cwd", work, "--mode", mode, "--output-format", "stream-json", "--workflow-mode", "disabled", "--toolsearch-mode", "off", "--disallowed-tools", DENIED_TOOLS.join(","), "--no-color"];
+    // The CLI validates the level against its own model catalog and rejects
+    // unsupported ones before any request is sent.
+    if (args.effort) cliArgs.push("--effort", args.effort);
     if (batchCancelled()) fail("cancelled");
-    child = spawn(launch.command, cliArgs, { cwd: work, env: isolatedEnv(home, process.env, args.effort), shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });    receipt.cli_invoked = Boolean(child.pid);
+    child = spawn(launch.command, cliArgs, { cwd: work, env: isolatedEnv(home), shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });    receipt.cli_invoked = Boolean(child.pid);
     progress("running");
     let cleanupDeadline, finishClose;
     const closed = new Promise(resolve => {

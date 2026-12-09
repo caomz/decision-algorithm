@@ -231,18 +231,17 @@ test("the working directory carries the wrapper's own instructions, so no ancest
   assert.ok(Buffer.byteLength(ISOLATED_INSTRUCTIONS) < 1024, "the sentinel replaces thousands of characters, so it must stay short");
   if (process.platform !== "win32") assert.equal(fs.statSync(sentinel).mode & 0o777, 0o600);
 });
-test("--effort is validated, handed to the CLI only when asked, and recorded", () => {
+test("--effort is validated, forwarded as a CLI flag, and recorded", () => {
   const { parseArgs } = require("../scripts/zcode-chat.js");
   assert.equal(parseArgs(["--prompt-file", "x"]).effort, undefined);
   for (const level of EFFORT_LEVELS) assert.equal(parseArgs(["--prompt-file", "x", "--effort", level]).effort, level);
   for (const level of ["ultra", "auto", "HIGH", ""]) assert.throws(() => parseArgs(["--prompt-file", "x", "--effort", level]), { status: "usage_error" });
   assert.throws(() => parseArgs(["--prompt-file", "x", "--effort"]), { status: "usage_error" });
-  assert.throws(() => isolatedEnv("/scratch/home", {}, "auto"), { status: "usage_error" });
-  // A value in the caller's own environment never reaches the CLI on its own.
+  // The caller's own environment never reaches the CLI: the level travels on argv.
   assert.equal(isolatedEnv("/scratch/home", { ZCODE_CLI_PROMPT_EFFORT: "max" }).ZCODE_CLI_PROMPT_EFFORT, undefined);
-  assert.equal(isolatedEnv("/scratch/home", {}, "high").ZCODE_CLI_PROMPT_EFFORT, "high");
   const asked = run("effort", { effort: "high" });
   assert.equal(asked.receipt.status, "ok");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(asked.output, "child-argv.json"), "utf8")).slice(-2), ["--effort", "high"]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(asked.output, "launch.json"), "utf8")).reasoning_effort, "high");
   assert.equal(JSON.parse(fs.readFileSync(path.join(run().output, "launch.json"), "utf8")).reasoning_effort, null);
   const rejected = run("ok", { effort: "ultra" });
