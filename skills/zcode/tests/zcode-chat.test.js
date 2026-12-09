@@ -235,7 +235,7 @@ test("--effort is validated, forwarded as a CLI flag, and recorded", () => {
   const { parseArgs } = require("../scripts/zcode-chat.js");
   assert.equal(parseArgs(["--prompt-file", "x"]).effort, undefined);
   for (const level of EFFORT_LEVELS) assert.equal(parseArgs(["--prompt-file", "x", "--effort", level]).effort, level);
-  for (const level of ["ultra", "auto", "HIGH", ""]) assert.throws(() => parseArgs(["--prompt-file", "x", "--effort", level]), { status: "usage_error" });
+  for (const level of ["ultra", "auto", "HIGH", "", "medium", "xhigh"]) assert.throws(() => parseArgs(["--prompt-file", "x", "--effort", level]), { status: "usage_error" });
   assert.throws(() => parseArgs(["--prompt-file", "x", "--effort"]), { status: "usage_error" });
   // The caller's own environment never reaches the CLI: the level travels on argv.
   assert.equal(isolatedEnv("/scratch/home", { ZCODE_CLI_PROMPT_EFFORT: "max" }).ZCODE_CLI_PROMPT_EFFORT, undefined);
@@ -248,9 +248,9 @@ test("--effort is validated, forwarded as a CLI flag, and recorded", () => {
   assert.equal(rejected.receipt.status, "usage_error");
   assert.equal(rejected.receipt.cli_invoked, false);
 });
-test("usage lists the optional effort levels", () => {
+test("usage lists the effort levels the pinned model accepts", () => {
   const usage = JSON.parse(spawnSync(process.execPath, [wrapper, "--help"], { encoding: "utf8", env: cleanEnv() }).stdout).usage;
-  assert.ok(usage.includes("[--effort low|medium|high|xhigh|max]"));
+  assert.ok(usage.includes("[--effort low|high|max]"));
 });
 test("the plugin cache is removed once the CLI has closed and the result is reported", () => {
   const { receipt, output } = run("cache");

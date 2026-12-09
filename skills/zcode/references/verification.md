@@ -83,7 +83,7 @@ NDJSON 逐行解析并检查唯一末尾 result、匹配的会话/回合和成�
 
 **规则文件**：CLI 先在 working directory 查找 `AGENTS.md`，找不到时逐级向上，直到文件系统根；只有识别出项目根才提前停止。证据目录位于 `%LOCALAPPDATA%\Temp` 之下，查找因此到达了用户主目录。wrapper 现在在工作目录放一份自己的简短说明，让查找在第一层结束。
 
-**推理强度**：CLI 的 `--prompt` 运行支持 `--effort <level>`（帮助原文：`Select the model reasoning effort for this --prompt run; auto keeps the default`）。启动环境变量 `ZCODE_CLI_PROMPT_EFFORT` 经真实调用证伪：设置后请求仍带 `effort=max`，因此 1.6.1 改为把 CLI 自己的 `--effort` 参数放到子进程命令行上。某个模型支持哪些档位，以 CLI 自己的校验为准。降低强度对耗时和审查质量的影响没有实测数据。
+**推理强度**：CLI 的 `--prompt` 运行支持 `--effort <level>`（帮助原文：`Select the model reasoning effort for this --prompt run; auto keeps the default`）。启动环境变量 `ZCODE_CLI_PROMPT_EFFORT` 经真实调用证伪：设置后请求仍带 `effort=max`，因此 wrapper 改为把 CLI 自己的 `--effort` 参数放到子进程命令行上。GLM-5.3 支持的档位以真实调用为准：CLI 以 `Available: low, high, max` 拒绝了 `medium`，wrapper 的参数校验据此只放行这三档；其他模型可能不同，CLI 仍是最终校验方。降低强度对耗时和审查质量的影响没有实测数据。
 
 ## 离线验收
 

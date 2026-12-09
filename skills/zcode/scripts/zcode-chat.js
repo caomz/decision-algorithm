@@ -8,7 +8,7 @@ const { createHash } = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 const { buildPrompt, validateReview, validateIds, strictJson } = require("./review.js");
 
-const VERSION = "1.6.1";
+const VERSION = "1.6.2";
 const SUPPORTED_CLI = "0.17.1";
 // The CLI accepts build/edit/plan/yolo/guarded. This wrapper only ever uses the
 // two read-only modes: macOS keeps the plan mode it was accepted with, Windows
@@ -52,10 +52,13 @@ const ISOLATED_INSTRUCTIONS = [
   "",
 ].join("\n");
 // Reasoning effort levels accepted by the CLI's own --effort flag for --prompt
-// runs (low/medium/high/xhigh/max per the CLI help; "auto" keeps the default).
+// runs. The list mirrors the pinned model's catalog: a real call on 2026-12-09
+// was rejected with "Available: low, high, max" for GLM-5.3, so "medium" and
+// "xhigh" are not offered. Other models may differ, and the CLI stays the final
+// validator — an unsupported level fails there before any request is sent.
 // Passing ZCODE_CLI_PROMPT_EFFORT as an environment variable was tried first and
 // did not work: a real call on 2026-12-09 still went out with effort "max".
-const EFFORT_LEVELS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
+const EFFORT_LEVELS = Object.freeze(["low", "high", "max"]);
 
 function fail(status) { throw Object.assign(new Error(status), { status }); }
 function privateWrite(file, contents) { fs.writeFileSync(file, contents, { mode: 0o600, flag: "wx" }); }
@@ -358,7 +361,7 @@ function parseArgs(argv) {
 
 async function main(argv, deps = {}) {
   if (argv.length === 1 && argv[0] === "--version") return { status: "version", version: VERSION };
-  if (!argv.length || (argv.length === 1 && argv[0] === "--help")) return { status: "usage", usage: "node zcode-chat.js --prompt-file FILE [--mode chat|review|challenge --evidence-ids-file FILE] [--output-dir NEW_DIR] [--timeout-seconds 1200] [--effort low|medium|high|xhigh|max] [--cli-path EXECUTABLE]" };
+  if (!argv.length || (argv.length === 1 && argv[0] === "--help")) return { status: "usage", usage: "node zcode-chat.js --prompt-file FILE [--mode chat|review|challenge --evidence-ids-file FILE] [--output-dir NEW_DIR] [--timeout-seconds 1200] [--effort low|high|max] [--cli-path EXECUTABLE]" };
   const receipt = { status: "input_error", cli_invoked: false, exit_code: null, signal: null, complete: false, model: null, stop_reason: null, truncated: null, usage: null, review_gate: "NOT_EVALUATED" };
   let child;
   let directory;

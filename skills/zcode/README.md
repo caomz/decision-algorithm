@@ -1,7 +1,9 @@
 # zcode skill
 
-ZCode CLI 的文本复核封装：单轮 chat、review、challenge。当前版本 **1.6.1**，适配 CLI `0.17.1`。
+ZCode CLI 的文本复核封装：单轮 chat、review、challenge。当前版本 **1.6.2**，适配 CLI `0.17.1`。
 
+> **1.6.2**（2026-12-09）：`--effort` 的档位对齐到模型实际支持的目录。真实调用中 CLI 以 `Available: low, high, max` 拒绝了 `medium`，wrapper 不再放行 `medium`/`xhigh`。
+>
 > **1.6.1**（2026-12-09）：`--effort` 改为透传 CLI 自己的 `--effort` 参数。1.6.0 用环境变量 `ZCODE_CLI_PROMPT_EFFORT` 传递，真实调用证实无效（请求仍为 `max`）。
 >
 > **1.6.0**（2026-12-09，依据 96 次真实调用的实测）：隔离工作目录自带简短的 `AGENTS.md`，用户主目录里的全局规则不再被注入评审请求；CLI 退出后删除它解包的官方插件缓存（每次约 67 MB），回执以 `plugin_cache_removed` 记录结果；回执新增 `stream_retries`，如实记录 CLI 自行重启上游数据流的次数；新增可选参数 `--effort` 指定推理强度。改动后的效果尚未用真实调用验证。

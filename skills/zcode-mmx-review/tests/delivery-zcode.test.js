@@ -83,8 +83,9 @@ function assertDelivery(record, P) {
 // 1.6.0 added the work-directory instruction file, the plugin-cache cleanup,
 // --effort and the stream_retries receipt field; delivery itself is unchanged.
 // 1.6.1 forwards --effort as a CLI argument instead of an environment variable.
+// 1.6.2 narrows --effort to the levels the pinned model accepts (low/high/max).
 test("the wrapper advertises the version this delivery contract was written for", () => {
-  assert.match(wrapperSource, /VERSION = "1\.6\.1"/);
+  assert.match(wrapperSource, /VERSION = "1\.6\.2"/);
 });
 
 test("P of exactly 24576 bytes stays on argv", () => {
