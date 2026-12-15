@@ -4,12 +4,12 @@
 
 | 仓库文件（记录副本，LF） | 生效正本（macOS） | 仓库副本 SHA-256（LF 字节） |
 | --- | --- | --- |
-| `skills/zcode-mmx-review/zcode-mmx-review.md` | `~/.agents/harness/docs/zcode-mmx-review.md` | `2bd28fd520a3fd2d8e2320fb3820b2cf460fd3505100a475d70ec0d59a357403` |
+| `skills/zcode-mmx-review/zcode-mmx-review.md` | `~/.agents/harness/docs/zcode-mmx-review.md` | `b565f9e64f7e0993fad8a8140b70df0c89890033a5457a770af4f31bc1340084` |
 | `skills/zcode-mmx-review/provider-agent-review.md` | `~/.agents/harness/docs/provider-agent-review.md` | `bfda7733c8d3c2c5583f81aec4b0040d9e26451be04f1f0a8d65b51b9d06e019` |
 
 哈希对应本清单所在提交的仓库副本（LF）。正本如按 CRLF 或含本地定制，先按 `skills/zcode-mmx-review/README.md` 校验一节的 LF 归一口径比较**内容**，再决定是否覆盖；运行材料的实际字节哈希不得为兼容换行而归一化。
 
-2026-12-15：两份副本随交叉验证默认 MMX 入口的变更更新（MMX 一方默认改经 `mcode-verify.js` 调用 `DeepSeek-Flash`，门禁按 `deepseek` 模型族判定），上表哈希已刷新；同步时这一轮的差异也需逐块确认。
+2026-12-15：两份副本随交叉验证默认 MMX 入口的变更更新（MMX 一方默认改经 `mcode-verify.js` 调用 `DeepSeek-Flash`，门禁按 `deepseek` 模型族判定；两侧推理强度固定为各自 CLI 的最高档），上表哈希已刷新；同步时这一轮的差异也需逐块确认。
 
 步骤（macOS）：
 

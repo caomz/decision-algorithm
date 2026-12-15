@@ -388,6 +388,8 @@ describe("cli run smoke", () => {
     const request = JSON.parse(fs.readFileSync(path.join(out, "request.json"), "utf8"));
     assert.equal(request.argv.mmx.includes("--evidence-ids-file"), false);
     assert.deepEqual(request.argv.mmx, ["--prompt-file", path.join(out, "prompt.txt"), "--model", "DeepSeek-Flash", "--effort", "max", "--mode", "lightweight", "--timeout", "600"]);
+    assert.deepEqual(request.argv.zcode, ["--prompt-file", path.join(out, "material.txt"), "--mode", "review", "--evidence-ids-file", path.join(out, "evidence-ids.json"), "--timeout-seconds", "600", "--effort", "max"]);
+    assert.deepEqual(request.reasoning_effort, { zcode: "max", mmx: "max" }, "both sides run at their CLI's highest reasoning level");
     assert.deepEqual(request.secondary_entry, { script: "mmx/scripts/mcode-verify.js", model: "DeepSeek-Flash", effort: "max", mode: "lightweight" });
     assert.equal(Object.hasOwn(request, "max_tokens"), false, "the mcode entry has no output budget to record");
     assert.ok(request.provenance_code["mcode-verify.js"]);
@@ -899,14 +901,20 @@ describe("coverage_declared", () => {
 describe("assembleInputs argument domains", () => {
   test("zcode and mmx argv stay separate", () => {
     const assembled = runner.assembleInputs({ materialPath: "/m", idsPath: "/i", promptPath: "/p", timeoutSeconds: 120 });
-    assert.deepEqual(assembled.zcode.argv, ["--prompt-file", "/m", "--mode", "review", "--evidence-ids-file", "/i", "--timeout-seconds", "120"]);
+    assert.deepEqual(assembled.zcode.argv, ["--prompt-file", "/m", "--mode", "review", "--evidence-ids-file", "/i", "--timeout-seconds", "120", "--effort", "max"]);
     assert.deepEqual(assembled.mmx.argv, ["--prompt-file", "/p", "--model", "DeepSeek-Flash", "--effort", "max", "--mode", "lightweight", "--timeout", "120"]);
     for (const flag of ["--evidence-ids-file", "--system-file", "--max-tokens", "--wrap-timeout", "--timeout-seconds"]) {
       assert.equal(assembled.mmx.argv.includes(flag), false, `MMX never receives ${flag}`);
     }
-    for (const flag of ["--model", "--effort", "--max-tokens", "--timeout"]) {
+    for (const flag of ["--model", "--max-tokens", "--timeout", "--wrap-timeout"]) {
       assert.equal(assembled.zcode.argv.includes(flag), false, `zcode never receives ${flag}`);
     }
+  });
+
+  test("both sides are pinned to the highest reasoning level their CLI accepts", () => {
+    assert.deepEqual(runner.REASONING_EFFORT, { zcode: "max", mmx: "max" });
+    assert.equal(Object.isFrozen(runner.REASONING_EFFORT), true);
+    assert.equal(runner.SECONDARY_ENTRY.effort, "max");
   });
 
   test("the secondary entry is pinned and not read from the local mcode default", () => {

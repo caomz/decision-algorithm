@@ -48,7 +48,7 @@ fixture 后端只用 `tests/fixtures/backends/` 下的固定假 wrapper 与场�
 
 汇总规则：任一有资格的票为 `FAIL` → `FAIL`（另一方无效或两方同族都不会抹掉已绑定材料的单方 FAIL）；`COMPLETED` 且两方 `PASS` → `PASS`；取消或其余情况 → `NOT_EVALUATED`。`COMPLETED` 另要求两方模型族（glm / minimax / deepseek 前缀表，按模型 ID 判族）已知且不同。退出码：`PASS`=0，`FAIL`=1，其他=2。结果始终标注 `backend=fixture`，这不是外部复核。
 
-MMX 一侧的默认入口是 MMX skill 的 `mcode-verify.js`，固定传 `--model DeepSeek-Flash --effort max --mode lightweight`（记入 `request.json` 的 `secondary_entry` 与 `argv.mmx`）：模型族 `deepseek` 与主侧 GLM 独立；lightweight 不带工具 schema，复核方只能依据收到的材料作答。`--timeout-seconds`（1..3570，默认 600）同时传给两侧：ZCode 收到 `--timeout-seconds T`，MMX 一侧收到 `--timeout T`。`--max-tokens` 自 entry 0.3.0 起不再接受（`mcode-verify.js` 没有输出预算旋钮）。fixture 父进程对每个假 wrapper 的截止时间固定为 30 秒。material 上限 192 KiB（v2 补丁另限 128 KiB），超限提示改用分片手工处理。
+MMX 一侧的默认入口是 MMX skill 的 `mcode-verify.js`，固定传 `--model DeepSeek-Flash --effort max --mode lightweight`（记入 `request.json` 的 `secondary_entry` 与 `argv.mmx`）：模型族 `deepseek` 与主侧 GLM 独立；lightweight 不带工具 schema，复核方只能依据收到的材料作答。两侧的推理强度都固定为各自 CLI 的最高档：ZCode 收到 `--effort max`（不传时 ZCode CLI 自身默认也是 `max`，入口仍显式下发），MMX 一侧收到 `--effort max`，两者记入 `request.json` 的 `reasoning_effort`。`--timeout-seconds`（1..3570，默认 600）同时传给两侧：ZCode 收到 `--timeout-seconds T`，MMX 一侧收到 `--timeout T`。`--max-tokens` 自 entry 0.3.0 起不再接受（`mcode-verify.js` 没有输出预算旋钮）。fixture 父进程对每个假 wrapper 的截止时间固定为 30 秒。material 上限 192 KiB（v2 补丁另限 128 KiB），超限提示改用分片手工处理。
 
 ### 记录与 verify
 

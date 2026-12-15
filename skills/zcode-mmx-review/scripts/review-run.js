@@ -16,10 +16,13 @@ const { buildPrompt, validateReview, validateIds, strictJson } = require("../../
 const ENTRY_VERSION = "0.3.0";
 const STRATEGIES = Object.freeze(["primary-first", "dual-parallel"]);
 const SKILLS = path.resolve(__dirname, "../.."); // <repo>/skills
+// 两侧的推理强度都固定为各自 CLI 的最高档。ZCode 不传 --effort 时 CLI 自身默认也是
+// max（实测记录），这里仍显式下发，让请求记录能直接核对两方的档位。
+const REASONING_EFFORT = Object.freeze({ zcode: "max", mmx: "max" });
 // MMX 一侧的默认入口：mcode-verify.js + MiniMax 提供的 DeepSeek-Flash（模型族 deepseek，
 // 与主侧 GLM 独立）。lightweight 上下文不带工具 schema，复核方只能依据收到的材料作答，
 // 门禁也只接受这种回执。模型显式写入 argv，不随本机 mcode 的 defaultModel 漂移。
-const SECONDARY_ENTRY = Object.freeze({ script: "mmx/scripts/mcode-verify.js", model: "DeepSeek-Flash", effort: "max", mode: "lightweight" });
+const SECONDARY_ENTRY = Object.freeze({ script: "mmx/scripts/mcode-verify.js", model: "DeepSeek-Flash", effort: REASONING_EFFORT.mmx, mode: "lightweight" });
 const LIMITS = Object.freeze({
   materialMaxBytes: 192 * 1024,
   patchMaxBytes: 128 * 1024,
@@ -656,11 +659,11 @@ function buildRunPacket(rawPacketBytes) {
 // 两侧 argv / 环境组装（入口与测试共用同一组函数）
 // ---------------------------------------------------------------------------
 
-// ZCode 与 MMX 的参数域不同：ZCode 用 --mode/--evidence-ids-file/--timeout-seconds；
+// ZCode 与 MMX 的参数域不同：ZCode 用 --mode/--evidence-ids-file/--timeout-seconds/--effort；
 // MMX 一侧（mcode-verify.js）用 --model/--effort/--mode/--timeout，没有输出预算旋钮，
 // 且从不接收 review 模式、IDs 或 system 文件。
 function assembleInputs({ materialPath, idsPath, promptPath, timeoutSeconds, zcodeOutputDir }) {
-  const zcodeArgv = ["--prompt-file", materialPath, "--mode", "review", "--evidence-ids-file", idsPath, "--timeout-seconds", String(timeoutSeconds)];
+  const zcodeArgv = ["--prompt-file", materialPath, "--mode", "review", "--evidence-ids-file", idsPath, "--timeout-seconds", String(timeoutSeconds), "--effort", REASONING_EFFORT.zcode];
   if (zcodeOutputDir) zcodeArgv.push("--output-dir", zcodeOutputDir);
   const mmxArgv = ["--prompt-file", promptPath, "--model", SECONDARY_ENTRY.model, "--effort", SECONDARY_ENTRY.effort, "--mode", SECONDARY_ENTRY.mode, "--timeout", String(timeoutSeconds)];
   const envBase = {};
@@ -1132,7 +1135,8 @@ function buildRunRequest(inputs, { strategy, scenario, timeoutSeconds, argv, env
     ...materialBinding(inputs),
     packet_sha256: hash(inputs.packetBytes),
     backend: "fixture", scenario, timeout_seconds: timeoutSeconds,
-    // MMX 一侧默认入口的固定参数；argv.mmx 是实际下发的完整参数。
+    // 两侧固定的推理强度，以及 MMX 一侧默认入口的固定参数；argv 是实际下发的完整参数。
+    reasoning_effort: REASONING_EFFORT,
     secondary_entry: SECONDARY_ENTRY,
     argv,
     // 组装时的基础环境键名（不含 fixture 机制注入的 TMPDIR/TMP/TEMP/REVIEW_*）；
@@ -1777,7 +1781,7 @@ function composeDurableSecondary(primaryResult, jobStatus) {
 }
 
 module.exports = {
-  ENTRY_VERSION, LIMITS, USAGE, SKILLS, STRATEGIES, SECONDARY_ENTRY, materialBinding,
+  ENTRY_VERSION, LIMITS, USAGE, SKILLS, STRATEGIES, REASONING_EFFORT, SECONDARY_ENTRY, materialBinding,
   packetFrom, materialFrom, evidenceIdsFrom, buildRunPacket, assembleInputs,
   materialWarnings, tailUtf8, parsePatch, diffstatText, verifyChanges, coverageDeclared,
   family, evaluateSide, tally, runFixtureRound, verifyRun, doctorOffline, argsFrom, ADJUDICATION_FILES,

@@ -10,7 +10,7 @@
 2. 为同一修订创建私有记录。两方使用同一版本的材料、证据 ID 和审查协议，首轮彼此不接收对方结论。`packet`、material、IDs、prompt 的字节指纹组成材料版本；请求参数、模型身份与收到的材料另行核对。源代码或证据改变后创建新材料版本和新轮次，不拼接旧回执补齐新版本。
 
    **审核模式（NEW-02 命名）**：模式 A（独立双模型）——两方首次判断只读原始材料，不读对方结论；`review-run.js` 的 fixture 入口在启动时冻结双方 prompt，属于模式 A。模式 B（主审加针对性复核）——MMX 首轮收到 ZCode 的判断。模式 B 可用，但采用时须在审核报告中如实注明"主审辅助复核"，不得称为独立盲审；明确要求独立验证的重要任务默认模式 A。
-3. 采用默认 `primary-first` 策略执行 ZCode。主侧完成时先持久化原始输出、独立退出信息、材料观察记录及 `primary-result.json`，然后发出 `PRIMARY_REVIEW_READY` 事件。宿主应立即展示主结果及其文件位置，不等待 MMX；该事件写 stderr，最终 stdout 仍为单个 JSON。
+3. 采用默认 `primary-first` 策略执行 ZCode。两侧的推理强度都固定为各自 CLI 的最高档（ZCode `--effort max`，MMX 一侧 `--effort max`），记入 `request.json` 的 `reasoning_effort`；模型不支持该档位时调用在发出请求前失败，不静默降档。主侧完成时先持久化原始输出、独立退出信息、材料观察记录及 `primary-result.json`，然后发出 `PRIMARY_REVIEW_READY` 事件。宿主应立即展示主结果及其文件位置，不等待 MMX；该事件写 stderr，最终 stdout 仍为单个 JSON。
 4. 仅当 ZCode 回执完整、材料绑定有效，且统一 schema 校验确认 `confirmed_defect` / `P1` 时，停止该版本的 MMX 派发。此时 `PRIMARY_REVIEW_GATE=FAIL`、`SECONDARY_REVIEW_GATE=NOT_EVALUATED`、`REVIEW_GATE=FAIL`。先修复并重新生成材料，再启动新一轮。
 5. ZCode 通过或出现证据缺口/无效回执时，按同一材料版本执行 MMX。MMX 一方的默认入口是 MMX skill 的 `mcode-verify.js`（`--model DeepSeek-Flash --effort max --mode lightweight`，模型族 `deepseek`）。无效主回执不作为“无缺陷”的依据；仍可由 MMX 发现有效 P1。用户取消时停止尚未启动的工作，已取得的有效 P1 不因取消而消失。
 6. 仅在需要完整并行验收时显式传 `--strategy dual-parallel`。两方独立同时执行，仍使用完全相同的资格、独立性与聚合标准；并行只改变调度顺序。
