@@ -1,12 +1,12 @@
 ---
 name: mmx
-description: Use MiniMax through the MMX CLI for text-only chat, review, challenge, or an explicitly authorized second opinion, and for the full MiniMax CLI surface (images, video, speech, transcription, web search). Applies to asks such as "/mmx", "用 MMX 问一下", "用 MiniMax 交叉验证", "生成图片/视频/语音", "MiniMax 搜索" and approved review workflows that name MMX. Cross-validation runs through the synchronous text wrapper; media and search go through the bundled CLI reference.
-version: 2.7.0
+description: Use MiniMax for text-only chat, review, challenge, or an explicitly authorized second opinion, and for the full MiniMax CLI surface (images, video, speech, transcription, web search). Plain chat and shard batches go through the MMX CLI; cross-validation (the second opinion) goes by default through mcode-verify.js on DeepSeek-Flash. Applies to asks such as "/mmx", "用 MMX 问一下", "用 MiniMax 交叉验证", "生成图片/视频/语音", "MiniMax 搜索" and approved review workflows that name MMX; media and search go through the bundled CLI reference.
+version: 2.8.0
 ---
 
 # /mmx — MiniMax 文本复核
 
-按用户授权的材料和范围发起一次同步请求。通过当前加载的 `SKILL.md` 真实路径取得 MMX skill 根目录。两方交叉验证的触发与判定由项目规则（`skills/zcode-mmx-review/`）决定，本 skill 负责 MMX 一方的同步文本调用。ZMX V2.1 默认先交付 ZCode 主校验，再做 MMX 辅助复核；仅已确认的有效主侧 P1 阻断该版本 MMX，完整双模型门禁不变。
+按用户授权的材料和范围发起一次同步请求。通过当前加载的 `SKILL.md` 真实路径取得 MMX skill 根目录。两方交叉验证的触发与判定由项目规则（`skills/zcode-mmx-review/`）决定，本 skill 负责 MMX 一方的同步文本调用；交叉验证的 MMX 一方默认走 [`mcode-verify.js`](#交叉验证默认入口mcode-verifyjs)（`DeepSeek-Flash`、lightweight 上下文），普通问答与多片批量走 MMX CLI 的文本 wrapper。ZMX V2.1 默认先交付 ZCode 主校验，再做 MMX 辅助复核；仅已确认的有效主侧 P1 阻断该版本 MMX，完整双模型门禁不变。
 
 **你只负责三件事：构造 prompt、调用脚本、忠实呈现结果。** 不要自己预检认证、不要读 `~/.mmx`、不要手写 JSON、不要把 prompt 拼进未引用的 shell 字符串。
 
@@ -31,9 +31,9 @@ prompt 和 system 只经文件传递。按当前平台使用[调用与验证参�
 
 调用壳层失败分支（实测两条 dev 各踩一次）：Windows 下 NEVER 经 `cmd /c` 调用或重定向——宿主沙箱普遍拦截。文本 wrapper 与非文本 CLI 一律按 [调用与验证参考](references/verification.md) 对应平台章节走 PowerShell，重定向前先设 `[Console]::OutputEncoding=[Text.Encoding]::UTF8`。宿主前台等待不足时保留原任务句柄并做有界查询；未通过原生生命周期及真实传输栈验收前，不默认切换为新的持久任务入口。NEVER 裸等固定时长或换壳反复重试。
 
-## 分片批量（多片交叉验证的默认入口）
+## 分片批量（`/mmx` 走 MMX CLI 的多片批量入口）
 
-分片评审一次送整批，`mmx-batch.js` 默认并发 1，由有界队列逐片执行、合并回执；仅在明确选择时提高并发。逻辑分片实验目标 12 KiB，可在 8–16 KiB 内设置单片上限；按断言或模块人工拆分，不截断材料：
+交叉验证（包括多分片的交叉验证）不使用本节入口：每片经 `mcode-verify.js` 调用一次，规则见[交叉验证工作流](#交叉验证工作流)。本节的 `mmx-batch.js` 用于 `/mmx` 经 MMX CLI 评审多个分片：一次送整批，默认并发 1，由有界队列逐片执行、合并回执；仅在明确选择时提高并发。逻辑分片实验目标 12 KiB，可在 8–16 KiB 内设置单片上限；按断言或模块人工拆分，不截断材料：
 
 ```text
 node <MMX_SKILL_DIR>/scripts/mmx-batch.js --prompt-file <f1> [--prompt-file <f2> ...] | --prompts-dir <dir> [--concurrency 1] [--model <id>] [--max-tokens <n>] [--timeout <sec>] [--wrap-timeout <sec>] [--receipt-file <path>] [--shard-max-bytes 8192..16384] [--expected-cli-version <version>]
@@ -104,20 +104,23 @@ python3 <CROSS_VALIDATION_SKILL_DIR>/scripts/cross_validate.py validate-review -
 
 ## 交叉验证工作流
 
-1. **分片**：prompt 超长、单次超时复现、或验证对象含多组独立断言时，按断言组分片（每片自包含背景、证据与断言，标注 `shard i/n`）。分片执行默认走 `mmx-batch.js` 一次送整批，批内并发 1（见「分片批量」）。NEVER 因超时把同一份内容无限重发。
+1. **分片**：prompt 超长、单次超时复现、或验证对象含多组独立断言时，按断言组分片（每片自包含背景、证据与断言，标注 `shard i/n`）。交叉验证的分片逐片经 `mcode-verify.js` 执行：每片一次调用、串行、自动重试 0，各片回执分别保存后再合并判定。NEVER 因超时把同一份内容无限重发。
 2. **合并 gate**：所有关键分片 `status=ok` 且无 P1 才 PASS；任一片超时/截断/失败 → NOT_EVALUATED（不得用其它片的 PASS 顶替）；任一片出现 P1 → FAIL。跨片用稳定 ID（文件+行号 / 断言编号）去重。
 3. **外部意见必须核实**：每条 P1/P2 都要用代码、实测或日志证据判定为「真问题 / 误报 / 证据不足」，不得凭模型措辞直接改结论。实战中外部模型既命中过真实问题，也误报过已实现的前置校验——两类都必须落到证据。
 4. **轮次硬上限**：同一主题默认最多 3 轮交叉验证；轮次、时间或 token 触顶即停止，输出未决项与当前 gate，NEVER 自动扩大上下文或无限重发。用户明确叫停时立即停止。
 
-## 最高思考等级通道（mcode-verify.js）
+## 交叉验证默认入口（mcode-verify.js）
 
-mmx CLI 没有任何 thinking / reasoning / effort 开关（实测 mmx-cli 1.0.28：`text chat` 只有 model/message/messages-file/system/max-tokens/temperature/top-p/stream/tool，全局 flag 亦无 thinking/effort），推理强度完全由服务端决定。本机 `mcode`（`@minimax-ai/code`）提供 `mcode exec --effort <level>`，合法档位 `default | low | medium | high | xhigh | max`，其中 `max` 为最高档，调用入口是 `scripts/mcode-verify.js`：
+两方交叉验证的 MMX 一方默认经本机 `mcode`（`@minimax-ai/code`）调用 MiniMax 提供的 `DeepSeek-Flash`，调用入口是 `scripts/mcode-verify.js`。模型族 `deepseek` 与主侧 GLM 独立，交叉验证门禁按此判定完整双模型验收。mmx CLI 没有任何 thinking / reasoning / effort 开关（实测 mmx-cli 1.0.28：`text chat` 只有 model/message/messages-file/system/max-tokens/temperature/top-p/stream/tool，全局 flag 亦无 thinking/effort），推理强度完全由服务端决定；mcode 提供 `mcode exec --effort <level>`，合法档位 `default | low | medium | high | xhigh | max`，其中 `max` 为最高档。
 
 ```text
-node <MMX_SKILL_DIR>/scripts/mcode-verify.js --prompt-file <file> [--effort max] [--model <id>] [--timeout 300] [--max-steps 8] [--dump-config]
+node <MMX_SKILL_DIR>/scripts/mcode-verify.js --prompt-file <file> [--effort max] [--model <id>] [--mode lightweight|standard] [--timeout 300] [--max-steps 8] [--dump-config]
 ```
 
-stdout 恒为单个 JSON，字段与 `mmx-chat.js` 对齐，多出 `effort` 与 `available_efforts`。NEVER 把它当 mmx 的等价替代：两者协议不同（openai-responses vs anthropic-messages）、system prompt 不同、结论应视为**两个独立家族的意见**；且它每次注入约 18k input token 的 agent 系统提示，耗时约为 mmx 的 3–12 倍。NEVER 只因它「思考更久」就采信其结论。
+- **模式**：默认 `--mode lightweight`（需要 `@minimax-ai/code` 0.6.4 及以上；更旧的 CLI 回 `mode_unsupported`）。lightweight 只带一个小的对话系统提示、不带任何工具 schema，复核方只能依据收到的材料作答，读不到也改不了本机文件，也不再注入约 18k input token 的 agent 系统提示。交叉验证门禁只接受 `context_mode=lightweight` 的回执；`--mode standard` 是带工具的完整 agent 上下文（`--permission off`），仅供确需 agent 能力的调用，其回执不参与交叉验证投票。
+- **模型**：不带 `--model` 时取 `~/.minimax/config.yaml` 的 `defaultModel`（2026-12-15 本机为 `DeepSeek-Flash`）。交叉验证显式传 `--model DeepSeek-Flash`，不随本机默认模型漂移。模型身份以回执的 `model` 为准（`<provider>/<model>`，来自 CLI 运行时报告，`model_identity_source=runtime.session_model`）；运行时未报告模型时回执记 `requested_model`，门禁不采纳。
+- **回执**：stdout 恒为单个 JSON，字段与 `mmx-chat.js` 对齐，另有 `effort`、`context_mode`，以及门禁所需的 `cli_invoked` / `exit_code` / `complete` / `model_identity_source` / `stop_reason`。mcode 不暴露 API 级停止原因，`stop_reason` 记录的是运行终态（`run_succeeded`）。
+- mcode 与 MMX CLI 是两个入口，协议（openai-responses 与 anthropic-messages）和系统提示都不同；`mmx-chat.js` / `mmx-batch.js` 仍是 `/mmx` 普通问答与多片批量走 MMX CLI 的入口。NEVER 只因「思考更久」就采信其结论；每条 P1/P2 仍须落到代码、实测或日志证据。
 
 ## 已知限制（如实告知，不掩饰）
 

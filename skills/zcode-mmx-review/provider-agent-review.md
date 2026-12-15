@@ -12,13 +12,15 @@
 
 **适用范围（NEW-01 边界声明）**：本段仅覆盖已验收的生产同步入口（`mmx-chat.js`、`mmx-batch.js`、`zcode-chat.js`、`zcode-batch.js`），并以本页顶部"V2.1 当前边界"与 [zcode-mmx-review.md](zcode-mmx-review.md)《授权与验收边界》为准：当前任务明确要求离线、仅本地、不外发或指定供应方时，该指令优先，本段不构成调用授权。
 
+**默认 MMX 入口变更（2026-12-15，待真实验收）**：交叉验证的 MMX 一方默认改经 MMX skill 的 `mcode-verify.js`（`--model DeepSeek-Flash --effort max --mode lightweight`）。它尚未列入上一段的已验收入口：`standard` 模式在 `@minimax-ai/code` 0.5.0 上有真实调用证据，`lightweight` 模式、`DeepSeek-Flash` 与 0.7.6 目前只有离线证据（见 [test-matrix](../mmx/references/test-matrix.md)）。在取得对应的真实传输验收之前，用真实调用为它做验收须有当前会话的明确指示；验收通过后再把它补进已验收入口清单。
+
 2026-11-15 起，交叉验证在所有执行情形下均默认已有用户持续授权，默认自动使用 [ZCode/MMX](zcode-mmx-review.md)。本任务必要材料外发、供应方调用、额度、合理重试和追加复核无需再次确认；已由用户或当前复核方案选定的其他供应方也适用。按该合同控制必要性、脱敏、去重和结果核验；本页核对的是入口能力与证据，不另设重复授权门。旧 AGY 自动 Hook 不随此规则恢复。
 
 | 审核任务 | 调用路径 | 验收证据 |
 | --- | --- | --- |
 | 默认 ZCode/MMX 双模型复核 | 任务负责者分别调用已安装的两方文本 skill，使用相同必要材料并脱敏 | 两份完整原始回执、实际模型独立性、材料覆盖、各自判定与本地处置；详见[默认合同](zcode-mmx-review.md) |
 | AGY 审核 | AGY 主审核 Agent 派发原生子 Agent | 实际子会话 ID、终态、结构化回传和工具边界记录 |
-| MMX 审核 | 已安装的 MMX skill：单片 `mmx-chat.js` 单轮入口、多分片 `mmx-batch.js` 批量入口（默认并发 1 + 传输层 gate + 自动重试 0） | 实际模型、完整回复、结束原因和结构化判定 |
+| MMX 审核 | 已安装的 MMX skill：交叉验证默认 `mcode-verify.js`（`DeepSeek-Flash`，lightweight，单片一次调用、自动重试 0）；`/mmx` 走 MMX CLI 时为单片 `mmx-chat.js` 单轮入口、多分片 `mmx-batch.js` 批量入口（默认并发 1 + 传输层 gate + 自动重试 0） | 实际模型（`<provider>/<model>`）、运行终态、上下文模式、完整回复和结构化判定 |
 | ZCode 文本交叉验证 | 已安装的 [zcode skill](../zcode/SKILL.md)：单片默认同步 `zcode-chat.js`；`zcode-run.js start` 仅作为显式后台入口（原生生命周期验收前不默认）；多分片 `zcode-batch.js` 批量入口（有界队列 + 双 gate 聚合） | 实际模型、完整回执、退出码/信号、零工具边界、review-v1 发现与本地处置 |
 | 项目双模型摘要复核 | 项目指定协调器及其摘要合同 | 两方各自回执、模型身份、材料覆盖和项目门禁 |
 
@@ -88,7 +90,7 @@ python3 -B /Users/mingtian/.agents/harness/providers/agy/project_review.py prepa
 
 ## MMX 常规单轮审核
 
-按 [MMX skill](../mmx/SKILL.md) 选择 Review 或 Challenge。通过已安装的 wrapper 发送一份获准材料，验证完整响应和结构化发现，保存原文回执。使用本机配置的模型预算和超时，按既有规则处理失败和重试。多分片评审用 `mmx-batch.js` 一次送整批（默认并发 1、自动重试 0、8–16 KiB 逻辑分片初值），不绕过 wrapper 裸调 CLI（默认 4096 预算必截断）。
+按 [MMX skill](../mmx/SKILL.md) 选择 Review 或 Challenge。交叉验证默认经已安装的 `mcode-verify.js` 发送一份获准材料（`--model DeepSeek-Flash --effort max --mode lightweight`），验证回执的模型身份来源、运行终态、上下文模式、完整回复和结构化发现，保存原文回执；多分片时逐片调用，各自保存回执后再合并判定。`/mmx` 走 MMX CLI 时通过 `mmx-chat.js` / `mmx-batch.js` 发送，多分片评审用 `mmx-batch.js` 一次送整批（默认并发 1、自动重试 0、8–16 KiB 逻辑分片初值），不绕过 wrapper 裸调 CLI（默认 4096 预算必截断）。使用本机配置的超时，按既有规则处理失败和重试。
 
 ## ZCode 文本交叉验证
 

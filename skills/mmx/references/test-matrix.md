@@ -116,8 +116,21 @@
 | `mcode-verify.js` 包装器契约测试 | 真实 ×8 | node --check / effort 枚举校验 / `--model` 白名单 / `--timeout` 严格整数与上限 / `--dump-config` 不吞参且不落盘 / `--effort bogus` 立即 exit 1 且零落盘零模型调用 / 临时目录零残留 |
 | POSIX 路径校验 / Windows junction 判定 | — | **未覆盖**（本机为 Windows） |
 
+## 2026-12-15 v2.8.0：交叉验证默认入口改为 `mcode-verify.js` + `DeepSeek-Flash`（Windows 原生，全部离线）
+
+| 路径 | 覆盖方式 | 结果 |
+|---|---|---|
+| prompt 经 stdin 逐字节送达 mcode；argv 为 `--model custom_provider:<provider>/DeepSeek-Flash --effort max --mode lightweight`；lightweight 不带 `--permission` | 构造（假 mcode，`zcode-mmx-review/tests/delivery-mcode.test.js`） | 逐字节相等 |
+| 真实包装器的回执交给 `review-run.js` 的门禁 | 构造 | `eligible=true`、`gate=PASS`、`model_family=deepseek`、`material_bound=true` |
+| `--mode standard` 的回执 | 构造 | 门禁拒绝：`receipt:context_mode` |
+| 运行时未报告模型 / CLI 不支持 `--mode` / CLI 非零退出 | 构造 | `model_identity_source=requested_model`（门禁拒绝）/ `mode_unsupported` / 非 `ok` |
+| 临时 Runtime 配置带请求的模型与密钥，运行结束后目录已删除 | 构造 | 通过 |
+| fixture 判定矩阵：`DeepSeek-Flash` 对 GLM 完整 PASS；同族、身份未验证、旧 `mmx-chat.js` 回执、standard、停止原因、未知模型族 | fixture | 均按预期；完整 PASS 只在两方族已知且不同时给出 |
+| lightweight 模式 + `DeepSeek-Flash` 的真实调用（`@minimax-ai/code` 0.7.6） | — | **未覆盖**（本版未发起任何真实调用；上节真实数据是 0.5.0 的 standard 模式） |
+
 ## 仍未覆盖
 
+- lightweight 模式 + `DeepSeek-Flash` 的真实调用：`--effort max` 是否在该模式下生效、回执里 `model` 的实际取值、CLI 退出码，都只有离线证据。
 - Linux / WSL 的真机调用路径。
 - 真实未认证机上的 `auth_error`。
 - 真实请求的 `timeout`（仅 mock 与构造覆盖）。

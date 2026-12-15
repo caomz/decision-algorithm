@@ -62,11 +62,11 @@ function libraryRound(name, scenario, extra = {}) {
   runner.writeRunInputs(job.out, { packetBytes: bytes, inputs });
   const assembled = runner.assembleInputs({
     materialPath: path.join(job.out, "material.txt"), idsPath: path.join(job.out, "evidence-ids.json"),
-    promptPath: path.join(job.out, "prompt.txt"), timeoutSeconds: 600, maxTokens: 524288,
+    promptPath: path.join(job.out, "prompt.txt"), timeoutSeconds: 600,
   });
   const argv = { zcode: assembled.zcode.argv, mmx: assembled.mmx.argv };
   return { ...job, inputs, argv, promise: runner.runFixtureRound(inputs, {
-    out: job.out, scenario, timeoutSeconds: 600, maxTokens: 524288, argv,
+    out: job.out, scenario, timeoutSeconds: 600, argv,
     envBase: cleanEnv(), fakeProcessMs: 5000, ...extra,
   }) };
 }
@@ -187,7 +187,7 @@ test("request intent exists before first spawn and finalization rejects rewritte
   assert.deepEqual(seen, ["zcode", "mmx"]);
   assert.equal(round.requestJson, launchIntent);
   const changed = JSON.parse(launchIntent);
-  changed.provenance_code["mmx-chat.js"] = "0".repeat(64);
+  changed.provenance_code["mcode-verify.js"] = "0".repeat(64);
   fs.writeFileSync(path.join(out, "request.json"), JSON.stringify(changed) + "\n");
   assert.throws(() => runner.writeRunRecords(out, { round }), /immutable record differs: request.json/);
   assert.equal(fs.existsSync(path.join(out, "result.json")), false);
@@ -303,7 +303,7 @@ test("cancellation between phases prevents MMX and remains visible in the archiv
   assert.equal(round.outcome.PRIMARY_REVIEW_GATE, "PASS");
   assert.equal(round.outcome.REVIEW_GATE, "NOT_EVALUATED");
   runner.writeRunRecords(job.out, {
-    scenario: "both-pass", timeoutSeconds: 600, maxTokens: 524288,
+    scenario: "both-pass", timeoutSeconds: 600,
     argv: job.argv, envKeys: Object.keys(cleanEnv()).sort(), round,
   });
   verify(job.out);
@@ -330,7 +330,7 @@ test("a secondary execution from another version cannot be counted", () => {
 test("changing archived launch provenance cannot evade the primary request digest", () => {
   const { out } = run("request-provenance-tamper");
   amend(out, "request.json", request => {
-    request.provenance_code["mmx-profile"] = "0".repeat(64);
+    request.provenance_code["mcode-verify.js"] = "0".repeat(64);
     return request;
   });
   const report = runner.verifyRun(out);

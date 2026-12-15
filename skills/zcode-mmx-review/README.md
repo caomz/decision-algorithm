@@ -21,7 +21,7 @@ node scripts/review-run.js run \
   --packet examples/packet.json \
   --out <全新目录> \
   [--strategy primary-first|dual-parallel] \
-  [--timeout-seconds 600] [--max-tokens 524288]
+  [--timeout-seconds 600]
 
 # 组装 v2 材料包（不启动 git、不跑测试，只消费已复核、已脱敏的输入文件）
 node scripts/review-run.js pack --out <新包.json> \
@@ -34,7 +34,7 @@ node scripts/review-run.js pack --out <新包.json> \
 node scripts/review-run.js verify --run <运行目录>
 ```
 
-fixture 后端只用 `tests/fixtures/backends/` 下的固定假 wrapper 与场景表（`scenarios.json` 里的键才可用）；不接受任何用户传入的脚本路径。
+fixture 后端只用 `tests/fixtures/backends/` 下的固定假 wrapper 与场景表（`scenarios.json` 里的键才可用）；不接受任何用户传入的脚本路径。MMX 一侧的假 wrapper 冒充默认入口 `mcode-verify.js`，回执形状与之一致；真实 `mcode-verify.js` 的投递另有 `tests/delivery-mcode.test.js`（用 `tests/fixtures/native/mcode` 这个假 mcode，不联网）。
 
 ### 默认分阶段调度
 
@@ -44,11 +44,11 @@ fixture 后端只用 `tests/fixtures/backends/` 下的固定假 wrapper 与场�
 
 ### 有效票与汇总
 
-每一方分别记录**回执和内容校验**与**材料绑定**两项结果。只有同时满足以下条件的响应才有投票资格：正常完成；回执和内容校验通过（wrapper 零退出、stdout 恰好一个严格 JSON、`cli_invoked/exit_code/status/complete/truncated`、模型身份来源与 stop_reason 符合各侧合同、ZCode 另加零工具与 `cleanup_confirmed===true`，且回执 review 与本地 `validateReview` 复判一致）；实收的材料字节与预期一致（ZCode 比对 material+IDs 并重建 P，MMX 比对实收 P；argv 参数同时核对）。
+每一方分别记录**回执和内容校验**与**材料绑定**两项结果。只有同时满足以下条件的响应才有投票资格：正常完成；回执和内容校验通过（wrapper 零退出、stdout 恰好一个严格 JSON、`cli_invoked/exit_code/status/complete/truncated`、模型身份来源与 stop_reason 符合各侧合同、ZCode 另加零工具与 `cleanup_confirmed===true`、MMX 一侧另加 `context_mode=lightweight`，且回执 review 与本地 `validateReview` 复判一致）；实收的材料字节与预期一致（ZCode 比对 material+IDs 并重建 P，MMX 比对实收 P；argv 参数同时核对）。
 
-汇总规则：任一有资格的票为 `FAIL` → `FAIL`（另一方无效或两方同族都不会抹掉已绑定材料的单方 FAIL）；`COMPLETED` 且两方 `PASS` → `PASS`；取消或其余情况 → `NOT_EVALUATED`。`COMPLETED` 另要求两方模型族（glm / minimax 前缀表）已知且不同。退出码：`PASS`=0，`FAIL`=1，其他=2。结果始终标注 `backend=fixture`，这不是外部复核。
+汇总规则：任一有资格的票为 `FAIL` → `FAIL`（另一方无效或两方同族都不会抹掉已绑定材料的单方 FAIL）；`COMPLETED` 且两方 `PASS` → `PASS`；取消或其余情况 → `NOT_EVALUATED`。`COMPLETED` 另要求两方模型族（glm / minimax / deepseek 前缀表，按模型 ID 判族）已知且不同。退出码：`PASS`=0，`FAIL`=1，其他=2。结果始终标注 `backend=fixture`，这不是外部复核。
 
-`--timeout-seconds`（1..3570，默认 600）同时传给两侧：ZCode 收到 `--timeout-seconds T`，MMX 收到 `--timeout T` 与 `--wrap-timeout T+30`；`--max-tokens` 只约束 MMX。fixture 父进程对每个假 wrapper 的截止时间固定为 30 秒。material 上限 192 KiB（v2 补丁另限 128 KiB），超限提示改用 batch 入口按分片手工处理。
+MMX 一侧的默认入口是 MMX skill 的 `mcode-verify.js`，固定传 `--model DeepSeek-Flash --effort max --mode lightweight`（记入 `request.json` 的 `secondary_entry` 与 `argv.mmx`）：模型族 `deepseek` 与主侧 GLM 独立；lightweight 不带工具 schema，复核方只能依据收到的材料作答。`--timeout-seconds`（1..3570，默认 600）同时传给两侧：ZCode 收到 `--timeout-seconds T`，MMX 一侧收到 `--timeout T`。`--max-tokens` 自 entry 0.3.0 起不再接受（`mcode-verify.js` 没有输出预算旋钮）。fixture 父进程对每个假 wrapper 的截止时间固定为 30 秒。material 上限 192 KiB（v2 补丁另限 128 KiB），超限提示改用分片手工处理。
 
 ### 记录与 verify
 
@@ -75,7 +75,7 @@ DIFFSTAT 的补丁解析规则：同一文件段内文本 hunk 与二进制标�
 
 ## 这是什么
 
-`zcode` skill 用 **ZCode CLI** 做文本复核（`/zcode <问题>`、`/zcode review <文件>`、`/zcode challenge <问题>`），`mmx` skill 用 **MMX CLI** 做同步文本复核。两者组成默认的**双模型交叉验证**组合。
+`zcode` skill 用 **ZCode CLI** 做文本复核（`/zcode <问题>`、`/zcode review <文件>`、`/zcode challenge <问题>`）；`mmx` skill 在交叉验证里默认经 `mcode-verify.js`（mcode + MiniMax 提供的 `DeepSeek-Flash`）做同步文本复核，`/mmx` 普通问答仍走 **MMX CLI**。两者组成默认的**双模型交叉验证**组合。
 
 | 文件 | 作用 |
 |---|---|
@@ -85,8 +85,8 @@ DIFFSTAT 的补丁解析规则：同一文件段内文本 hunk 与二进制标�
 ## 关键规则速览
 
 - **默认调度**：ZCode 主校验完成立即持久化并交付；MMX 后续复核。有效主侧 P1 阻断该版本 MMX。`dual-parallel` 是显式可选项。
-- **完整门禁**：两方材料一致、回执有效、模型族独立且均通过才给完整 PASS。任何一方有效 P1 都保留。
-- **初始参数**：MMX 并发 1、自动重试 0、请求/wrapper/supervisor 600/630/650 秒；逻辑分片实验初值 8–16 KiB。保留输出预算，先查超时机制。
+- **完整门禁**：两方材料一致、回执有效、模型族独立（GLM 对 `DeepSeek-Flash`）且均通过才给完整 PASS。任何一方有效 P1 都保留。
+- **初始参数**：MMX 一侧 `mcode-verify.js --model DeepSeek-Flash --effort max --mode lightweight`、时限 600 秒、分片串行、自动重试 0；逻辑分片实验初值 8–16 KiB。先查超时机制。
 - **执行边界**：本候选测试仅 fixture/本地 HTTP；统一入口拒绝 real。新持久任务默认禁用，显式 fixture 实验可查询原 job；宿主等待到期不取消或新建，UNKNOWN 禁止自动重发。
 - **授权**：当前会话要求优先。历史持续授权和历史本机验收不能覆盖当前离线限制，也不能证明当前提交已通过真实验收。
 

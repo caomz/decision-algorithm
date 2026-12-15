@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 "use strict";
 
-// 假 MMX wrapper（fixture 专用）。记录该次实际收到的 prompt 原字节，按场景输出
-// 固定回执与退出码；绝不联网、绝不读写运行目录之外的路径。MMX 一侧不接收
-// mode、IDs 或 system 文件，证据 ID 以实收 P 里的 IDs 分区为准。
+// MMX 一侧的假 wrapper（fixture 专用），冒充默认入口 mcode-verify.js。记录该次实际
+// 收到的 argv 与 prompt 原字节，按场景输出固定回执与退出码；绝不联网、绝不读写运行
+// 目录之外的路径。MMX 一侧不接收 review 模式、IDs 或 system 文件，证据 ID 以实收 P
+// 里的 IDs 分区为准。回执形状与 mcode-verify.js 的成功回执一致：模型记作
+// <provider>/<model>，身份来源 runtime.session_model，上下文 lightweight。
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -39,7 +41,7 @@ function reviewText(kind) {
 function buildReceipt() {
   const receipt = JSON.parse(JSON.stringify(config.receipt));
   if (typeof receipt.text === "string" && receipt.text.startsWith("@auto:")) receipt.text = reviewText(receipt.text.slice(6));
-  // MMX 回执本身不携带 review_gate（那不是 mmx-chat.js 的字段）；这里只在内部
+  // MMX 回执本身不携带 review_gate（那不是 mcode-verify.js 的字段）；这里只在内部
   // 校验 text 可解析，保证场景回执是入口 evaluateSide 可判定的输入。
   if (receipt.status === "ok") validateReview(receipt.text, ids);
   return receipt;

@@ -1,13 +1,20 @@
 #!/usr/bin/env node
 'use strict';
 /*
- * mcode-verify.js — MMX 交叉验证的「最高思考等级」执行入口
+ * mcode-verify.js — MMX 交叉验证的默认执行入口（mcode + DeepSeek-Flash）
  *
  * 背景：mmx CLI（mmx-cli 1.0.28）没有任何 thinking / reasoning / effort 开关，
  *       推理强度完全由服务端默认决定，CLI 侧无法调档。
- * mcode（@minimax-ai/code 0.5.0）提供 `mcode exec --effort <level>`，
+ * mcode（@minimax-ai/code）提供 `mcode exec --effort <level>`，
  *       合法档位 default|low|medium|high|xhigh|max，其中 max 为最高档，
  *       并在请求体中下发 reasoning.effort（openai-responses 协议）。
+ *
+ * 模式（--mode，默认 lightweight）：
+ *   lightweight  mcode 0.6.4 起的轻量上下文：只发一个小的对话系统提示、不带任何
+ *                工具 schema，复核方只能依据收到的材料作答，读不到也改不了本机文件，
+ *                也不再注入约 18k token 的 agent 系统提示。交叉验证门禁只接受这种回执。
+ *   standard     完整 agent 上下文（带工具，--permission off），保留给确需 agent 能力
+ *                的调用；其回执不具备交叉验证投票资格。
  *
  * 职责：
  *   1. 解析本机 ~/.minimax/config.yaml，取 defaultModel 对应 provider 的
@@ -15,11 +22,14 @@
  *   2. 生成「每进程临时」Runtime 配置，为该模型补上 thinking.effortOptions，
  *      经 `mcode exec --config <tmp>` 使用 —— 不修改用户既有配置
  *   3. prompt 经 stdin（--input -）传递，不进 argv
- *   4. stdout 恒为单个 JSON，字段与 mmx-chat.js 对齐
+ *   4. stdout 恒为单个 JSON，字段与 mmx-chat.js 对齐；成功回执另带交叉验证门禁
+ *      所需的 cli_invoked / exit_code / complete / model_identity_source /
+ *      stop_reason / context_mode
  *
  * 用法：
  *   node mcode-verify.js --prompt-file <path> [--effort max] [--model <id>]
- *                        [--timeout 300] [--max-steps 8] [--dump-config]
+ *                        [--mode lightweight|standard] [--timeout 300]
+ *                        [--max-steps 8] [--dump-config]
  *
  * 环境变量：
  *   MCODE_API_KEY / MCODE_BASE_URL  覆盖从 config.yaml 读取的值
@@ -45,9 +55,11 @@ const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 
-const VERSION = '1.1.1';
+const VERSION = '1.2.0';
 const EFFORT_LEVELS = ['default', 'low', 'medium', 'high', 'xhigh', 'max'];
 const DEFAULT_EFFORT = 'max';
+const MODES = ['lightweight', 'standard'];
+const DEFAULT_MODE = 'lightweight';
 const MAX_PROMPT_BYTES = 256 * 1024;
 const MAX_TIMEOUT_SEC = 3600;   // 上限：超过则 Node 32 位 setTimeout 会被钳制成 1ms
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
@@ -141,7 +153,7 @@ const BOOLEAN_FLAGS = new Set(['--dump-config', '-h', '--help']);
 
 function parseArgs(argv) {
   const out = {
-    promptFile: null, effort: DEFAULT_EFFORT, model: null,
+    promptFile: null, effort: DEFAULT_EFFORT, model: null, mode: DEFAULT_MODE,
     timeoutSec: 300, maxSteps: 8, dumpConfig: false
   };
   for (let i = 2; i < argv.length; i++) {
@@ -161,6 +173,7 @@ function parseArgs(argv) {
       case '--prompt-file': out.promptFile = v; break;
       case '--effort': out.effort = v; break;
       case '--model': out.model = v; break;
+      case '--mode': out.mode = v; break;
       case '--timeout': out.timeoutSec = v; break;
       case '--max-steps': out.maxSteps = v; break;
       default: fail('usage_error', `unknown argument: ${a}`);
@@ -173,6 +186,9 @@ const args = parseArgs(process.argv);
 
 if (!EFFORT_LEVELS.includes(args.effort)) {
   fail('usage_error', `--effort must be one of: ${EFFORT_LEVELS.join(', ')}`);
+}
+if (!MODES.includes(args.mode)) {
+  fail('usage_error', `--mode must be one of: ${MODES.join(', ')}`);
 }
 // 严格整数校验：拒绝 10abc / 0x10 / 1e3 这类被静默强转的值
 for (const [k, v] of [['--timeout', args.timeoutSec], ['--max-steps', args.maxSteps]]) {
@@ -239,7 +255,9 @@ function resolveProvider() {
   if (!MODEL_RE.test(modelId)) fail('invalid_model', `illegal model id: ${modelId}`);
 
   const esc = providerId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp('^  ' + esc + ':\\r?\\n([\\s\\S]*?)(?=^  [A-Za-z0-9_\\-]+:\\r?$|^\\S)', 'm');
+  // 块到下一个两格缩进的键、下一个顶层键或文件末尾为止：默认供应方恰好是最后一个
+  // 块时同样要能解析。
+  const re = new RegExp('^  ' + esc + ':\\r?\\n([\\s\\S]*?)(?=^  [A-Za-z0-9_\\-]+:\\r?$|^\\S|(?![\\s\\S]))', 'm');
   const blockMatch = raw.match(re);
   if (!blockMatch) {
     fail('config_missing',
@@ -378,10 +396,16 @@ function hardenDir(dir) {
   }
   const me = process.env.USERDOMAIN && process.env.USERNAME
     ? `${process.env.USERDOMAIN}\\${process.env.USERNAME}` : null;
+  if (!me) {
+    // 没有可授权的主体仍然收紧 ACL，等于把目录锁成仅 SYSTEM 可访问：随后的密钥写入
+    // 必然失败，而当前用户再也删不掉这个目录。所以在改动 ACL 之前就失败。
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+    fail('acl_harden_failed', 'USERDOMAIN and USERNAME are required to scope the temp config ACL');
+  }
   const icaclsExe = sysTool('icacls.exe');
   const icacls = icaclsExe
     ? spawnSync(icaclsExe, [dir, '/inheritance:r', '/grant:r',
-        me ? `${me}:(OI)(CI)F` : null, '*S-1-5-18:(OI)(CI)F'].filter(Boolean),
+        `${me}:(OI)(CI)F`, '*S-1-5-18:(OI)(CI)F'],
         { windowsHide: true, stdio: 'ignore' })
     : { error: new Error('icacls.exe not resolvable under System32') };
   if (icacls.error || icacls.status !== 0) {
@@ -580,13 +604,18 @@ function runMcode(p) {
       '--config', tmpCfg,
       '--model', p.modelRef,
       '--effort', args.effort,          // ← 最高思考等级入口
+      '--mode', args.mode,              // ← lightweight：不带工具 schema（交叉验证默认）
       '--input', '-',                   // prompt 经 stdin 传入，不进 argv
       '--input-format', 'text',
-      '--permission', 'off',
       '--max-steps', String(args.maxSteps),
       '--timeout', `${args.timeoutSec}s`,
       '--output-format', 'json'
     ]);
+    if (args.mode === 'standard') {
+      // 只有 agent 模式带工具，才需要免确认策略；lightweight 没有工具可授权，
+      // 不传 --permission，避免日后 lightweight 一旦带工具就被静默放行。
+      argv.push('--permission', 'off');
+    }
 
     // 子进程环境用白名单重建：mcode 的可信度只校验到「目录形态」，
     // 不能让它顺手继承宿主环境里的其它密钥。
@@ -664,7 +693,7 @@ function runMcode(p) {
 
   // --dump-config 是纯诊断模式：绝不为它落盘明文密钥
   if (args.dumpConfig) {
-    emit({ status: 'ok', effort: args.effort, available_efforts: EFFORT_LEVELS,
+    emit({ status: 'ok', effort: args.effort, mode: args.mode, available_efforts: EFFORT_LEVELS,
            model: provider.modelRef, base_url: clip(redactUrl(provider.baseURL), 200) }, 0);
     return;
   }
@@ -696,6 +725,11 @@ function runMcode(p) {
   try { j = JSON.parse(r.stdout.trim()); } catch (_) { /* fallthrough */ }
 
   if (!j || typeof j !== 'object') {
+    if (/unknown option[^\n]*--mode/i.test(r.stderr)) {
+      fail('mode_unsupported',
+        'installed mcode does not accept --mode; lightweight mode needs @minimax-ai/code 0.6.4 or newer',
+        { mode: args.mode, detail: clip(r.stderr.trim(), 400) });
+    }
     if (/does not support reasoning effort|Available levels:|not in this Session's model list/i
         .test(r.stderr)) {
       fail('effort_unsupported', 'runtime rejected --effort for this model/provider',
@@ -722,6 +756,18 @@ function runMcode(p) {
     // （代码片段 / 哈希 / 长标识符）。调用方按「模型输出即不可信数据」对待即可；
     // 错误与诊断字段才走 clip()/redact()。
     text: typeof j.output === 'string' ? j.output : JSON.stringify(j.output),
+    // 交叉验证门禁字段（与 mmx-chat.js 回执同名同义）。走到这里时 CLI 已启动并
+    // 正常结束、运行终态为 succeeded：如实记为完整、未截断。
+    cli_invoked: true,
+    exit_code: r.code,
+    complete: true,
+    // 模型身份只认 CLI 运行时报告的会话模型（j.model）；运行时未报告时只能记
+    // 「请求的模型」，门禁不采纳这种回执。不采信正文自称。
+    model_identity_source: j.model ? 'runtime.session_model' : 'requested_model',
+    requested_model: provider.modelRef,
+    // mcode 不暴露 API 级 stop_reason，这里记录的是运行终态。
+    stop_reason: 'run_succeeded',
+    context_mode: args.mode,
     effort: args.effort,
     available_efforts: EFFORT_LEVELS,
     model: j.model ? `${j.model.providerId}/${j.model.modelId}` : provider.modelRef,

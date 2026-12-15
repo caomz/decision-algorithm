@@ -1,0 +1,54 @@
+"use strict";
+// Fake `mcode exec` for the offline delivery test of mcode-verify.js, the
+// default secondary entry of the cross-validation gate. mcode-verify.js starts
+// it as `node <this file> exec ...`; it never touches the network. It records
+// what the wrapper actually delivered into $HOME/mcode-fixture-dump.json:
+// the prompt received over stdin, the argv, and the shape of the temporary
+// Runtime config (never the key itself). It then answers with one succeeded
+// ExecResult, the shape mcode-verify.js reads.
+//
+// The behaviour is selected through $HOME/mcode-fixture-behavior.txt because
+// the wrapper hands its child a whitelisted environment:
+//   ok (default) | no-model | mode-unsupported | exit-nonzero
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const argv = process.argv.slice(2);
+const home = os.homedir();
+const readNote = name => { try { return fs.readFileSync(path.join(home, name), "utf8").trim(); } catch { return ""; } };
+const behavior = readNote("mcode-fixture-behavior.txt") || "ok";
+const value = flag => { const at = argv.indexOf(flag); return at >= 0 ? argv[at + 1] : null; };
+const configPath = value("--config");
+let configText = "";
+try { configText = configPath ? fs.readFileSync(configPath, "utf8") : ""; } catch { configText = ""; }
+
+const modelRef = value("--model") || "";
+const slash = modelRef.lastIndexOf("/");
+const dump = {
+  argv,
+  stdin: fs.readFileSync(0, "utf8"),
+  config_path: configPath,
+  config_default_model: (configText.match(/^defaultModel:\s*(\S+)\s*$/m) || [, null])[1],
+  config_carries_fixture_key: /^ {6}apiKey: "sk-fixture-[A-Za-z0-9-]+"$/m.test(configText),
+  config_lists_effort_levels: /effortOptions:/.test(configText),
+};
+fs.writeFileSync(path.join(home, "mcode-fixture-dump.json"), JSON.stringify(dump) + "\n");
+
+if (behavior === "mode-unsupported") {
+  process.stderr.write("error: unknown option '--mode'\n");
+  process.exit(1);
+}
+if (behavior === "exit-nonzero") {
+  process.stderr.write("Error: simulated runtime failure\n");
+  process.exit(1);
+}
+const result = {
+  status: "succeeded",
+  output: JSON.stringify({ version: 1, summary: "Checked: delivery; Not checkable: upstream.", findings: [] }),
+  ...(behavior === "no-model" ? {} : { model: { providerId: "fixture-provider", modelId: modelRef.slice(slash + 1), variant: "thinking", protocol: "openai-responses" } }),
+  usage: { inputTokens: 12, outputTokens: 3 },
+  durationMs: 1,
+};
+process.stdout.write(JSON.stringify(result) + "\n");
+process.exit(0);

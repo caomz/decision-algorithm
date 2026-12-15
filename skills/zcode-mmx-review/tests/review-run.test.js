@@ -61,11 +61,11 @@ function roundFor(scenario, name, options = {}) {
     materialPath: path.join(dir, "material.txt"),
     idsPath: path.join(dir, "evidence-ids.json"),
     promptPath: path.join(dir, "prompt.txt"),
-    timeoutSeconds: 600, maxTokens: 524288,
+    timeoutSeconds: 600,
   });
   const argv = { zcode: assembled.zcode.argv, mmx: assembled.mmx.argv };
   return runner.runFixtureRound(inputs, {
-    out: dir, scenario, timeoutSeconds: 600, maxTokens: 524288,
+    out: dir, scenario, timeoutSeconds: 600,
     argv, envBase: { PATH: cleanEnv().PATH },
     strategy: options.strategy ?? "dual-parallel",
     fakeProcessMs: options.fakeProcessMs ?? 10000,
@@ -165,8 +165,7 @@ describe("cli rejections", () => {
     ["timeout below range", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-e"), "--timeout-seconds", "0"]],
     ["timeout above range", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-f"), "--timeout-seconds", "3571"]],
     ["timeout not an integer", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-g"), "--timeout-seconds", "600.5"]],
-    ["max-tokens zero", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-h"), "--max-tokens", "0"]],
-    ["max-tokens not a number", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-i"), "--max-tokens", "abc"]],
+    ["max-tokens is no longer accepted", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-h"), "--max-tokens", "524288"]],
     ["duplicate option", ["run", "--backend", "fixture", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-j")]],
     ["unknown option", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-k"), "--extra", "1"]],
     ["missing packet value", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet"]],
@@ -212,6 +211,11 @@ describe("fixture adjudication matrix", () => {
     ["zcode-stop-max-tokens", "NOT_EVALUATED", "NOT_EVALUATED", 2],
     ["zcode-tampered-material", "NOT_EVALUATED", "NOT_EVALUATED", 2],
     ["zcode-unobserved", "NOT_EVALUATED", "NOT_EVALUATED", 2],
+    ["mmx-identity-unverified", "NOT_EVALUATED", "NOT_EVALUATED", 2],
+    ["mmx-legacy-receipt", "NOT_EVALUATED", "NOT_EVALUATED", 2],
+    ["mmx-standard-mode", "NOT_EVALUATED", "NOT_EVALUATED", 2],
+    ["mmx-stop-reason", "NOT_EVALUATED", "NOT_EVALUATED", 2],
+    ["mmx-unknown-family", "NOT_EVALUATED", "NOT_EVALUATED", 2],
   ];
   for (const [scenario, roundStatus, gate, exitCode] of matrix) {
     test(`${scenario} → ${roundStatus}/${gate}/${exitCode}`, async () => {
@@ -228,6 +232,43 @@ describe("fixture adjudication matrix", () => {
     assert.equal(round.evaluated.zcode.gate, "FAIL");
     assert.equal(round.evaluated.mmx.eligible, true);
     assert.equal(round.evaluated.mmx.model_family, "glm");
+  });
+
+  test("the default secondary is DeepSeek-Flash through mcode-verify.js and independent of GLM", async () => {
+    const { round, argv } = await roundFor("both-pass", "detail-default-secondary");
+    const mmx = round.evaluated.mmx;
+    assert.equal(mmx.eligible, true);
+    assert.equal(mmx.model, "fixture-provider/DeepSeek-Flash");
+    assert.equal(mmx.model_family, "deepseek");
+    assert.equal(round.evaluated.zcode.model_family, "glm");
+    assert.equal(round.outcome.families_known, true);
+    assert.equal(round.outcome.independent, true);
+    assert.deepEqual(argv.mmx, ["--prompt-file", path.join(root, "detail-default-secondary", "prompt.txt"), "--model", "DeepSeek-Flash", "--effort", "max", "--mode", "lightweight", "--timeout", "600"]);
+  });
+
+  test("the secondary vote follows the mcode receipt contract", async () => {
+    const reasons = {};
+    for (const scenario of ["mmx-identity-unverified", "mmx-legacy-receipt", "mmx-standard-mode", "mmx-stop-reason"]) {
+      const { round } = await roundFor(scenario, `detail-${scenario}`);
+      assert.equal(round.evaluated.mmx.eligible, false, scenario);
+      // 正文本身能通过内容校验：失去资格的只是回执合同，诊断里保留这一事实。
+      assert.equal(round.evaluated.mmx.diagnostic.gate, "PASS", scenario);
+      reasons[scenario] = round.evaluated.mmx.reason;
+    }
+    assert.equal(reasons["mmx-identity-unverified"], "receipt:model_identity_source");
+    assert.equal(reasons["mmx-legacy-receipt"], "receipt:model_identity_source");
+    assert.equal(reasons["mmx-standard-mode"], "receipt:context_mode");
+    assert.equal(reasons["mmx-stop-reason"], "receipt:stop_reason:max_steps");
+  });
+
+  test("an unknown secondary family is a valid vote but cannot complete the round", async () => {
+    const { round } = await roundFor("mmx-unknown-family", "detail-unknown-family");
+    assert.equal(round.evaluated.mmx.eligible, true);
+    assert.equal(round.evaluated.mmx.gate, "PASS");
+    assert.equal(round.evaluated.mmx.model_family, null);
+    assert.equal(round.outcome.families_known, false);
+    assert.equal(round.outcome.round_status, "NOT_EVALUATED");
+    assert.equal(round.outcome.review_gate, "NOT_EVALUATED");
   });
 
   test("one-sided invalidity does not erase a bound FAIL", async () => {
@@ -345,9 +386,12 @@ describe("cli run smoke", () => {
       assert.equal(sha256(fs.readFileSync(path.join(out, name))), digest, `manifest digest for ${name}`);
     }
     const request = JSON.parse(fs.readFileSync(path.join(out, "request.json"), "utf8"));
-    assert.equal(request.argv.mmx.includes("--mode"), false);
     assert.equal(request.argv.mmx.includes("--evidence-ids-file"), false);
-    assert.deepEqual(request.argv.mmx.slice(-6), ["--timeout", "600", "--wrap-timeout", "630", "--max-tokens", "524288"]);
+    assert.deepEqual(request.argv.mmx, ["--prompt-file", path.join(out, "prompt.txt"), "--model", "DeepSeek-Flash", "--effort", "max", "--mode", "lightweight", "--timeout", "600"]);
+    assert.deepEqual(request.secondary_entry, { script: "mmx/scripts/mcode-verify.js", model: "DeepSeek-Flash", effort: "max", mode: "lightweight" });
+    assert.equal(Object.hasOwn(request, "max_tokens"), false, "the mcode entry has no output budget to record");
+    assert.ok(request.provenance_code["mcode-verify.js"]);
+    assert.equal(Object.hasOwn(request.provenance_code, "mmx-chat.js"), false);
   });
 
   test("zcode-fail exits 1", () => {
@@ -642,9 +686,9 @@ describe("verify", () => {
 
   test("non-adjudicating source drift still replays a self-consistent launch intent", () => {
     const request = JSON.parse(fs.readFileSync(path.join(baseBoth, "request.json"), "utf8"));
-    request.provenance_code["mmx-profile"] = "0".repeat(64);
+    request.provenance_code["mcode-verify.js"] = "0".repeat(64);
     const requestBytes = Buffer.from(JSON.stringify(request, null, 2) + "\n");
-    // Model a profile hash captured at launch that differs from today's file.
+    // Model a wrapper hash captured at launch that differs from today's file.
     // The checkpoint must still bind that exact original request; editing the
     // request alone is covered as tampering by staged-review.test.js.
     const primary = JSON.parse(fs.readFileSync(path.join(baseBoth, "primary-result.json"), "utf8"));
@@ -852,16 +896,22 @@ describe("coverage_declared", () => {
   });
 });
 
-describe("assembleInputs argument domains", () => {  test("zcode and mmx argv stay separate", () => {
-    const assembled = runner.assembleInputs({ materialPath: "/m", idsPath: "/i", promptPath: "/p", timeoutSeconds: 120, maxTokens: 1024 });
+describe("assembleInputs argument domains", () => {
+  test("zcode and mmx argv stay separate", () => {
+    const assembled = runner.assembleInputs({ materialPath: "/m", idsPath: "/i", promptPath: "/p", timeoutSeconds: 120 });
     assert.deepEqual(assembled.zcode.argv, ["--prompt-file", "/m", "--mode", "review", "--evidence-ids-file", "/i", "--timeout-seconds", "120"]);
-    assert.deepEqual(assembled.mmx.argv, ["--prompt-file", "/p", "--timeout", "120", "--wrap-timeout", "150", "--max-tokens", "1024"]);
-    assert.equal(assembled.mmx.argv.some(flag => flag === "--mode" || flag === "--evidence-ids-file" || flag === "--system-file"), false);
+    assert.deepEqual(assembled.mmx.argv, ["--prompt-file", "/p", "--model", "DeepSeek-Flash", "--effort", "max", "--mode", "lightweight", "--timeout", "120"]);
+    for (const flag of ["--evidence-ids-file", "--system-file", "--max-tokens", "--wrap-timeout", "--timeout-seconds"]) {
+      assert.equal(assembled.mmx.argv.includes(flag), false, `MMX never receives ${flag}`);
+    }
+    for (const flag of ["--model", "--effort", "--max-tokens", "--timeout"]) {
+      assert.equal(assembled.zcode.argv.includes(flag), false, `zcode never receives ${flag}`);
+    }
   });
 
-  test("zcode never receives --max-tokens", () => {
-    const assembled = runner.assembleInputs({ materialPath: "/m", idsPath: "/i", promptPath: "/p", timeoutSeconds: 120, maxTokens: 1024 });
-    assert.equal(assembled.zcode.argv.includes("--max-tokens"), false);
+  test("the secondary entry is pinned and not read from the local mcode default", () => {
+    assert.deepEqual(runner.SECONDARY_ENTRY, { script: "mmx/scripts/mcode-verify.js", model: "DeepSeek-Flash", effort: "max", mode: "lightweight" });
+    assert.equal(Object.isFrozen(runner.SECONDARY_ENTRY), true);
   });
 
   test("family prefixes follow the documented rule", () => {
@@ -873,6 +923,17 @@ describe("assembleInputs argument domains", () => {  test("zcode and mmx argv st
     assert.equal(runner.family("MiniMax-M2"), "minimax");
     assert.equal(runner.family("minimaxus"), null);
     assert.equal(runner.family(null), null);
+  });
+
+  test("the mcode <provider>/<model> form is classified by its model id", () => {
+    assert.equal(runner.family("cc-switch-mini-max/DeepSeek-Flash"), "deepseek");
+    assert.equal(runner.family("DeepSeek-Flash"), "deepseek");
+    assert.equal(runner.family("custom_provider:p/DeepSeek-Flash-1214"), "deepseek");
+    assert.equal(runner.family("p/deepseek_v4"), "deepseek");
+    assert.equal(runner.family("p/DeepSeekX"), null);
+    assert.equal(runner.family("p/glm-4.7"), "glm");
+    assert.equal(runner.family("p/minimax-m2"), "minimax");
+    assert.equal(runner.family("provider-with-deepseek-inside/M4"), null, "the provider id never decides the family");
   });
 });
 
@@ -894,7 +955,7 @@ describe("cancellation state machine", { skip: process.platform === "win32" && "
     runner.writeRunInputs(dir, { packetBytes, inputs });
     const assembled = runner.assembleInputs({
       materialPath: path.join(dir, "material.txt"), idsPath: path.join(dir, "evidence-ids.json"),
-      promptPath: path.join(dir, "prompt.txt"), timeoutSeconds: 600, maxTokens: 524288,
+      promptPath: path.join(dir, "prompt.txt"), timeoutSeconds: 600,
     });
     const argvBySide = { zcode: assembled.zcode.argv, mmx: assembled.mmx.argv };
     return { dir, assembled, argvBySide };
@@ -904,7 +965,7 @@ describe("cancellation state machine", { skip: process.platform === "win32" && "
     const { dir, assembled, argvBySide } = await prepareRoundDir("cancel-a");
     let mmxAtSignal = null;
     const roundPromise = runner.runFixtureRound(inputs, {
-      out: dir, scenario: "zcode-fail-mmx-slow", strategy: "dual-parallel", timeoutSeconds: 600, maxTokens: 524288,
+      out: dir, scenario: "zcode-fail-mmx-slow", strategy: "dual-parallel", timeoutSeconds: 600,
       argv: argvBySide, envBase: { PATH: cleanEnv().PATH }, fakeProcessMs: 300, // 截止时间短于 exitMs 1500
       onSpawn: (side, child) => {
         if (side !== "mmx") return;
@@ -923,7 +984,7 @@ describe("cancellation state machine", { skip: process.platform === "win32" && "
     assert.equal(round.executions.mmx.execution.state, "cancelled"); // 取消后才到的截止时间不改判
     assert.equal(round.executions.zcode.execution.state, "cancelled"); // 信号同步于两侧 close 之前
     const result = runner.writeRunRecords(dir, {
-      scenario: "zcode-fail-mmx-slow", timeoutSeconds: 600, maxTokens: 524288,
+      scenario: "zcode-fail-mmx-slow", timeoutSeconds: 600,
       argv: argvBySide, envKeys: Object.keys(assembled.zcode.env).sort(), round,
     });
     assert.equal(result.review_gate, "NOT_EVALUATED");
@@ -936,7 +997,7 @@ describe("cancellation state machine", { skip: process.platform === "win32" && "
     const { dir, assembled, argvBySide } = await prepareRoundDir("cancel-a2");
     let signalled = false;
     const roundPromise = runner.runFixtureRound(inputs, {
-      out: dir, scenario: "zcode-fail-mmx-slow", strategy: "dual-parallel", timeoutSeconds: 600, maxTokens: 524288,
+      out: dir, scenario: "zcode-fail-mmx-slow", strategy: "dual-parallel", timeoutSeconds: 600,
       argv: argvBySide, envBase: { PATH: cleanEnv().PATH }, fakeProcessMs: 1200, // 仍短于 exitMs 1500
       onSideClosed: side => {
         if (side !== "zcode" || signalled) return;
@@ -955,7 +1016,7 @@ describe("cancellation state machine", { skip: process.platform === "win32" && "
     assert.equal(round.evaluated.zcode.eligible, true);
     assert.equal(round.evaluated.zcode.gate, "FAIL"); // 已绑定的单方 FAIL 保留在 providers 里
     const result = runner.writeRunRecords(dir, {
-      scenario: "zcode-fail-mmx-slow", timeoutSeconds: 600, maxTokens: 524288,
+      scenario: "zcode-fail-mmx-slow", timeoutSeconds: 600,
       argv: argvBySide, envKeys: Object.keys(assembled.zcode.env).sort(), round,
     });
     assert.equal(result.review_gate, "FAIL");
@@ -967,7 +1028,7 @@ describe("cancellation state machine", { skip: process.platform === "win32" && "
   test("(b) cancel while terminating: result identical to (a)", { timeout: 60000 }, async () => {
     const { dir, assembled, argvBySide } = await prepareRoundDir("cancel-b");
     const roundPromise = runner.runFixtureRound(inputs, {
-      out: dir, scenario: "zcode-fail-mmx-slow", strategy: "dual-parallel", timeoutSeconds: 600, maxTokens: 524288,
+      out: dir, scenario: "zcode-fail-mmx-slow", strategy: "dual-parallel", timeoutSeconds: 600,
       argv: argvBySide, envBase: { PATH: cleanEnv().PATH }, fakeProcessMs: 300,
     });
     await waitFor(() => fs.existsSync(path.join(dir, "mmx-observed-input.json")), "mmx observed");
@@ -980,7 +1041,7 @@ describe("cancellation state machine", { skip: process.platform === "win32" && "
     assert.equal(round.executions.mmx.execution.state, "cancelled"); // 取消接管 terminating，不再记 timed_out
     assert.equal(round.evaluated.zcode.gate, "FAIL");
     runner.writeRunRecords(dir, {
-      scenario: "zcode-fail-mmx-slow", timeoutSeconds: 600, maxTokens: 524288,
+      scenario: "zcode-fail-mmx-slow", timeoutSeconds: 600,
       argv: argvBySide, envKeys: Object.keys(assembled.zcode.env).sort(), round,
     });
     const verify = runCli(["verify", "--run", dir]);

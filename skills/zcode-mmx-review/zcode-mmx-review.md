@@ -12,7 +12,7 @@
    **审核模式（NEW-02 命名）**：模式 A（独立双模型）——两方首次判断只读原始材料，不读对方结论；`review-run.js` 的 fixture 入口在启动时冻结双方 prompt，属于模式 A。模式 B（主审加针对性复核）——MMX 首轮收到 ZCode 的判断。模式 B 可用，但采用时须在审核报告中如实注明"主审辅助复核"，不得称为独立盲审；明确要求独立验证的重要任务默认模式 A。
 3. 采用默认 `primary-first` 策略执行 ZCode。主侧完成时先持久化原始输出、独立退出信息、材料观察记录及 `primary-result.json`，然后发出 `PRIMARY_REVIEW_READY` 事件。宿主应立即展示主结果及其文件位置，不等待 MMX；该事件写 stderr，最终 stdout 仍为单个 JSON。
 4. 仅当 ZCode 回执完整、材料绑定有效，且统一 schema 校验确认 `confirmed_defect` / `P1` 时，停止该版本的 MMX 派发。此时 `PRIMARY_REVIEW_GATE=FAIL`、`SECONDARY_REVIEW_GATE=NOT_EVALUATED`、`REVIEW_GATE=FAIL`。先修复并重新生成材料，再启动新一轮。
-5. ZCode 通过或出现证据缺口/无效回执时，按同一材料版本执行 MMX。无效主回执不作为“无缺陷”的依据；仍可由 MMX 发现有效 P1。用户取消时停止尚未启动的工作，已取得的有效 P1 不因取消而消失。
+5. ZCode 通过或出现证据缺口/无效回执时，按同一材料版本执行 MMX。MMX 一方的默认入口是 MMX skill 的 `mcode-verify.js`（`--model DeepSeek-Flash --effort max --mode lightweight`，模型族 `deepseek`）。无效主回执不作为“无缺陷”的依据；仍可由 MMX 发现有效 P1。用户取消时停止尚未启动的工作，已取得的有效 P1 不因取消而消失。
 6. 仅在需要完整并行验收时显式传 `--strategy dual-parallel`。两方独立同时执行，仍使用完全相同的资格、独立性与聚合标准；并行只改变调度顺序。
 7. 保留原始回执、材料指纹、请求意图、每方 gate、完整 gate 和本地处置。读取状态或展示结果不触发新请求，也不递归触发另一轮复核。
 
@@ -20,19 +20,19 @@
 
 | 项目 | V2.1 初始设置 | 含义 |
 | --- | --- | --- |
-| MMX 请求截止时间 | 600 秒 | 传给固定 CLI 的请求时限 |
-| MMX wrapper 截止时间 | 630 秒 | 本地包装器运行上限 |
-| MMX batch supervisor 截止时间 | 650 秒 | 独立监督 wrapper 的上限；另有有界清理时间 |
-| MMX 批内并发 | 1 | 一次送整批，由有界队列逐片执行 |
+| MMX 一侧时限 | 600 秒 | `mcode-verify.js --timeout 600`，即 mcode 的 Run 超时；包装器另留 30 秒清理余量 |
+| MMX 输出预算 | 无 | `mcode-verify.js` 没有输出预算旋钮，统一入口自 0.3.0 起不再接受 `--max-tokens` |
+| MMX CLI 批量入口时限 | 600 / 630 / 650 秒 | 仅 `/mmx` 经 `mmx-chat.js` / `mmx-batch.js` 调用 MMX CLI 时适用（请求、wrapper、supervisor） |
+| MMX 分片执行 | 串行 | 交叉验证的分片逐片经 `mcode-verify.js` 调用，每片一次 |
 | 自动重试 | 0 次 | 不自动重发超时、截断、额度错误或未知任务 |
 | 逻辑材料分片 | 8–16 KiB 实验初值 | 按断言/模块边界，保持每片自包含与完整证据覆盖 |
 | fixture wrapper 截止时间 | 30 秒 | 原型测试边界，不冒充真实 650 秒 supervisor |
 
-上述请求、wrapper 和 supervisor 是包含关系，不能相加成单次任务耗时。宿主等待时间和任务执行时间分开：一次查询到期只结束等待，不据此取消任务或新建 job。保留原输出预算；不通过无限延长超时或机械降低 Token 上限掩盖传输故障。
+上述 MMX CLI 的请求、wrapper 和 supervisor 是包含关系，不能相加成单次任务耗时。宿主等待时间和任务执行时间分开：一次查询到期只结束等待，不据此取消任务或新建 job。ZCode 侧保留原输出预算，MMX 一侧没有输出预算旋钮；不通过无限延长超时或机械降低 Token 上限掩盖传输故障。
 
 分片必须保留必要背景、证据引用和明确覆盖范围。超大逻辑单元应人工拆成完整子问题；不能任意按字节切断语义、静默截断、只审前缀或将未覆盖材料称为已通过。初值不是模型容量保证，按实际固定 CLI 的实验结果调整。每个分片一份意图和一次调用；重试次数 0 不等于 CLI/SDK 内部也没有重试，后者必须以本地 HTTP 请求计数验证。
 
-配对统一入口显式给两侧 600 秒；独立 `zcode-chat.js` 的旧默认值仍是 1200 秒，不能用它推断配对运行参数。MMX 默认 600/630/650 秒不变。超时诊断先核对实际 CLI 版本、guard 初始化、代理、请求参数、wrapper 和 supervisor 的独立时钟，再用受控服务区分延迟响应头、响应体停滞和隐式重试。
+配对统一入口显式给两侧 600 秒（ZCode `--timeout-seconds 600`，MMX 一侧 `mcode-verify.js --timeout 600`）；独立 `zcode-chat.js` 的旧默认值仍是 1200 秒，不能用它推断配对运行参数。`mmx-chat.js` / `mmx-batch.js` 的 600/630/650 秒只适用于 `/mmx` 走 MMX CLI 的调用。超时诊断先核对实际 CLI 版本、guard 初始化、代理、请求参数、wrapper 和 supervisor 的独立时钟，再用受控服务区分延迟响应头、响应体停滞和隐式重试。
 
 ## 宿主调用与完整结果提交
 
@@ -54,7 +54,7 @@
 
 `round_status=COMPLETED` 表示两方调用及独立性满足完整标准；内容 gate 可为 FAIL。`round_status=NOT_EVALUATED` 也可能同时有有效单方 FAIL，必须保留。主侧 FAIL 后跳过 MMX 的版本不算完整双模型调用完成。
 
-有效票必须核对实际 wrapper 退出码/信号、回执与内容 schema、完整性、未截断、模型身份及输入绑定。ZCode 另须零工具且清理已确认。模型身份只取原生元数据：ZCode `runtime.model_request`、MMX `response.model`；不采信正文自称。当前 GLM/MiniMax 前缀表仅识别受管执行目标，不证明服务端权重或训练来源独立。两份回执来自同族或模型未知时不能给完整 PASS。
+有效票必须核对实际 wrapper 退出码/信号、回执与内容 schema、完整性、未截断、模型身份及输入绑定。ZCode 另须零工具且清理已确认。模型身份只取原生元数据：ZCode `runtime.model_request`，MMX 一侧（`mcode-verify.js`）`runtime.session_model`，即 CLI 运行时报告的会话模型（`<provider>/<model>`）；不采信正文自称，也不采信“请求的模型”。MMX 一侧另须运行终态 `run_succeeded` 且上下文为 `lightweight`：lightweight 不带工具 schema，复核方只能依据收到的材料作答；带工具的 `standard` 运行读得到材料之外的文件，不构成对同一份材料的独立复核。当前 GLM/MiniMax/DeepSeek 前缀表按模型 ID 判族，仅识别受管执行目标，不证明服务端权重或训练来源独立。两份回执来自同族或模型未知时不能给完整 PASS。
 
 P1 判定只取通过统一校验器的 `kind`、`severity`、`evidence_refs`，不做正文关键词匹配。主会话对发现记录采纳、驳回或待查及证据；不能用本地手写 PASS、较新的无关版本回执或另一方 PASS 抹掉有效 P1。修复后新轮次应重新验证受影响证据。
 

@@ -13,9 +13,13 @@ const { createHash, randomUUID } = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 const { buildPrompt, validateReview, validateIds, strictJson } = require("../../zcode/scripts/review.js");
 
-const ENTRY_VERSION = "0.2.0";
+const ENTRY_VERSION = "0.3.0";
 const STRATEGIES = Object.freeze(["primary-first", "dual-parallel"]);
 const SKILLS = path.resolve(__dirname, "../.."); // <repo>/skills
+// MMX 一侧的默认入口：mcode-verify.js + MiniMax 提供的 DeepSeek-Flash（模型族 deepseek，
+// 与主侧 GLM 独立）。lightweight 上下文不带工具 schema，复核方只能依据收到的材料作答，
+// 门禁也只接受这种回执。模型显式写入 argv，不随本机 mcode 的 defaultModel 漂移。
+const SECONDARY_ENTRY = Object.freeze({ script: "mmx/scripts/mcode-verify.js", model: "DeepSeek-Flash", effort: "max", mode: "lightweight" });
 const LIMITS = Object.freeze({
   materialMaxBytes: 192 * 1024,
   patchMaxBytes: 128 * 1024,
@@ -25,7 +29,6 @@ const LIMITS = Object.freeze({
   timeoutMin: 1,
   timeoutMax: 3570,
   defaultTimeout: 600,
-  defaultMaxTokens: 524288,
 });
 const ZCODE_WRAPPER = path.join(__dirname, "../tests/fixtures/backends/zcode-fake-wrapper.cjs");
 const MMX_WRAPPER = path.join(__dirname, "../tests/fixtures/backends/mmx-fake-wrapper.cjs");
@@ -37,15 +40,14 @@ const ADJUDICATION_FILES = Object.freeze({
 });
 const PROVENANCE_FILES = Object.freeze({
   "zcode-chat.js": path.join(SKILLS, "zcode/scripts/zcode-chat.js"),
-  "mmx-chat.js": path.join(SKILLS, "mmx/scripts/mmx-chat.js"),
-  "mmx-profile": path.join(SKILLS, "mmx/profiles/local.json"),
+  "mcode-verify.js": path.join(SKILLS, SECONDARY_ENTRY.script),
   "scenarios.json": SCENARIOS_FILE,
   "zcode-fake-wrapper.cjs": ZCODE_WRAPPER,
   "mmx-fake-wrapper.cjs": MMX_WRAPPER,
 });
 
 const USAGE = "usage: review-run.js doctor --offline [--json]\n" +
-  "       review-run.js run --backend fixture --scenario NAME --packet FILE --out NEW_DIR [--strategy primary-first|dual-parallel] [--timeout-seconds 1..3570] [--max-tokens N]\n" +
+  "       review-run.js run --backend fixture --scenario NAME --packet FILE --out NEW_DIR [--strategy primary-first|dual-parallel] [--timeout-seconds 1..3570]\n" +
   "       review-run.js verify --run DIR\n" +
   "       review-run.js pack --out PACKET [--facts FILE] [--goal-file FILE] [--patch-file FILE --base SHA --kind KIND [--head SHA]] [--test-log FILE --test-cmd STR --test-exit N]... [--claims-file FILE]";
 
@@ -655,11 +657,12 @@ function buildRunPacket(rawPacketBytes) {
 // ---------------------------------------------------------------------------
 
 // ZCode 与 MMX 的参数域不同：ZCode 用 --mode/--evidence-ids-file/--timeout-seconds；
-// MMX 用 --timeout/--wrap-timeout/--max-tokens，且从不接收 mode、IDs 或 system 文件。
-function assembleInputs({ materialPath, idsPath, promptPath, timeoutSeconds, maxTokens, zcodeOutputDir }) {
+// MMX 一侧（mcode-verify.js）用 --model/--effort/--mode/--timeout，没有输出预算旋钮，
+// 且从不接收 review 模式、IDs 或 system 文件。
+function assembleInputs({ materialPath, idsPath, promptPath, timeoutSeconds, zcodeOutputDir }) {
   const zcodeArgv = ["--prompt-file", materialPath, "--mode", "review", "--evidence-ids-file", idsPath, "--timeout-seconds", String(timeoutSeconds)];
   if (zcodeOutputDir) zcodeArgv.push("--output-dir", zcodeOutputDir);
-  const mmxArgv = ["--prompt-file", promptPath, "--timeout", String(timeoutSeconds), "--wrap-timeout", String(timeoutSeconds + 30), "--max-tokens", String(maxTokens)];
+  const mmxArgv = ["--prompt-file", promptPath, "--model", SECONDARY_ENTRY.model, "--effort", SECONDARY_ENTRY.effort, "--mode", SECONDARY_ENTRY.mode, "--timeout", String(timeoutSeconds)];
   const envBase = {};
   for (const key of ["PATH", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL"]) {
     if (process.env[key] !== undefined) envBase[key] = process.env[key];
@@ -671,11 +674,16 @@ function assembleInputs({ materialPath, idsPath, promptPath, timeoutSeconds, max
 // 判定：模型族、单方资格、汇总
 // ---------------------------------------------------------------------------
 
-// 模型族按前缀判断：glm 或 minimax 开头，后接 -、_、. 或直接结束，不区分大小写。
+// 模型族按模型 ID 的前缀判断：glm、minimax 或 deepseek 开头，后接 -、_、. 或直接
+// 结束，不区分大小写。mcode-verify.js 的回执把模型记作 <provider>/<model>（provider
+// 段不含斜杠），所以先取最后一个 / 或 : 之后的部分再匹配；其余写法（mmx-chat.js 的
+// 裸模型名）不受影响。
 function family(model) {
   if (typeof model !== "string") return null;
-  if (/^glm(?:[-_.]|$)/i.test(model)) return "glm";
-  if (/^minimax(?:[-_.]|$)/i.test(model)) return "minimax";
+  const id = model.slice(Math.max(model.lastIndexOf("/"), model.lastIndexOf(":")) + 1);
+  if (/^glm(?:[-_.]|$)/i.test(id)) return "glm";
+  if (/^minimax(?:[-_.]|$)/i.test(id)) return "minimax";
+  if (/^deepseek(?:[-_.]|$)/i.test(id)) return "deepseek";
   return null;
 }
 
@@ -720,8 +728,13 @@ function evaluateSideCore(side, { execution, stdoutBytes, observed, expected }) 
     }
     if (receipt.cleanup_confirmed !== true) return { eligible: false, gate: null, reason: "receipt:cleanup_failed", model: null, model_family: null, material_bound: false, review: null, diagnostic };
   } else {
-    if (receipt.model_identity_source !== "response.model") return { eligible: false, gate: null, reason: "receipt:model_identity_source", model: null, model_family: null, material_bound: false, review: null, diagnostic };
-    if (!["end_turn", "stop_sequence"].includes(receipt.stop_reason)) return { eligible: false, gate: null, reason: `receipt:stop_reason:${receipt.stop_reason}`, model: null, model_family: null, material_bound: false, review: null, diagnostic };
+    // MMX 一侧默认入口是 mcode-verify.js（DeepSeek-Flash）。身份只认 CLI 运行时报告的
+    // 会话模型（runtime.session_model），不认「请求的模型」；结束原因只认运行终态
+    // run_succeeded；上下文必须是工具无关的 lightweight——带工具的 standard 运行读得到
+    // 材料之外的文件，不构成对同一份材料的独立复核。
+    if (receipt.model_identity_source !== "runtime.session_model") return { eligible: false, gate: null, reason: "receipt:model_identity_source", model: null, model_family: null, material_bound: false, review: null, diagnostic };
+    if (receipt.stop_reason !== "run_succeeded") return { eligible: false, gate: null, reason: `receipt:stop_reason:${receipt.stop_reason}`, model: null, model_family: null, material_bound: false, review: null, diagnostic };
+    if (receipt.context_mode !== SECONDARY_ENTRY.mode) return { eligible: false, gate: null, reason: "receipt:context_mode", model: null, model_family: null, material_bound: false, review: null, diagnostic };
   }
   // 回执和内容校验的最后一项：复判 review 与回执声明一致。
   let checked;
@@ -852,7 +865,7 @@ function installSignalHub() {
   process.on("SIGTERM", onSignal);
 }
 
-async function runFixtureRound(inputs, { out, scenario, timeoutSeconds, maxTokens, argv, envBase, strategy = "primary-first", fakeProcessMs = LIMITS.fakeProcessMs, cancelGraceMs = LIMITS.cancelGraceMs, onSpawn = null, onSideClosed = null, onPrimaryReady = null }) {
+async function runFixtureRound(inputs, { out, scenario, timeoutSeconds, argv, envBase, strategy = "primary-first", fakeProcessMs = LIMITS.fakeProcessMs, cancelGraceMs = LIMITS.cancelGraceMs, onSpawn = null, onSideClosed = null, onPrimaryReady = null }) {
   if (!STRATEGIES.includes(strategy)) fail(`unsupported strategy: ${strategy}`);
   fs.mkdirSync(path.join(out, "tmp"), { mode: 0o700 });
   const binding = materialBinding(inputs);
@@ -861,7 +874,7 @@ async function runFixtureRound(inputs, { out, scenario, timeoutSeconds, maxToken
   // A crash after PRIMARY_REVIEW_READY still leaves the exact launch contract;
   // finalization never re-labels a run with hashes from later source edits.
   const requestJson = JSON.stringify(buildRunRequest(inputs, {
-    strategy, scenario, timeoutSeconds, maxTokens, argv, envKeys: Object.keys(envBase).sort(),
+    strategy, scenario, timeoutSeconds, argv, envKeys: Object.keys(envBase).sort(),
   }), null, 2) + "\n";
   saveDurableRecord(path.join(out, "request.json"), requestJson);
   const expected = {
@@ -1112,13 +1125,15 @@ function persistSideRecords(out, record) {
   return digests;
 }
 
-function buildRunRequest(inputs, { strategy, scenario, timeoutSeconds, maxTokens, argv, envKeys }) {
+function buildRunRequest(inputs, { strategy, scenario, timeoutSeconds, argv, envKeys }) {
   return {
     entry_version: ENTRY_VERSION,
     strategy,
     ...materialBinding(inputs),
     packet_sha256: hash(inputs.packetBytes),
-    backend: "fixture", scenario, timeout_seconds: timeoutSeconds, max_tokens: maxTokens,
+    backend: "fixture", scenario, timeout_seconds: timeoutSeconds,
+    // MMX 一侧默认入口的固定参数；argv.mmx 是实际下发的完整参数。
+    secondary_entry: SECONDARY_ENTRY,
     argv,
     // 组装时的基础环境键名（不含 fixture 机制注入的 TMPDIR/TMP/TEMP/REVIEW_*）；
     // 子进程实际键集见 <side>-observed-input.json 的 env_keys。
@@ -1178,7 +1193,7 @@ function writeRunRecords(out, { round, warnings = [] }) {
     backend: "fixture",
     strategy: round.strategy,
     material_version: round.material_version,
-    scenario: request.scenario, timeout_seconds: request.timeout_seconds, max_tokens: request.max_tokens,
+    scenario: request.scenario, timeout_seconds: request.timeout_seconds,
     cancelled: round.cancelled,
     round_status: round.outcome.round_status,
     review_gate: round.outcome.review_gate,
@@ -1450,13 +1465,14 @@ function doctorOffline(root = SKILLS) {
   const required = [
     "zcode/scripts/review.js", "zcode/scripts/zcode-chat.js", "zcode/references/review-v1.schema.json",
     "zcode/.zcode-release.json",
-    "mmx/scripts/mmx-chat.js", "mmx/references/review-v1.schema.json", "mmx/profiles/local.json",
+    "mmx/scripts/mcode-verify.js", "mmx/references/review-v1.schema.json",
     "zcode-mmx-review/scripts/review-run.js", "zcode-mmx-review/examples/packet.json", "zcode-mmx-review/examples/packet-v2.json",
     "zcode-mmx-review/tests/fixtures/backends/zcode-fake-wrapper.cjs",
     "zcode-mmx-review/tests/fixtures/backends/mmx-fake-wrapper.cjs",
     "zcode-mmx-review/tests/fixtures/backends/scenarios.json",
     "zcode-mmx-review/tests/fixtures/native/fake-zcode-cli.cjs",
     "zcode-mmx-review/tests/fixtures/native/mmx",
+    "zcode-mmx-review/tests/fixtures/native/mcode",
   ];
   for (const relative of required) {
     const file = path.join(root, relative);
@@ -1615,14 +1631,17 @@ function argsFrom(argv) {
   const action = argv[0];
   if (!["doctor", "run", "verify", "pack"].includes(action)) fail(USAGE);
   if (action === "pack") return parsePackArgs(argv);
-  const args = { action, strategy: "primary-first", timeout: LIMITS.defaultTimeout, maxTokens: LIMITS.defaultMaxTokens };
+  const args = { action, strategy: "primary-first", timeout: LIMITS.defaultTimeout };
   const allowed = action === "doctor" ? ["--offline", "--json"]
     : action === "verify" ? ["--run"]
-    : ["--backend", "--scenario", "--packet", "--out", "--strategy", "--timeout-seconds", "--max-tokens"];
-  const names = { "--packet": "packet", "--out": "out", "--run": "run", "--backend": "backend", "--scenario": "scenario", "--timeout-seconds": "timeout", "--max-tokens": "maxTokens" };
+    : ["--backend", "--scenario", "--packet", "--out", "--strategy", "--timeout-seconds"];
+  const names = { "--packet": "packet", "--out": "out", "--run": "run", "--backend": "backend", "--scenario": "scenario", "--timeout-seconds": "timeout" };
   const seen = new Set();
   for (let i = 1; i < argv.length; i++) {
     const flag = argv[i];
+    // 旧 MMX 入口（mmx-chat.js）的输出预算旋钮。现入口 mcode-verify.js 没有这个旋钮，
+    // 静默忽略会让人误以为预算仍然生效，所以明确拒绝。
+    if (flag === "--max-tokens") fail("--max-tokens is no longer accepted: the MMX entry (mcode-verify.js) has no output-budget knob");
     if (!allowed.includes(flag) || seen.has(flag)) fail(`unknown or duplicate option: ${flag}`);
     seen.add(flag);
     if (flag === "--offline" || flag === "--json") args[flag.slice(2)] = true;
@@ -1638,9 +1657,7 @@ function argsFrom(argv) {
     if (!STRATEGIES.includes(args.strategy)) fail(`--strategy must be ${STRATEGIES.join(" or ")}`);
     if (!args.scenario || !args.packet || !args.out) fail("run requires --scenario, --packet and --out");
     args.timeout = Number(args.timeout);
-    args.maxTokens = Number(args.maxTokens);
     if (!Number.isSafeInteger(args.timeout) || args.timeout < LIMITS.timeoutMin || args.timeout > LIMITS.timeoutMax) fail(`--timeout-seconds must be an integer in ${LIMITS.timeoutMin}..${LIMITS.timeoutMax}`);
-    if (!Number.isSafeInteger(args.maxTokens) || args.maxTokens < 1) fail("--max-tokens must be a positive safe integer");
   }
   if (action === "verify" && !args.run) fail("verify requires --run");
   return args;
@@ -1673,10 +1690,10 @@ async function main(argv) {
     if (fs.existsSync(out)) fail(`--out must be a new directory: ${out} already exists`);
     fs.mkdirSync(out, { mode: 0o700 });
     writeRunInputs(out, { packetBytes, inputs });
-    const assembled = assembleInputs({ materialPath: path.join(out, "material.txt"), idsPath: path.join(out, "evidence-ids.json"), promptPath: path.join(out, "prompt.txt"), timeoutSeconds: args.timeout, maxTokens: args.maxTokens });
+    const assembled = assembleInputs({ materialPath: path.join(out, "material.txt"), idsPath: path.join(out, "evidence-ids.json"), promptPath: path.join(out, "prompt.txt"), timeoutSeconds: args.timeout });
     const argvBySide = { zcode: assembled.zcode.argv, mmx: assembled.mmx.argv };
     const round = await runFixtureRound(inputs, {
-      out, scenario: args.scenario, strategy: args.strategy, timeoutSeconds: args.timeout, maxTokens: args.maxTokens,
+      out, scenario: args.scenario, strategy: args.strategy, timeoutSeconds: args.timeout,
       argv: argvBySide, envBase: assembled.zcode.env,
       // Keep final stdout a single JSON object for existing consumers. Hosts
       // can deliver this event immediately and read the durable checkpoint.
@@ -1694,7 +1711,7 @@ async function main(argv) {
     if (Number.isSafeInteger(holdMs) && holdMs > 0) await new Promise(resolve => setTimeout(resolve, holdMs));
     let result;
     try {
-      result = writeRunRecords(out, { scenario: args.scenario, timeoutSeconds: args.timeout, maxTokens: args.maxTokens, argv: argvBySide, envKeys: Object.keys(assembled.zcode.env).sort(), round, warnings: inputs.warnings });
+      result = writeRunRecords(out, { scenario: args.scenario, timeoutSeconds: args.timeout, argv: argvBySide, envKeys: Object.keys(assembled.zcode.env).sort(), round, warnings: inputs.warnings });
     } catch (error) {
       // A sealed input changed, disappeared or was replaced: nothing is
       // published. The event names the diagnostic record; stdout stays empty
@@ -1760,7 +1777,7 @@ function composeDurableSecondary(primaryResult, jobStatus) {
 }
 
 module.exports = {
-  ENTRY_VERSION, LIMITS, USAGE, SKILLS, STRATEGIES, materialBinding,
+  ENTRY_VERSION, LIMITS, USAGE, SKILLS, STRATEGIES, SECONDARY_ENTRY, materialBinding,
   packetFrom, materialFrom, evidenceIdsFrom, buildRunPacket, assembleInputs,
   materialWarnings, tailUtf8, parsePatch, diffstatText, verifyChanges, coverageDeclared,
   family, evaluateSide, tally, runFixtureRound, verifyRun, doctorOffline, argsFrom, ADJUDICATION_FILES,

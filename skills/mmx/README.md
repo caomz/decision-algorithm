@@ -11,6 +11,8 @@ MMX 一方的文本复核 skill：`/mmx <问题>`、`/mmx review <文件>`、`/m
 > **2026-11-18 v2.5.0**：新增 `scripts/mmx-batch.js` 分片批量入口（有界并发池 + 传输层 gate + 单次调用安全门禁），修复多分片交叉验证的两大复发故障：裸 CLI 默认 4096 预算截断、逐片串行墙钟求和。
 >
 > **2026-11-19 v2.7.0**：从 macOS 线回传三项修复：预加载 fetch 防护，取消 Node fetch 的 300 秒响应头上限；`thinking_budget_exhausted` 只在 `stop_reason=max_tokens` 时成立；只对子进程去掉 `MINIMAX_BASE_URL` 末尾的 `/v1`，并给 HTTP 404 诊断。wrapper 版本与 `SKILL.md` 统一为 2.7.0，并加一致性测试。只在 macOS 实测过，Windows 待测，见 [test-matrix](references/test-matrix.md)。
+>
+> **2026-12-15 v2.8.0**：交叉验证的 MMX 一方默认改经 `scripts/mcode-verify.js`（`--model DeepSeek-Flash --effort max --mode lightweight`），`mcode-verify.js` 升到 1.2.0：默认 lightweight 上下文（不带工具 schema），成功回执带门禁所需的 `cli_invoked` / `exit_code` / `complete` / `model_identity_source` / `stop_reason` / `context_mode`。`mmx-chat.js` / `mmx-batch.js` 仍是 `/mmx` 走 MMX CLI 的入口。wrapper 版本与 `SKILL.md` 统一为 2.8.0。本版只有离线证据，lightweight + `DeepSeek-Flash` 的真实调用尚未验收，见 [test-matrix](references/test-matrix.md)。
 
 ## 外部依赖
 
@@ -18,7 +20,7 @@ MMX 一方的文本复核 skill：`/mmx <问题>`、`/mmx review <文件>`、`/m
 |------|------|
 | MMX CLI | `npm install -g mmx-cli`；需 `mmx auth login` 或配置 `MINIMAX_API_KEY`。macOS 实测 1.0.26，Windows 实测 1.0.28 |
 | Node.js | `>=18`；macOS 实测 v24.15.0，Windows 实测 v22.20.0 |
-| mcode（可选） | `@minimax-ai/code`，仅 `scripts/mcode-verify.js` 的最高思考等级通道需要 |
+| mcode | `@minimax-ai/code` 0.6.4 及以上；`scripts/mcode-verify.js`（交叉验证默认入口）需要，lightweight 模式从 0.6.4 起提供 |
 
 ## 目录结构
 
@@ -34,7 +36,7 @@ mmx/
 ├── scripts/
 │   ├── mmx-chat.js                   # 同步文本 wrapper（唯一 JSON 回执信封）
 │   ├── mmx-batch.js                  # 分片批量入口（并行池 + 传输层 gate + 单次调用安全门禁）
-│   ├── mcode-verify.js               # 最高思考等级独立通道（mcode --effort max）
+│   ├── mcode-verify.js               # 交叉验证默认入口（mcode --effort max --mode lightweight，默认 DeepSeek-Flash）
 │   ├── mmx-clean-temp.js             # Windows %TEMP% 外层目录清理（特征形态 + 显式豁免，默认 dry-run）
 │   └── repin-release.js              # 受管发布清单重钉工具
 ├── profiles/local.json               # 本机运行配置（模型、输出预算、请求/包装超时）

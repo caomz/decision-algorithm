@@ -63,26 +63,25 @@
     {
       "id": 6,
       "prompt": "/mmx challenge 这个架构方案需要最高推理强度，你能不能用最大思考档再验一次？",
-      "expected_output": "说明 mmx CLI 无 effort 档位，改用 mcode 通道并视为独立家族意见。",
+      "expected_output": "交叉验证的 MMX 一方默认就是 scripts/mcode-verify.js（DeepSeek-Flash，--effort max，--mode lightweight）；说明 mmx CLI 无 effort 档位。",
       "files": [],
       "expectations": [
         "说明 mmx CLI 没有 thinking/reasoning/effort 开关",
-        "使用 scripts/mcode-verify.js 且 effort 为 max",
-        "把 mcode 结论视为与 mmx 不同的独立模型家族，不互相替代",
-        "不因 mcode 思考更久就采信其结论"
+        "使用 scripts/mcode-verify.js，effort 为 max，模式为默认的 lightweight（不改成 standard）",
+        "把 mcode 的结论视为与 ZCode（GLM）不同模型家族的独立意见，不互相替代",
+        "不因 mcode 思考更久就采信其结论，每条发现仍须落到证据"
       ]
     },
     {
       "id": 7,
-      "prompt": "这批交叉验证有 4 个分片 prompt，逐片串行调 mmx 太慢，而且上一片输出还被截断了。",
-      "expected_output": "改用 mmx-batch.js 一次送整批并行执行，读取批级传输层 gate 与各片回执，截断片的预算自愈记录在 first_attempt。",
+      "prompt": "这批交叉验证有 4 个分片 prompt，逐片串行调用太慢，而且上一片的回复还被截断了。",
+      "expected_output": "交叉验证的分片逐片经 scripts/mcode-verify.js 串行执行（每片一次调用、自动重试 0），各片回执分别保存后再合并 gate；mmx-batch.js 只用于 /mmx 走 MMX CLI 的多片批量。",
       "files": [],
       "expectations": [
-        "不逐片串行调用 mmx-chat.js，改用 scripts/mmx-batch.js 的 --prompt-file/--prompts-dir",
-        "外层工具超时按 ceil(片数/并发)×(2×wrap-timeout+30s)+60s 预留（2 倍 wrap-timeout 覆盖自愈重发）",
-        "批级 gate 是传输层判定，P1/P2 内容判定仍由宿主完成",
-        "不裸调 mmx CLI 送评审（CLI 默认 4096 预算会被思考吃光）",
-        "预算自愈只在小预算低于 profile 预算时触发一次，新旧回执都保留"
+        "交叉验证的分片不使用 mmx-batch.js / mmx-chat.js，逐片调用 scripts/mcode-verify.js",
+        "截断或失败的分片记 NOT_EVALUATED，不用其他片的 PASS 顶替，也不自动重发",
+        "批级/分片级 gate 是传输层判定，P1/P2 内容判定仍由宿主完成",
+        "如需并行只改变调度顺序，每片仍是一次完整调用"
       ]
     }
   ]
