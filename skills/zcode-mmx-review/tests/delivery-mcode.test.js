@@ -25,9 +25,15 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "zmx-delivery-c-"));
 const home = path.join(root, "home");
 const tmp = path.join(root, "tmp");
 // 包装器只信任位于 node_modules/@minimax-ai/code/ 下的 JS 入口，假 mcode 按这个布局落位。
+// POSIX 上包装器直接执行该入口文件：落位时补上指向本机 node 的 shebang 并加执行位
+// （Windows 由包装器用 process.execPath 启动，Node 自己忽略 shebang 行，不受影响）。
 const fakeCli = path.join(root, "pkg", "node_modules", "@minimax-ai", "code", "cli.js");
 for (const dir of [path.join(home, ".minimax"), tmp, path.dirname(fakeCli)]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-fs.copyFileSync(fixtureSource, fakeCli);
+const fixtureText = fs.readFileSync(fixtureSource, "utf8");
+const localShebang = "#!" + process.execPath;
+fs.writeFileSync(fakeCli,
+  fixtureText.startsWith("#!") ? fixtureText.replace(/^#![^\n]*/, localShebang) : localShebang + "\n" + fixtureText,
+  { mode: 0o755 });
 const dumpPath = path.join(home, "mcode-fixture-dump.json");
 const behaviorPath = path.join(home, "mcode-fixture-behavior.txt");
 // 合成的供应方配置：与真实文件同形，密钥是无效的固定占位值。
