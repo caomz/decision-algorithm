@@ -127,11 +127,11 @@
 | 临时 Runtime 配置带请求的模型与密钥，运行结束后目录已删除 | 构造 | 通过 |
 | fixture 判定矩阵：`DeepSeek-Flash` 对 GLM 完整 PASS；同族、身份未验证、旧 `mmx-chat.js` 回执、standard、停止原因、未知模型族 | fixture | 均按预期；完整 PASS 只在两方族已知且不同时给出 |
 | lightweight 模式 + `DeepSeek-Flash` 的真实调用（`@minimax-ai/code` 0.7.6，`--model DeepSeek-Flash --effort max --mode lightweight --timeout 300`；2026-12-16，用户指示） | 真实 ×2 | 冒烟：`status:"ok"`、`text:"MMX_REAL_OK"`、`model:"custom_provider:cc-switch-mini-max/DeepSeek-Flash"`、`model_identity_source:"runtime.session_model"`、`context_mode:"lightweight"`、`exit_code:0`，input 1000 / output 22，48 s。评审形态（`buildPrompt` 生成的 3412 字节 review 提示词，3 条事实）：回复恰为一个 review-v1 JSON（`confirmed_defect` / P1，引用 F1–F3），`validateReview` 复判 `review_gate=FAIL`，`evaluateSide` 判 `eligible=true`、`model_family=deepseek`、`material_bound=true`，input 1548 / output 489，19 s |
-| 同通道遇到额度不足（2026-12-15） | 真实 ×1 | 上游 500「当前已达到 Token Plan 用量上限 (2067)」→ 回执 `api_error`、`exit_code:4`、`upstream_status:"failed"`；未重发，密钥临时目录已自清 |
+| 同通道遇到额度不足（2026-12-15） | 真实 ×1 | 上游 500「当前已达到 Token Plan 用量上限 (2067)」→ 回执 `api_error`、`exit_code:4`、`upstream_status:"failed"`；未重发，密钥临时目录已自清。1.2.1 起同类错误单列 `quota_error`（离线构造覆盖，真实样本当时按旧版归类） |
 
 ## 仍未覆盖
 
-- `mcode-verify.js` 在真实调用中的 `timeout`、`limit_exceeded` 与大材料表现；额度不足目前归类为 `api_error`（尚未像 `mmx-chat.js` 那样单列 `quota_error`）。
+- `mcode-verify.js` 在真实调用中的 `timeout`、`limit_exceeded` 与大材料表现；`quota_error` 分类目前只有离线构造覆盖（真实样本发生在 1.2.0）。
 - Linux / WSL 的真机调用路径。
 - 真实未认证机上的 `auth_error`。
 - 真实请求的 `timeout`（仅 mock 与构造覆盖）。

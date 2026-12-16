@@ -55,7 +55,7 @@ const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const EFFORT_LEVELS = ['default', 'low', 'medium', 'high', 'xhigh', 'max'];
 const DEFAULT_EFFORT = 'max';
 const MODES = ['lightweight', 'standard'];
@@ -747,6 +747,12 @@ function runMcode(p) {
   if (j.status !== 'succeeded') {
     const msg = (j.error && j.error.message) || `run status=${j.status}`;
     if (/api[_ ]?key|credential|401|unauthor/i.test(msg)) fail('auth_error', clip(msg, 300));
+    // 额度 / 限流单列：宿主按 BLOCKED 处置（停机、不自动重试，恢复后按剩余预算继续），
+    // 与可计入预算的上游失败分开。命中依据是上游错误文案——2026-12-15 实测样本：
+    // 500「当前已达到 Token Plan 用量上限。…购买积分补充用量…(2067)」。
+    if (/quota|insufficient|too many requests|rate limit|429|1028|1030|用量上限|额度|余额|token plan|套餐|积分/i.test(msg)) {
+      fail('quota_error', clip(msg, 400), { exit_code: r.code, upstream_status: j.status });
+    }
     fail('api_error', clip(msg, 400), { exit_code: r.code, upstream_status: j.status });
   }
 

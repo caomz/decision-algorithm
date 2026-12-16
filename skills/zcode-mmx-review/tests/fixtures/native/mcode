@@ -39,6 +39,16 @@ if (behavior === "mode-unsupported") {
   process.stderr.write("error: unknown option '--mode'\n");
   process.exit(1);
 }
+if (behavior === "quota") {
+  // Mirrors the real 2026-12-15 quota failure: the CLI prints a failed
+  // ExecResult carrying the provider's quota message and exits 4.
+  process.stdout.write(JSON.stringify({
+    status: "failed",
+    error: { message: "BYOK provider custom_provider:fixture-provider upstream error: OpenAI API error (500): 500 当前已达到 Token Plan 用量上限。为避免调用中断，请升级 Token Plan 套餐，或购买积分补充用量并开启积分自动消耗。 (2067)" },
+    durationMs: 1,
+  }) + "\n");
+  process.exit(4);
+}
 if (behavior === "exit-nonzero") {
   process.stderr.write("Error: simulated runtime failure\n");
   process.exit(1);

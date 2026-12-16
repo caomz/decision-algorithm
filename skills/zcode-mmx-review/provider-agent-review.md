@@ -12,7 +12,7 @@
 
 **适用范围（NEW-01 边界声明）**：本段仅覆盖已验收的生产同步入口（`mmx-chat.js`、`mmx-batch.js`、`mcode-verify.js`、`zcode-chat.js`、`zcode-batch.js`），并以本页顶部"V2.1 当前边界"与 [zcode-mmx-review.md](zcode-mmx-review.md)《授权与验收边界》为准：当前任务明确要求离线、仅本地、不外发或指定供应方时，该指令优先，本段不构成调用授权。
 
-**默认 MMX 入口变更（2026-12-15；2026-12-16 真实验收通过）**：交叉验证的 MMX 一方默认改经 MMX skill 的 `mcode-verify.js`（`--model DeepSeek-Flash --effort max --mode lightweight`）。验收证据：离线投递与门禁测试（`tests/delivery-mcode.test.js`），加 2026-12-16 经用户指示的两次真实调用——冒烟与一次评审形态均 `status:"ok"`，回执 `model` 为 `custom_provider:cc-switch-mini-max/DeepSeek-Flash`，评审回复通过 `validateReview` 并被 `evaluateSide` 判为有效票（见 [test-matrix](../mmx/references/test-matrix.md)）。据此把它列入上文已验收的生产同步入口；它在真实调用中的超时、额度不足与大材料表现仍未验收。
+**默认 MMX 入口变更（2026-12-15；2026-12-16 真实验收通过）**：交叉验证的 MMX 一方默认改经 MMX skill 的 `mcode-verify.js`（`--model DeepSeek-Flash --effort max --mode lightweight`）。验收证据：离线投递与门禁测试（`tests/delivery-mcode.test.js`），加 2026-12-16 经用户指示的两次真实调用——冒烟与一次评审形态均 `status:"ok"`，回执 `model` 为 `custom_provider:cc-switch-mini-max/DeepSeek-Flash`，评审回复通过 `validateReview` 并被 `evaluateSide` 判为有效票（见 [test-matrix](../mmx/references/test-matrix.md)）。据此把它列入上文已验收的生产同步入口；它在真实调用中的超时与大材料表现仍未验收。额度 / 限流自 1.2.1 起单列 `quota_error`（离线构造覆盖）。
 
 2026-11-15 起，交叉验证在所有执行情形下均默认已有用户持续授权，默认自动使用 [ZCode/MMX](zcode-mmx-review.md)。本任务必要材料外发、供应方调用、额度、合理重试和追加复核无需再次确认；已由用户或当前复核方案选定的其他供应方也适用。按该合同控制必要性、脱敏、去重和结果核验；本页核对的是入口能力与证据，不另设重复授权门。旧 AGY 自动 Hook 不随此规则恢复。
 

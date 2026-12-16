@@ -108,7 +108,7 @@ test("the wrapper's own receipt is an eligible secondary vote for the cross-vali
   assert.equal(run.receipt.model_identity_source, "runtime.session_model");
   assert.equal(run.receipt.stop_reason, "run_succeeded");
   assert.equal(run.receipt.context_mode, "lightweight");
-  assert.equal(run.receipt.wrapper_version, "1.2.0");
+  assert.equal(run.receipt.wrapper_version, "1.2.1");
   const side = adjudicate(run);
   assert.equal(side.eligible, true, side.reason);
   assert.equal(side.gate, "PASS");
@@ -159,6 +159,14 @@ test("a non-zero CLI exit without a result is never an ok receipt", { skip: hard
   const run = runWrapper("crash", [...PINNED, "--timeout", "30"], "exit-nonzero");
   assert.notEqual(run.receipt.status, "ok");
   assert.equal(run.result.status, 1);
+});
+
+test("a quota-limited upstream is quota_error, not api_error", { skip: hardenSkip }, () => {
+  const run = runWrapper("quota", [...PINNED, "--timeout", "30"], "quota");
+  assert.equal(run.receipt.status, "quota_error", JSON.stringify(run.receipt));
+  assert.equal(run.receipt.exit_code, 4);
+  assert.equal(run.receipt.upstream_status, "failed");
+  assert.match(run.receipt.error, /用量上限/);
 });
 
 test("--mode bogus is refused before any config is read or CLI started", () => {
