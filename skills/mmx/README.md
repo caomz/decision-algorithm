@@ -12,7 +12,7 @@ MMX 一方的文本复核 skill：`/mmx <问题>`、`/mmx review <文件>`、`/m
 >
 > **2026-11-19 v2.7.0**：从 macOS 线回传三项修复：预加载 fetch 防护，取消 Node fetch 的 300 秒响应头上限；`thinking_budget_exhausted` 只在 `stop_reason=max_tokens` 时成立；只对子进程去掉 `MINIMAX_BASE_URL` 末尾的 `/v1`，并给 HTTP 404 诊断。wrapper 版本与 `SKILL.md` 统一为 2.7.0，并加一致性测试。只在 macOS 实测过，Windows 待测，见 [test-matrix](references/test-matrix.md)。
 >
-> **2026-12-15 v2.8.0**：交叉验证的 MMX 一方默认改经 `scripts/mcode-verify.js`（`--model DeepSeek-Flash --effort max --mode lightweight`），`mcode-verify.js` 升到 1.2.0：默认 lightweight 上下文（不带工具 schema），成功回执带门禁所需的 `cli_invoked` / `exit_code` / `complete` / `model_identity_source` / `stop_reason` / `context_mode`。`mmx-chat.js` / `mmx-batch.js` 仍是 `/mmx` 走 MMX CLI 的入口。wrapper 版本与 `SKILL.md` 统一为 2.8.0。本版只有离线证据，lightweight + `DeepSeek-Flash` 的真实调用尚未验收，见 [test-matrix](references/test-matrix.md)。
+> **2026-12-15 v2.8.0**：交叉验证的 MMX 一方默认改经 `scripts/mcode-verify.js`（`--model DeepSeek-Flash --effort max --mode lightweight`），`mcode-verify.js` 升到 1.2.0：默认 lightweight 上下文（不带工具 schema），成功回执带门禁所需的 `cli_invoked` / `exit_code` / `complete` / `model_identity_source` / `stop_reason` / `context_mode`。`mmx-chat.js` / `mmx-batch.js` 仍是 `/mmx` 走 MMX CLI 的入口。wrapper 版本与 `SKILL.md` 统一为 2.8.0。2026-12-16 真实验收通过（冒烟与评审形态各 1 次，回执 `model` 为 `custom_provider:cc-switch-mini-max/DeepSeek-Flash`），见 [test-matrix](references/test-matrix.md)。
 
 ## 外部依赖
 

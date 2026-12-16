@@ -5,7 +5,7 @@
 | 仓库文件（记录副本，LF） | 生效正本（macOS） | 仓库副本 SHA-256（LF 字节） |
 | --- | --- | --- |
 | `skills/zcode-mmx-review/zcode-mmx-review.md` | `~/.agents/harness/docs/zcode-mmx-review.md` | `b565f9e64f7e0993fad8a8140b70df0c89890033a5457a770af4f31bc1340084` |
-| `skills/zcode-mmx-review/provider-agent-review.md` | `~/.agents/harness/docs/provider-agent-review.md` | `bfda7733c8d3c2c5583f81aec4b0040d9e26451be04f1f0a8d65b51b9d06e019` |
+| `skills/zcode-mmx-review/provider-agent-review.md` | `~/.agents/harness/docs/provider-agent-review.md` | `f4dc1fa7208388c330fc7b38cd4b2fb8085697d585ee42a6c72265ccc8617a1e` |
 
 哈希对应本清单所在提交的仓库副本（LF）。正本如按 CRLF 或含本地定制，先按 `skills/zcode-mmx-review/README.md` 校验一节的 LF 归一口径比较**内容**，再决定是否覆盖；运行材料的实际字节哈希不得为兼容换行而归一化。
 

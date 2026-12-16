@@ -116,7 +116,7 @@
 | `mcode-verify.js` 包装器契约测试 | 真实 ×8 | node --check / effort 枚举校验 / `--model` 白名单 / `--timeout` 严格整数与上限 / `--dump-config` 不吞参且不落盘 / `--effort bogus` 立即 exit 1 且零落盘零模型调用 / 临时目录零残留 |
 | POSIX 路径校验 / Windows junction 判定 | — | **未覆盖**（本机为 Windows） |
 
-## 2026-12-15 v2.8.0：交叉验证默认入口改为 `mcode-verify.js` + `DeepSeek-Flash`（Windows 原生，全部离线）
+## 2026-12-15 v2.8.0：交叉验证默认入口改为 `mcode-verify.js` + `DeepSeek-Flash`（Windows 原生；2026-12-16 补真实验收）
 
 | 路径 | 覆盖方式 | 结果 |
 |---|---|---|
@@ -126,11 +126,12 @@
 | 运行时未报告模型 / CLI 不支持 `--mode` / CLI 非零退出 | 构造 | `model_identity_source=requested_model`（门禁拒绝）/ `mode_unsupported` / 非 `ok` |
 | 临时 Runtime 配置带请求的模型与密钥，运行结束后目录已删除 | 构造 | 通过 |
 | fixture 判定矩阵：`DeepSeek-Flash` 对 GLM 完整 PASS；同族、身份未验证、旧 `mmx-chat.js` 回执、standard、停止原因、未知模型族 | fixture | 均按预期；完整 PASS 只在两方族已知且不同时给出 |
-| lightweight 模式 + `DeepSeek-Flash` 的真实调用（`@minimax-ai/code` 0.7.6） | — | **未覆盖**（本版未发起任何真实调用；上节真实数据是 0.5.0 的 standard 模式） |
+| lightweight 模式 + `DeepSeek-Flash` 的真实调用（`@minimax-ai/code` 0.7.6，`--model DeepSeek-Flash --effort max --mode lightweight --timeout 300`；2026-12-16，用户指示） | 真实 ×2 | 冒烟：`status:"ok"`、`text:"MMX_REAL_OK"`、`model:"custom_provider:cc-switch-mini-max/DeepSeek-Flash"`、`model_identity_source:"runtime.session_model"`、`context_mode:"lightweight"`、`exit_code:0`，input 1000 / output 22，48 s。评审形态（`buildPrompt` 生成的 3412 字节 review 提示词，3 条事实）：回复恰为一个 review-v1 JSON（`confirmed_defect` / P1，引用 F1–F3），`validateReview` 复判 `review_gate=FAIL`，`evaluateSide` 判 `eligible=true`、`model_family=deepseek`、`material_bound=true`，input 1548 / output 489，19 s |
+| 同通道遇到额度不足（2026-12-15） | 真实 ×1 | 上游 500「当前已达到 Token Plan 用量上限 (2067)」→ 回执 `api_error`、`exit_code:4`、`upstream_status:"failed"`；未重发，密钥临时目录已自清 |
 
 ## 仍未覆盖
 
-- lightweight 模式 + `DeepSeek-Flash` 的真实调用：`--effort max` 是否在该模式下生效、回执里 `model` 的实际取值、CLI 退出码，都只有离线证据。
+- `mcode-verify.js` 在真实调用中的 `timeout`、`limit_exceeded` 与大材料表现；额度不足目前归类为 `api_error`（尚未像 `mmx-chat.js` 那样单列 `quota_error`）。
 - Linux / WSL 的真机调用路径。
 - 真实未认证机上的 `auth_error`。
 - 真实请求的 `timeout`（仅 mock 与构造覆盖）。

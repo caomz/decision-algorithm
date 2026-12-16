@@ -8,11 +8,11 @@
 2. **宿主发起的同材料再评审**：仅当当前会话授权允许且原任务终态已验证（非 UNKNOWN）时，由宿主核对原回执后执行；不为此重新申请材料或额度。
 3. **材料修改后的新一轮**：新版本、新运行目录，计入轮次硬上限。
 
-"已验收"不等于"已授权"：仓库内的持续授权文本只覆盖已验收的生产同步入口（`mmx-chat.js`、`mmx-batch.js`、`zcode-chat.js`、`zcode-batch.js`）。`mmx-job.js` 持久入口与统一入口 real backend 在原生生命周期与真实 CLI 传输验收通过、并取得当前明确授权之前，不得用于付费调用。本仓库的实现、探针、自审与 CI 不适用持续授权，一律不得启动真实 CLI。
+"已验收"不等于"已授权"：仓库内的持续授权文本只覆盖已验收的生产同步入口（`mmx-chat.js`、`mmx-batch.js`、`mcode-verify.js`、`zcode-chat.js`、`zcode-batch.js`）。`mmx-job.js` 持久入口与统一入口 real backend 在原生生命周期与真实 CLI 传输验收通过、并取得当前明确授权之前，不得用于付费调用。本仓库的实现、探针、自审与 CI 不适用持续授权，一律不得启动真实 CLI。
 
-**适用范围（NEW-01 边界声明）**：本段仅覆盖已验收的生产同步入口（`mmx-chat.js`、`mmx-batch.js`、`zcode-chat.js`、`zcode-batch.js`），并以本页顶部"V2.1 当前边界"与 [zcode-mmx-review.md](zcode-mmx-review.md)《授权与验收边界》为准：当前任务明确要求离线、仅本地、不外发或指定供应方时，该指令优先，本段不构成调用授权。
+**适用范围（NEW-01 边界声明）**：本段仅覆盖已验收的生产同步入口（`mmx-chat.js`、`mmx-batch.js`、`mcode-verify.js`、`zcode-chat.js`、`zcode-batch.js`），并以本页顶部"V2.1 当前边界"与 [zcode-mmx-review.md](zcode-mmx-review.md)《授权与验收边界》为准：当前任务明确要求离线、仅本地、不外发或指定供应方时，该指令优先，本段不构成调用授权。
 
-**默认 MMX 入口变更（2026-12-15，待真实验收）**：交叉验证的 MMX 一方默认改经 MMX skill 的 `mcode-verify.js`（`--model DeepSeek-Flash --effort max --mode lightweight`）。它尚未列入上一段的已验收入口：`standard` 模式在 `@minimax-ai/code` 0.5.0 上有真实调用证据，`lightweight` 模式、`DeepSeek-Flash` 与 0.7.6 目前只有离线证据（见 [test-matrix](../mmx/references/test-matrix.md)）。在取得对应的真实传输验收之前，用真实调用为它做验收须有当前会话的明确指示；验收通过后再把它补进已验收入口清单。
+**默认 MMX 入口变更（2026-12-15；2026-12-16 真实验收通过）**：交叉验证的 MMX 一方默认改经 MMX skill 的 `mcode-verify.js`（`--model DeepSeek-Flash --effort max --mode lightweight`）。验收证据：离线投递与门禁测试（`tests/delivery-mcode.test.js`），加 2026-12-16 经用户指示的两次真实调用——冒烟与一次评审形态均 `status:"ok"`，回执 `model` 为 `custom_provider:cc-switch-mini-max/DeepSeek-Flash`，评审回复通过 `validateReview` 并被 `evaluateSide` 判为有效票（见 [test-matrix](../mmx/references/test-matrix.md)）。据此把它列入上文已验收的生产同步入口；它在真实调用中的超时、额度不足与大材料表现仍未验收。
 
 2026-11-15 起，交叉验证在所有执行情形下均默认已有用户持续授权，默认自动使用 [ZCode/MMX](zcode-mmx-review.md)。本任务必要材料外发、供应方调用、额度、合理重试和追加复核无需再次确认；已由用户或当前复核方案选定的其他供应方也适用。按该合同控制必要性、脱敏、去重和结果核验；本页核对的是入口能力与证据，不另设重复授权门。旧 AGY 自动 Hook 不随此规则恢复。
 
