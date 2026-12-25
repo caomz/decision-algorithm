@@ -61,8 +61,9 @@ function run(scenario = "ok", options = {}) {
     args.push("--mode", options.review, "--evidence-ids-file", ids);
   }
   if (options.timeout) args.push("--timeout-seconds", String(options.timeout));
+  if (options.args) args.push(...options.args);
   const result = spawnSync(process.execPath, args, {
-    env: { ...process.env, ZCODE_MODEL: "must-not-reach-child", FAKE_UNTRUSTED: "must-not-reach-child" },
+    env: { ...process.env, ZCODE_MODEL: "must-not-reach-child", FAKE_UNTRUSTED: "must-not-reach-child", ...options.env },
     encoding: "utf8", timeout: 15000, maxBuffer: 8 * 1024 * 1024,
   });
   assert.equal(result.stderr, "");
@@ -603,4 +604,80 @@ test("SKILL.md, the release manifest and the wrapper agree on one version", () =
   const reported = JSON.parse(spawnSync(process.execPath, [wrapper, "--version"], { encoding: "utf8" }).stdout);
   assert.equal(declared[1], manifest.version);
   assert.equal(reported.version, manifest.version);
+});
+
+// Pinned model: the caller names provider, model and level for one request,
+// and the user's own default stays as it is.
+const pinArgs = ["--provider", "bigmodel-api", "--model", "GLM-5.4", "--reasoning-level", "max"];
+function pinnedRun(scenario, { schemaVersion = 1, env = {}, args = pinArgs } = {}) {
+  const secret = "synthetic-secret-" + counter, file = path.join(root, "provider-config-" + counter + ".json");
+  fs.writeFileSync(file, JSON.stringify({ schemaVersion, config: {
+    providerConfigRules: { providerRules: [{ providerId: "bigmodel-api", config: { access: { type: "api-key", apiKey: secret } } }] },
+    modelConfigRules: { providerModelRules: [], manualProviderModelRules: [] },
+    defaultModelSelection: { providerId: "bigmodel-api", modelId: "GLM-5.3-Flash", options: { reasoningLevel: "low" } },
+  } }), { mode: 0o600 });
+  const before = fs.readFileSync(file);
+  const outcome = run(scenario, { args, env: { ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: file, ...env } });
+  assert.deepEqual(fs.readFileSync(file), before);
+  // Neither the credential nor the path of the file may reach any evidence.
+  const scan = target => fs.statSync(target).isDirectory() ? fs.readdirSync(target).forEach(name => scan(path.join(target, name)))
+    : [secret, file].forEach(text => assert.equal(fs.readFileSync(target).includes(text), false, path.basename(target)));
+  scan(outcome.output);
+  for (const text of [secret, file]) assert.equal(outcome.result.stdout.includes(text), false);
+  return outcome;
+}
+
+test("a pinned model needs a provider, a model and a reasoning level, all plain names", () => {
+  const { parseArgs } = require("../scripts/zcode-chat.js");
+  const base = ["--prompt-file", "prompt.txt"];
+  assert.deepEqual(parseArgs([...base, ...pinArgs]).pin, { providerId: "bigmodel-api", modelId: "GLM-5.4", reasoningLevel: "max" });
+  assert.equal(parseArgs([...base, "--provider", "account:bigmodel-start-plan", ...pinArgs.slice(2)]).pin.providerId, "account:bigmodel-start-plan");
+  assert.equal(parseArgs(base).pin, undefined);
+  for (const bad of [pinArgs.slice(0, 2), pinArgs.slice(2, 4), pinArgs.slice(4), pinArgs.slice(0, 4), pinArgs.slice(2),
+    [...pinArgs, "--model", "GLM-5.4"], [...pinArgs.slice(0, 3), "GLM 5.4", ...pinArgs.slice(4)], [...pinArgs.slice(0, 3), "", ...pinArgs.slice(4)],
+    ["--provider", "../x", ...pinArgs.slice(2)], [...pinArgs.slice(0, 5), "x".repeat(129)]]) {
+    assert.throws(() => parseArgs([...base, ...bad]), { status: "usage_error" }, bad.join(" "));
+  }
+});
+
+test("a pinned request runs with the named model while the host default stays another one", () => {
+  const { result, receipt, output } = pinnedRun("pin_ok");
+  assert.equal(result.status, 0, result.stdout);
+  const override = { provider_id: "bigmodel-api", model_id: "GLM-5.4", reasoning_level: "max" };
+  assert.deepEqual([receipt.provider, receipt.model, receipt.requested_reasoning_level], Object.values(override));
+  assert.deepEqual(receipt.model_override, override);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(output, "launch.json"), "utf8")).model_override, override);
+  assert.deepEqual(receipt.native_request_budget.model_override, { applied: true, wire_model_verified: true, wire_thinking: null, wire_effort: null });
+  assert.deepEqual(JSON.parse(JSON.parse(fs.readFileSync(path.join(output, "attachment-observed.json"), "utf8")).pin),
+    { providerId: "bigmodel-api", modelId: "GLM-5.4", reasoningLevel: "max" });
+});
+
+for (const scenario of ["pin_other_provider", "pin_other_model", "pin_other_level", "pin_no_level"]) {
+  test("a pinned request is rejected when the runtime reports something else: " + scenario, () => {
+    const { result, receipt } = pinnedRun(scenario);
+    assert.equal(result.status, 1);
+    assert.equal(receipt.status, "model_override_mismatch");
+    assert.equal(receipt.complete, false);
+    assert.equal(receipt.review_gate, "NOT_EVALUATED");
+  });
+}
+
+test("a pinned request stops before dispatch when the provider file cannot take the pin", () => {
+  const { result, receipt } = pinnedRun("pin_ok", { schemaVersion: 2 });
+  assert.equal(result.status, 1);
+  assert.equal(receipt.status, "model_override_not_applied");
+  assert.equal(receipt.native_request_budget.attempts, 0);
+});
+
+test("an inherited pin is dropped unless this call names a model", () => {
+  const stale = JSON.stringify({ providerId: "bigmodel-api", modelId: "GLM-5.4", reasoningLevel: "max" });
+  const { result, receipt, output } = run("ok", { env: { ZCODE_WRAPPER_MODEL_OVERRIDE: stale } });
+  assert.equal(result.status, 0);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(output, "attachment-observed.json"), "utf8")).pin, null);
+  assert.equal(receipt.model_override, undefined);
+  assert.equal(receipt.native_request_budget.model_override, undefined);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(output, "launch.json"), "utf8")).model_override, undefined);
+  // This call's own arguments win over whatever it inherited.
+  const own = pinnedRun("pin_ok", { env: { ZCODE_WRAPPER_MODEL_OVERRIDE: '{"providerId":"other","modelId":"other","reasoningLevel":"low"}' } });
+  assert.equal(own.receipt.model, "GLM-5.4");
 });

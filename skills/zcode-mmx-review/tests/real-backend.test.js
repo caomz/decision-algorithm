@@ -232,42 +232,83 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     }
   });
 
-  test("selection checks only the model policy, warns on lower or absent reasoning, and prefers the explicit override", () => {
+  const effective = { provider_id: "bigmodel-api", model_id: "GLM-5.4", reasoning_level: "max" };
+  test("any readable host default is accepted because the review pins its own model", () => {
     const { checkZcodeDefaultModel } = require(runner);
-    const box = setup({});
-    const { file, selection, config } = box.provider;
-    const env = { ...box.env, ZCODE_DATA_BASE_DIR: box.bin };
-    for (const options of [{ reasoningLevel: "none" }, { reasoningLevel: "minimal" }, { reasoningLevel: "low" },
-      { reasoningLevel: "medium" }, { reasoningLevel: "high" }, { reasoningLevel: "xhigh" },
-      { reasoningLevel: undefined }, { reasoningLevel: null }, undefined]) {
-      selection.options = options;
-      fs.writeFileSync(file, JSON.stringify(config));
-      const check = checkZcodeDefaultModel(env);
-      assert.equal(check.ok, true);
-      assert.equal(check.reason, undefined);
-      assert.equal(check.detail, undefined);
-      assert.equal(check.warning, "zcode_reasoning_level_not_max");
-      assert.deepEqual(check.expected, { model_id: "GLM-5.4", reasoning_level: "max" });
-      assert.equal(check.observed.reasoning_level, options?.reasoningLevel ?? null);
-      assert.ok(check.remediation.length);
-      assert.equal(check.observed.source, "env");
+    const { env, provider } = setup({});
+    const { selection, config, save } = provider;
+    const expected = (host, override_active) => ({ name: "zcode:default_model", ok: true, mode: "pinned_override", effective,
+      host_default: { source: "env", provider_id: "bigmodel-api", ...host }, override_active });
+    for (const [modelId, options, level] of [["GLM-5.3-Flash", { reasoningLevel: "low" }, "low"], ["GLM-5.3-Flash", undefined, null],
+      ["GLM-5.4", { reasoningLevel: "low" }, "low"], ["GLM-5.4", { reasoningLevel: null }, null], ["GLM-5.4", { reasoningLevel: "max" }, "max"]]) {
+      Object.assign(selection, { modelId, options });
+      save();
+      assert.deepEqual(checkZcodeDefaultModel(env), expected({ model_id: modelId, reasoning_level: level }, !(modelId === "GLM-5.4" && level === "max")));
     }
-    selection.options = { reasoningLevel: "max" };
-    fs.writeFileSync(file, JSON.stringify(config));
-    const best = checkZcodeDefaultModel(env);
-    assert.equal(best.ok, true);
-    assert.equal(best.warning, undefined);
-    assert.equal(best.remediation, undefined);
-    const fallback = checkZcodeDefaultModel({ ZCODE_DATA_BASE_DIR: box.env.HOME });
-    assert.equal(fallback.observed.source, "default");
-    assert.equal(fallback.ok, true);
+    assert.equal(checkZcodeDefaultModel({ ZCODE_DATA_BASE_DIR: env.HOME }).host_default.source, "default");
+    // ZCode treats the default selection as optional, and so does the pin.
+    delete config.config.defaultModelSelection;
+    save();
+    assert.deepEqual(checkZcodeDefaultModel(env), expected({ provider_id: null, model_id: null, reasoning_level: null }, true));
+  });
+
+  const rule = (modelId, enabled, providerId = "bigmodel-api") => ({ modelId, config: { enabled }, providerId });
+  for (const [label, change, detail, providerId] of [
+    ["missing", ({ provider }) => { provider.providerId = "other-api"; }, "provider_missing"],
+    // The old shortcut trusted a host default that already named the model.
+    ["missing behind a stale matching default", ({ config }) => { config.config.providerConfigRules.providerRules = []; }, "provider_missing"],
+    ["hidden", ({ provider }) => { provider.config.visibility = "hidden"; }, "provider_hidden"],
+    ["disabled", ({ provider }) => { provider.enabled = false; }, "provider_disabled"],
+    ["without the model by recommended rule", ({ models }) => { models.providerModelRules.push(rule("GLM-5.4", false)); }, "model_disabled"],
+    ["without the model by manual rule", ({ models }) => { models.manualProviderModelRules.push(rule("GLM-5.4", false)); }, "model_disabled"],
+    ["a hidden built-in", ({ provider }) => { Object.assign(provider, { providerId: "account:bigmodel-start-plan", config: { visibility: "hidden" } }); },
+      "provider_hidden", "account:bigmodel-start-plan"],
+    ["named by something that is not an ID", () => {}, "provider_id_invalid", "sk-Synthetic.Not/An:Id"],
+  ]) {
+    test("an unusable review provider stops before any native call: " + label, () => {
+      const box = setup({});
+      change(box.provider);
+      box.provider.save();
+      if (providerId) box.env.ZCODE_REVIEW_PROVIDER_ID = providerId;
+      const doctor = runtimeDoctor(box);
+      assert.equal(doctor.status, 1);
+      const check = JSON.parse(doctor.stdout).checks.find(check => check.name === "zcode:default_model");
+      const child = spawnSync(process.execPath, box.args, { env: box.env, encoding: "utf8", timeout: 30000 });
+      assertPrivate(box, doctor);
+      assertPrivate(box, child);
+      assert.equal(child.status, 2);
+      const report = json(path.join(box.out, "preflight.json"));
+      assert.equal(report.reason, "zcode_target_provider_unavailable");
+      assert.equal(report.detail, detail);
+      assert.ok(report.remediation.length === 2);
+      assert.deepEqual(report.effective, { ...effective, provider_id: detail === "provider_id_invalid" ? null : providerId ?? "bigmodel-api" });
+      for (const key of ["reason", "detail", "effective", "host_default", "remediation"]) assert.deepEqual(report[key], check[key], key);
+      assert.equal(report.native_requests, 0);
+      assert.ok(!(child.stdout + child.stderr + doctor.stdout).includes("sk-Synthetic"));
+      for (const side of ["zcode", "mmx"]) assert.equal(attempts(box.bin, side).length, 0);
+    });
+  }
+
+  test("built-in, renamed and unrelated entries follow the CLI's own availability rules", () => {
+    const { checkZcodeDefaultModel } = require(runner);
+    const { env, provider } = setup({});
+    const check = id => { provider.save(); return checkZcodeDefaultModel(env, id); };
+    provider.models.providerModelRules.push(rule("GLM-5.3-Flash", false), rule("GLM-5.4", false, "other-api"), rule("glm-5.4", false));
+    assert.equal(check("bigmodel-api").ok, true, "rules for another model, provider or spelling do not apply");
+    // A built-in account provider needs no personal entry, and the CLI ignores
+    // enabled=false on one. Whether it serves the model is checked on the wire.
+    const builtin = "account:bigmodel-start-plan";
+    assert.deepEqual(check(builtin).effective, { ...effective, provider_id: builtin });
+    Object.assign(provider.provider, { providerId: builtin, enabled: false, config: {} });
+    assert.equal(check(builtin).ok, true);
+    assert.equal(check("bigmodel-api").detail, "provider_missing");
   });
 
   for (const [fault, detail] of [
-    ["mismatch"], ["secret model"], ["prefixed secret model"], ["secret provider"], ["secret reasoning"],
+    ["no schema version", "invalid_selection"], ["rules that are not a list", "invalid_selection"],
     ["missing model", "invalid_selection"], ["missing provider", "invalid_selection"], ["scalar options", "invalid_selection"],
     ["array options", "invalid_selection"], ["empty reasoning", "invalid_selection"],
-    ["missing selection", "invalid_selection"], ["nested object", "invalid_selection"], ["invalid JSON", "invalid_json"],
+    ["null selection", "invalid_selection"], ["nested object", "invalid_selection"], ["invalid JSON", "invalid_json"],
     ["duplicate key", "invalid_json"], ["bad UTF-8", "invalid_utf8"], ["oversize", "too_large"], ["unavailable", "not_found"],
     ["non-directory parent", "not_found"], ["directory", "not_regular_file"], ["empty", "empty"],
     ["permission", "permission_denied"], ["read error", "io_error"], ["short read", "changed_during_read"],
@@ -278,17 +319,14 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     }, () => {
       const box = setup({});
       const { file, config, selection, secret } = box.provider;
-      if (!detail) selection.modelId = "GLM-5.3-Flash";
-      if (fault === "secret model") selection.modelId = secret;
-      if (fault === "prefixed secret model") selection.modelId = "GLM-" + secret;
-      if (fault === "secret provider") selection.providerId = secret;
-      if (fault === "secret reasoning") selection.options.reasoningLevel = secret;
+      if (fault === "no schema version") delete config.schemaVersion;
+      if (fault === "rules that are not a list") config.config.providerConfigRules.providerRules = {};
       if (fault === "missing model") delete selection.modelId;
       if (fault === "missing provider") delete selection.providerId;
       if (fault === "scalar options") selection.options = "max";
       if (fault === "array options") selection.options = ["max"];
       if (fault === "empty reasoning") selection.options.reasoningLevel = " ";
-      if (fault === "missing selection") delete config.config.defaultModelSelection;
+      if (fault === "null selection") config.config.defaultModelSelection = null;
       if (fault === "nested object") selection.options.reasoningLevel = { apiKey: secret };
       let bytes = JSON.stringify(config);
       if (fault === "invalid JSON") bytes = '{"bad":' + secret + '!';
@@ -331,24 +369,15 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
       const report = JSON.parse(child.stdout);
       assert.deepEqual(report, json(path.join(box.out, "preflight.json")));
       assert.equal(report.status, "preflight_failed");
-      assert.equal(report.reason, !detail ? "zcode_default_model_mismatch" : "zcode_model_selection_unreadable");
+      assert.equal(report.reason, "zcode_model_selection_unreadable");
       assert.equal(JSON.parse(doctor.stdout).reason, report.reason);
       assert.equal(report.detail, detail);
-      assert.deepEqual(report.expected, { model_id: "GLM-5.4", reasoning_level: "max" });
+      assert.deepEqual(report.effective, effective);
       assert.ok(Array.isArray(report.remediation) && report.remediation.length);
-      for (const key of ["reason", "detail", "observed", "expected", "remediation"]) assert.deepEqual(report[key], check[key]);
-      assert.equal(child.stderr, "error: ZCode preflight failed: " + report.reason +
-        (detail ? " (" + detail + ")" : "") + ". No model request dispatched.\n");
-      if (fault.endsWith("secret model")) assert.equal(report.observed.model_id, "unlisted");
-      if (fault === "secret provider") assert.equal(report.observed.provider_id, "unlisted");
-      if (fault === "secret reasoning") assert.equal(report.observed.reasoning_level, "unlisted");
+      for (const key of ["reason", "detail", "host_default", "effective", "remediation"]) assert.deepEqual(report[key], check[key]);
+      assert.equal(child.stderr, "error: ZCode preflight failed: " + report.reason + " (" + detail + "). No model request dispatched.\n");
       // An unreadable selection was never observed, so nothing is reported for it.
-      if (detail) {
-        assert.deepEqual([report.observed.provider_id, report.observed.model_id, report.observed.reasoning_level],
-          [null, null, null]);
-      }
-      assert.equal(report.observed.source, "env");
-      if (fault === "mismatch") assert.equal(report.observed.model_id, "GLM-5.3-Flash");
+      assert.deepEqual(report.host_default, { source: "env", provider_id: null, model_id: null, reasoning_level: null });
       assert.equal(report.native_requests, 0);
       assert.equal(fs.existsSync(flag), false);
       for (const side of ["zcode", "mmx"]) assert.equal(attempts(box.bin, side).length, 0);
@@ -363,9 +392,9 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     assert.equal(child.status, 0);
     checkRound(run, 0, "PASS", "COMPLETED");
     assertArtifacts(run.out);
-    const { checked_at, ...observed } = json(path.join(run.out, "zcode-model-selection.json"));
+    const { checked_at, ...selected } = json(path.join(run.out, "zcode-model-selection.json"));
     assert.ok(Number.isFinite(Date.parse(checked_at)));
-    assert.deepEqual(observed, { source: "env", provider_id: "bigmodel-api", model_id: "GLM-5.4", reasoning_level: "max" });
+    assert.deepEqual(selected, { mode: "pinned_override", effective, host_default: { source: "env", ...effective }, override_active: false });
     for (const name of ["zcode-model-selection.json", "zcode-artifacts/progress.json"]) {
       const file = path.join(run.out, name);
       const original = fs.readFileSync(file);
@@ -379,25 +408,79 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     assert.equal(JSON.parse(verify(run).stdout).integrity, "corrupt");
   });
 
-  test("unlisted provider and reasoning stay masked in a successful selection record", () => {
+  test("a round keeps its model when the host switched to another one, and leaves the host file alone", () => {
     const box = setup({});
-    const { file, config, selection, secret } = box.provider;
-    selection.providerId = selection.options.reasoningLevel = secret;
-    fs.writeFileSync(file, JSON.stringify(config));
+    Object.assign(box.provider.selection, { modelId: "GLM-5.3-Flash", options: { reasoningLevel: "low" } });
+    box.provider.save();
+    const state = () => { const s = fs.statSync(box.provider.file, { bigint: true });
+      return [fs.readFileSync(box.provider.file, "utf8"), s.mtimeNs, s.ctimeNs, s.ino, s.mode, fs.readdirSync(path.dirname(box.provider.file)).sort().join()]; };
+    const before = state();
+    const child = spawnSync(process.execPath, box.args, { env: box.env, encoding: "utf8", timeout: 30000 });
+    assert.equal(child.status, 0, child.stdout + child.stderr);
+    const result = checkRound(box, 0, "PASS", "COMPLETED");
+    assert.deepEqual([result.providers.zcode.model, result.providers.mmx.model], ["GLM-5.4", "MiniMax-M4"]);
+    assert.deepEqual(state(), before);
+    const pin = ["--provider", "bigmodel-api", "--model", "GLM-5.4", "--reasoning-level", "max"];
+    for (const [name, pick] of [["request.json", r => r.argv.zcode], ["zcode-execution.json", r => r.argv], ["zcode-observed-input.json", r => r.argv]]) {
+      const argv = pick(json(path.join(box.out, name)));
+      assert.deepEqual(argv.slice(argv.indexOf("--provider"), argv.indexOf("--provider") + 6), pin, name);
+    }
+    assert.equal(json(path.join(box.out, "request.json")).argv.mmx.includes("--provider"), false);
+    const receipt = json(path.join(box.out, "zcode-stdout.json"));
+    assert.deepEqual(receipt.model_override, effective);
+    assert.equal(receipt.native_request_budget.model_override.wire_model_verified, true);
+    const selected = json(path.join(box.out, "zcode-model-selection.json"));
+    assert.deepEqual(selected.host_default, { source: "env", provider_id: "bigmodel-api", model_id: "GLM-5.3-Flash", reasoning_level: "low" });
+    assert.equal(selected.override_active, true);
+    // Neither the credential nor any path of the provider file, its lock or its
+    // temporary files may appear anywhere this round could have written.
+    assertPrivate(box, child);
+    const root = path.dirname(box.bin), store = path.basename(box.provider.file);
+    (function walk(dir) {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const file = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(file);
+        else if (entry.isFile() && file !== box.provider.file) {
+          const bytes = fs.readFileSync(file);
+          for (const text of [box.provider.secret, store]) assert.equal(bytes.includes(text), false, entry.name);
+        }
+      }
+    })(root);
+  });
+
+  test("the judge rejects a receipt that differs from the pinned invocation", () => {
+    const { run } = runCase({}, 0, "PASS", "COMPLETED");
+    const file = name => path.join(run.out, name);
+    const packet = buildRunPacket(fs.readFileSync(file("packet.json"))), request = json(file("request.json")), receipt = json(file("zcode-stdout.json"));
+    const judge = patch => evaluateSide("zcode", { execution: json(file("zcode-execution.json")), stdoutBytes: Buffer.from(JSON.stringify({ ...receipt, ...patch })),
+      observed: json(file("zcode-observed-input.json")), expected: { ...packet, promptBytes: Buffer.from(packet.prompt), backend: "real",
+        argv: request.argv.zcode, nativeEntry: request.native_entries.zcode, requiredModel: request.model_policy.zcode } });
+    assert.equal(judge({}).eligible, true);
+    for (const patch of [{ provider: "account:other-plan" }, { requested_reasoning_level: "low" }, { requested_reasoning_level: null }]) {
+      assert.deepEqual([judge(patch).eligible, judge(patch).reason], [false, "receipt:model_override_mismatch"], JSON.stringify(patch));
+    }
+    assert.equal(judge({ model: "GLM-5.3-Flash" }).reason, "receipt:model_policy_mismatch");
+    const { model_override, ...budget } = receipt.native_request_budget;
+    assert.equal(model_override.applied, true);
+    for (const value of [undefined, { ...model_override, wire_model_verified: false }]) {
+      assert.equal(judge({ native_request_budget: { ...budget, model_override: value } }).reason, "receipt:native_request_budget");
+    }
+  });
+
+  test("unlisted host values stay masked and do not stop the round", () => {
+    const box = setup({});
+    const { selection, secret, save } = box.provider;
+    selection.providerId = selection.modelId = selection.options.reasoningLevel = secret;
+    save();
     const doctor = runtimeDoctor(box);
     assert.equal(doctor.status, 0);
-    const check = JSON.parse(doctor.stdout).checks.find(c => c.name === "zcode:default_model");
-    assert.equal(check.ok, true);
-    assert.equal(check.warning, "zcode_reasoning_level_not_max");
-    assert.ok(check.remediation.length);
-    assert.deepEqual(check.observed, { source: "env", provider_id: "unlisted", model_id: "GLM-5.4", reasoning_level: "unlisted" });
+    const masked = { source: "env", provider_id: "unlisted", model_id: "unlisted", reasoning_level: "unlisted" };
+    assert.deepEqual(JSON.parse(doctor.stdout).checks.find(c => c.name === "zcode:default_model").host_default, masked);
     const child = spawnSync(process.execPath, box.args, { env: box.env, encoding: "utf8", timeout: 30000 });
     assertPrivate(box, doctor);
     assertPrivate(box, child);
-    const { checked_at, ...observed } = json(path.join(box.out, "zcode-model-selection.json"));
-    assert.ok(Number.isFinite(Date.parse(checked_at)));
-    assert.deepEqual(observed, check.observed);
     assert.equal(child.status, 0);
+    assert.deepEqual(json(path.join(box.out, "zcode-model-selection.json")).host_default, masked);
   });
 
   for (const [reason, first] of [
@@ -405,7 +488,7 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     ["review_schema_mismatch", "review_schema_byte_equal"],
     ["zcode_release_version_mismatch", "zcode_release_version_matches_wrapper"],
     ["zcode_install_mismatch", "zcode_check_install"],
-    ["zcode_default_model_mismatch", "zcode:default_model"],
+    ["zcode_target_provider_unavailable", "zcode:default_model"],
     ["zcode_model_selection_unreadable", "zcode:default_model"],
     ["cli_missing", "runtime:zcode"],
     ["invalid_runtime_selection", "runtime"],
@@ -424,9 +507,9 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
         case "review_schema_mismatch": fs.appendFileSync(path.join(skills, "mmx/references/review-v1.schema.json"), "\n"); break;
         case "zcode_release_version_mismatch": fs.writeFileSync(marker, JSON.stringify({ ...json(marker), version: "9.9.9" })); break;
         case "zcode_install_mismatch": fs.appendFileSync(path.join(skills, "zcode/SKILL.md"), "changed"); break;
-        case "zcode_default_model_mismatch":
-          box.provider.selection.modelId = "GLM-5.3";
-          fs.writeFileSync(box.provider.file, JSON.stringify(box.provider.config));
+        case "zcode_target_provider_unavailable":
+          box.provider.provider.enabled = false;
+          box.provider.save();
           break;
         case "zcode_model_selection_unreadable": fs.writeFileSync(box.provider.file, "{"); break;
         case "cli_missing": box.env.PATH = ""; break;
@@ -577,9 +660,8 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     assert.equal(report.status, "ok");
     assert.deepEqual(report.profiles, { default: 500, video: 900 });
     assert.deepEqual(report.checks.find(c => c.name === "zcode:default_model"), {
-      name: "zcode:default_model", ok: true,
-      expected: { model_id: "GLM-5.4", reasoning_level: "max" },
-      observed: { source: "env", provider_id: "bigmodel-api", model_id: "GLM-5.4", reasoning_level: "max" },
+      name: "zcode:default_model", ok: true, mode: "pinned_override", effective,
+      host_default: { source: "env", ...effective }, override_active: false,
     });
     assert.ok(!(checked.stdout + checked.stderr).includes(box.provider.secret));
     assert.equal(report.mode, "runtime_preflight");
@@ -601,12 +683,18 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     for (const side of ["zcode", "mmx"]) {
       assert.equal(result.providers[side].model, models[side]);
       const alternate = models[side] + "-offline-substitute";
-      const { result: wrong } = runCase({ [side + "Model"]: alternate }, 2, "NOT_EVALUATED", "NOT_EVALUATED");
+      const { run, result: wrong } = runCase({ [side + "Model"]: alternate }, 2, "NOT_EVALUATED", "NOT_EVALUATED");
       const provider = wrong.providers[side];
       assert.equal(provider.eligible, false);
-      assert.equal(provider.model, alternate);
-      assert.equal(provider.material_bound, true);
-      assert.equal(provider.reason, "receipt:model_policy_mismatch");
+      if (side === "zcode") {
+        // The wrapper knows the pinned model and already refuses the answer.
+        assert.equal(provider.diagnostic.receipt_status, "model_override_mismatch");
+        assert.equal(json(path.join(run.out, "zcode-stdout.json")).model, alternate);
+      } else {
+        assert.equal(provider.model, alternate);
+        assert.equal(provider.material_bound, true);
+        assert.equal(provider.reason, "receipt:model_policy_mismatch");
+      }
       assert.equal(provider.gate, null);
       assert.equal(wrong.independent, false);
       assert.equal(wrong.providers[side === "zcode" ? "mmx" : "zcode"].eligible, true);

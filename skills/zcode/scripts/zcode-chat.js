@@ -7,6 +7,7 @@ const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 const { buildPrompt, validateReview, validateIds, strictJson } = require("./review.js");
+const { modelPin } = require("./request-budget.js");
 
 const VERSION = "1.7.0";
 const SUPPORTED_CLI = "0.17.1";
@@ -446,7 +447,8 @@ function resolveMode(env = process.env, platform = process.platform) {
 
 function parseArgs(argv) {
   const args = { mode: "chat", timeout: DEFAULT_TIMEOUT_SECONDS, maxOutputTokens: 524288 };
-  const names = { "--prompt-file": "prompt", "--mode": "mode", "--evidence-ids-file": "ids", "--cli-path": "cli", "--output-dir": "output", "--timeout-seconds": "timeout", "--observed-input-file": "observed", "--max-output-tokens": "maxOutputTokens" };
+  const names = { "--prompt-file": "prompt", "--mode": "mode", "--evidence-ids-file": "ids", "--cli-path": "cli", "--output-dir": "output", "--timeout-seconds": "timeout", "--observed-input-file": "observed", "--max-output-tokens": "maxOutputTokens",
+    "--provider": "provider", "--model": "model", "--reasoning-level": "reasoning" };
   const seen = new Set();
   for (let i = 0; i < argv.length; i++) {
     const key = names[argv[i]];
@@ -458,7 +460,13 @@ function parseArgs(argv) {
   args.maxOutputTokens = Number(args.maxOutputTokens);
   if (!args.prompt || !["chat", "review", "challenge"].includes(args.mode) || !(args.timeout > 0 && args.timeout <= 21600) ||
       (args.mode !== "chat" && !args.ids) || (args.mode === "chat" && args.ids)) fail("usage_error");
-  return args;
+  // All three or none: the CLI answers an incomplete selection by silently
+  // choosing another model, so nothing is filled in here.
+  const { provider, model, reasoning, ...rest } = args;
+  if ([provider, model, reasoning].every(value => value === undefined)) return rest;
+  const pin = modelPin({ providerId: provider, modelId: model, reasoningLevel: reasoning });
+  if (!pin) fail("usage_error");
+  return { ...rest, pin };
 }
 
 function acquireReleaseLease() {
@@ -470,7 +478,7 @@ function acquireReleaseLease() {
 
 async function main(argv, deps = {}) {
   if (argv.length === 1 && argv[0] === "--version") return { status: "version", version: VERSION };
-  if (!argv.length || (argv.length === 1 && argv[0] === "--help")) return { status: "usage", usage: `node zcode-chat.js --prompt-file FILE [--mode chat|review|challenge --evidence-ids-file FILE] [--output-dir NEW_DIR] [--timeout-seconds ${DEFAULT_TIMEOUT_SECONDS}] [--max-output-tokens N] [--cli-path EXECUTABLE]` };
+  if (!argv.length || (argv.length === 1 && argv[0] === "--help")) return { status: "usage", usage: `node zcode-chat.js --prompt-file FILE [--mode chat|review|challenge --evidence-ids-file FILE] [--output-dir NEW_DIR] [--timeout-seconds ${DEFAULT_TIMEOUT_SECONDS}] [--max-output-tokens N] [--provider ID --model ID --reasoning-level LEVEL] [--cli-path EXECUTABLE]` };
   const receipt = { status: "input_error", cli_invoked: false, exit_code: null, signal: null, complete: false, model: null, stop_reason: null, truncated: null, usage: null, review_gate: "NOT_EVALUATED" };
   // Private receipt only: relative observations, not provider time or release gates.
   // null means the phase was never observed; equal timestamps can round together.
@@ -501,6 +509,8 @@ async function main(argv, deps = {}) {
     try { checkInstall(); } catch { fail("install_mismatch"); }
     const args = parseArgs(argv);
     receipt.timeout_seconds = args.timeout;
+    const { pin } = args;
+    if (pin) receipt.model_override = { provider_id: pin.providerId, model_id: pin.modelId, reasoning_level: pin.reasoningLevel };
     const sealed = await readSealedJobInputs(args);
     const rawMaterial = sealed ? sealed.materialBuffer : fs.readFileSync(args.prompt);
     const material = sealed ? sealed.material : decodeInputBytes(rawMaterial);
@@ -522,7 +532,7 @@ async function main(argv, deps = {}) {
     const cli = findCli(args.cli);
     const launch = resolveLaunch(cli);
     const budget = require("./request-budget.js");
-    budgetPolicy = { ...budget.prepare(launch), max_output_tokens: args.maxOutputTokens };
+    budgetPolicy = { ...budget.prepare(launch), max_output_tokens: args.maxOutputTokens, ...(pin ? { model_override: true } : {}) };
     const mode = (deps.resolveMode || resolveMode)();
     mark("version_probe_started");
     try { receipt.version_probe = probeVersion(launch); }
@@ -557,7 +567,7 @@ async function main(argv, deps = {}) {
       wrapper_version: VERSION, cli_version: receipt.cli_version, scratch_home: home,
       launcher: cli, entry: launch.entry, entry_sha256: hashFile(launch.entry),
       runtime: launch.command, mode, denied_tools: DENIED_TOOLS,
-      timeout_seconds: args.timeout, shared_auth_data: true,
+      timeout_seconds: args.timeout, shared_auth_data: true, model_override: receipt.model_override,
       material_bytes: materialBytes, material_sha256: materialSha256,
       rendered_prompt_bytes: renderedPromptBytes.length,
       rendered_prompt_sha256: renderedPromptSha256,
@@ -595,6 +605,9 @@ async function main(argv, deps = {}) {
     if (cancellationRequested()) fail("cancelled");
     const childEnv = { ...isolatedEnv(home), ZCODE_WRAPPER_ENTRY_SHA256: budgetPolicy.entry_sha256,
       ZCODE_WRAPPER_BUDGET_DIR: budgetDir, ZCODE_WRAPPER_OUTPUT_LIMIT: String(args.maxOutputTokens) };
+    // Only this call's own arguments decide the model, never an inherited pin.
+    delete childEnv.ZCODE_WRAPPER_MODEL_OVERRIDE;
+    if (pin) childEnv.ZCODE_WRAPPER_MODEL_OVERRIDE = JSON.stringify(pin);
     mark("child_spawn_requested");
     child = spawn(launch.command, cliArgs, { cwd: work, env: childEnv, shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
     receipt.cli_invoked = Boolean(child.pid);
@@ -652,6 +665,8 @@ async function main(argv, deps = {}) {
     Object.assign(receipt, parser.finish());
     const observedBudget = budget.observation(budgetDir, budgetPolicy, parser.requests);
     if (!observedBudget.verified || observedBudget.attempts !== 1 || observedBudget.blocked || !observedBudget.output_limit_verified) fail("request_budget_unverified");
+    if (pin && (receipt.provider !== pin.providerId || receipt.model !== pin.modelId ||
+        receipt.requested_reasoning_level !== pin.reasoningLevel || !observedBudget.model_override.wire_model_verified)) fail("model_override_mismatch");
     if (receipt.cleanup_confirmed === false) fail("cleanup_error");
     if (!receipt.complete) fail("incomplete");
     if (args.mode !== "chat") {

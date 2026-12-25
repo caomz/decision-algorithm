@@ -84,13 +84,13 @@ function setup(action = "pass", maxShards = 2, input = raw) {
   const preloads = [path.join(nativeDir, "offline-keychain.cjs"), require.resolve("../../mmx/tests/fixtures/native-budget-fixture.cjs")];
   const env = cleanEnv({ PATH: bin, HOME: home, USERPROFILE: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
     LANG: "C", NODE_OPTIONS: preloads.map(file => "--require=" + JSON.stringify(file)).join(" ") });
-  require("./fixtures/native/provider-config.cjs").providerFixture(home);
+  const provider = require("./fixtures/native/provider-config.cjs").providerFixture(home);
   env.ZCODE_DATA_BASE_DIR = home;
   const packet = path.join(root, "input.json"), out = path.join(root, "审核 归档");
   fs.writeFileSync(packet, input);
   const args = [runner, "run", "--backend", "real", "--material-kind", "video", "--packet", packet, "--out", out,
     "--timeout-seconds", "20", "--timeout-reason", "Bounded local fixture", "--max-shards", String(maxShards)];
-  return { root, bin, out, env, args };
+  return { root, bin, out, env, args, provider };
 }
 function run(box) {
   return spawnSync(process.execPath, box.args, { env: box.env, encoding: "utf8", timeout: 60000 });
@@ -223,7 +223,7 @@ describe("shard orchestration with isolated native CLI fixtures", {
       assert.equal(request.argv.mmx[request.argv.mmx.indexOf("--wrap-timeout") + 1], "930");
       const files = json(path.join(root, "record-manifest.json")).files;
       assert.ok(files["zcode-model-selection.json"] && files["zcode-artifacts/receipt.json"]);
-      assert.equal(json(path.join(root, "zcode-model-selection.json")).source, "default");
+      assert.equal(json(path.join(root, "zcode-model-selection.json")).host_default.source, "default");
       assert.equal(json(path.join(root, "zcode-stdout.json")).artifacts_dir, path.join(root, "zcode-artifacts"));
     }
     fs.appendFileSync(path.join(box.out, "parts/S-0002/run/zcode-artifacts/stderr.log"), "change");
@@ -248,6 +248,30 @@ describe("shard orchestration with isolated native CLI fixtures", {
       assert.ok(verified.problems.some(p => p.includes("material_kind")));
     }
     count(box, ["S-0001", "S-0002"]);
+  });
+
+  test("every shard and every shard of a retried round pin the same model", () => {
+    const box = setup();
+    Object.assign(box.provider.selection, { modelId: "GLM-5.3-Flash", options: { reasoningLevel: "low" } });
+    box.provider.save();
+    const host = fs.readFileSync(box.provider.file);
+    const first = box.out;
+    result(box, 0);
+    box.out = first + "-retry";
+    box.args[box.args.indexOf("--out") + 1] = box.out;
+    box.args.push("--retry-from", first, "--retry-reason", "local fixture");
+    assert.ok(result(box, 0).operation.retry);
+    for (const out of [first, box.out]) {
+      assert.equal(json(path.join(out, "zcode-model-selection.json")).override_active, true);
+      for (const id of ["S-0001", "S-0002"]) {
+        const shard = path.join(out, "parts", id, "run"), { zcode } = json(path.join(shard, "request.json")).argv;
+        assert.deepEqual(zcode.slice(-6), ["--provider", "bigmodel-api", "--model", "GLM-5.4", "--reasoning-level", "max"]);
+        const receipt = json(path.join(shard, "zcode-stdout.json"));
+        assert.deepEqual([receipt.provider, receipt.model, receipt.requested_reasoning_level], ["bigmodel-api", "GLM-5.4", "max"]);
+      }
+    }
+    count(box, ["S-0001", "S-0002", "S-0001", "S-0002"]);
+    assert.deepEqual(fs.readFileSync(box.provider.file), host);
   });
 
   test("all children replay, preserve proofs and never resubmit an existing directory", () => {

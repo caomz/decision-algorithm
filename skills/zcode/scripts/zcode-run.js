@@ -290,11 +290,13 @@ async function worker(job) {
   const out = fs.openSync(path.join(job, "stdout.json"), "wx", 0o600);
   const err = fs.openSync(path.join(job, "stderr.log"), "wx", 0o600);
   let child;
+  const env = { ...process.env, ZCODE_CANCEL_REQUEST_FILE: cancelMarker,
+    ZCODE_JOB_SEALED_INPUT_V1: "1", ZCODE_JOB_REQUEST_SHA256: requestSha256 };
+  // A pinned model comes from the recorded arguments, never from the environment.
+  delete env.ZCODE_WRAPPER_MODEL_OVERRIDE;
   try {
     child = spawn(process.execPath, [request.wrapper, ...request.args], {
-      cwd: job, detached: process.platform !== "win32", shell: false, windowsHide: true,
-      env: { ...process.env, ZCODE_CANCEL_REQUEST_FILE: cancelMarker,
-        ZCODE_JOB_SEALED_INPUT_V1: "1", ZCODE_JOB_REQUEST_SHA256: requestSha256 },
+      cwd: job, detached: process.platform !== "win32", shell: false, windowsHide: true, env,
       stdio: ["pipe", out, err],
     });
   } finally { fs.closeSync(out); fs.closeSync(err); }

@@ -2,7 +2,17 @@
 
 ## 当前契约
 
-以本机 `zcode --version`、`zcode doctor --json`、解析器和实际运行事件为准。当前适配 `0.17.1`，不向 CLI 传入不支持的 `--model`、`--max-tokens`、`--allowed-tools`、`--settings`、`--max-turns` 或 stdin prompt。
+以本机 `zcode --version`、`zcode doctor --json`、解析器和实际运行事件为准。当前适配 `0.17.1`，不向 CLI 传入不支持的 `--model`、`--max-tokens`、`--allowed-tools`、`--settings`、`--max-turns` 或 stdin prompt。包装器自己的 `--provider`、`--model`、`--reasoning-level` 不会传给 CLI，见“固定模型”。
+
+### 固定模型
+
+CLI 只从 provider 配置文件取默认选择。选择不可用时它不报错，而是换成第一个可见 provider 的第一个模型。固定模型据此实现，依据是 `zcode.cjs` 0.17.1（入口 SHA256 已锁定）：
+
+- **读取**：CLI 只经 `fs/promises.readFile` 读该文件，之后每秒轮询一次。预载脚本在内存中替换 `defaultModelSelection`，按 CLI 自己的键序返回，磁盘文件不变，也不产生副本。
+- **写保护**：CLI 发现键序或结构与自己的编码不同，就会加锁重写文件。固定期间拒绝写入该文件及 `<文件>.lock`、`.<文件>.*.tmp`、`<文件>.*.bak`，回执为 `config_write_blocked`，后续请求一并拒绝。常规配置不会触发，手工改过的配置在 ZCode 里保存一次即可。
+- **发出前**：模型请求的正文须带固定的模型 ID。覆写从未生效报 `model_override_not_applied`，模型缺失或不同报 `model_override_mismatch`，都是零请求。项目令牌交换不含模型，不受此限。
+- **完成后**：运行事件里的 provider、模型和 `requestedLevel` 须与固定值一致，否则报 `model_override_mismatch`。
+- **推理档位**：`max` 在正文中对应哪些字段由 provider 规则决定，没有固定写法，所以只记录实际值（`wire_thinking`、`wire_effort`），不据此拦截。
 
 官方参考：[CLI 参数](https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/02-cli-reference.md)、[运行配置](https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/03-config.md)、[自动化](https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/13-automation.md)。升级后需复核解析器、事件契约、工具清单及禁用配置。版本相同不证明两个构建相同；每轮 `launch.json` 保存实际入口 SHA256。
 

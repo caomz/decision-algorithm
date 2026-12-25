@@ -44,6 +44,7 @@ function fakeWrapper(dir, count) {
     ' fs.appendFileSync(' + JSON.stringify(count) + ',"call;");',
     ' const args=process.argv.slice(2),out=args[args.indexOf("--output-dir")+1];',
     ' fs.mkdirSync(out,{recursive:true});',
+    ' fs.writeFileSync(path.join(out,"env-keys.json"),JSON.stringify(Object.keys(process.env)));',
     ' const receipt={status:"ok",complete:true,truncated:false,model:"FAKE-GLM",',
     '   model_identity_source:"runtime.model_request",job_request_sha256:req.request_sha256,',
     '   job_input_sha256:Object.fromEntries(req.inputs.map(i=>[i.name,i.sha256]))};',
@@ -220,4 +221,29 @@ test("abnormal native wrapper exit without receipt stays unknown on all operatin
   assert.equal(supervisor.verify(c.job).integrity, "incomplete");
   assert.equal(supervisor.status(c.job).status, "unknown");
   assert.equal(fs.existsSync(path.join(c.job, "worker.lock")), true);
+});
+
+test("a durable worker never hands an inherited model pin to the wrapper", async () => {
+  const c = fresh("stale-pin");
+  const previous = process.env.ZCODE_WRAPPER_MODEL_OVERRIDE;
+  try {
+    process.env.ZCODE_WRAPPER_MODEL_OVERRIDE = '{"providerId":"stale","modelId":"stale","reasoningLevel":"low"}';
+    supervisor.start(c.job, ["--prompt-file", c.prompt], { wrapperPath: fakeWrapper(c.dir, c.count) });
+  } finally {
+    if (previous === undefined) delete process.env.ZCODE_WRAPPER_MODEL_OVERRIDE;
+    else process.env.ZCODE_WRAPPER_MODEL_OVERRIDE = previous;
+  }
+  await until(() => fs.existsSync(path.join(c.job, "execution.json")));
+  const keys = JSON.parse(fs.readFileSync(path.join(c.job, "run", "env-keys.json"), "utf8"));
+  assert.ok(keys.includes("ZCODE_JOB_SEALED_INPUT_V1"));
+  assert.equal(keys.includes("ZCODE_WRAPPER_MODEL_OVERRIDE"), false);
+});
+
+test("a durable job forwards a pinned model through its request record", () => {
+  const c = fresh("pinned-job");
+  const pin = ["--provider", "bigmodel-api", "--model", "GLM-5.4", "--reasoning-level", "max"];
+  supervisor.start(c.job, ["--prompt-file", c.prompt, ...pin], { wrapperPath: fakeWrapper(c.dir, c.count), spawnWorker: mockedWorker });
+  const { args } = JSON.parse(fs.readFileSync(path.join(c.job, "request.json"), "utf8"));
+  assert.deepEqual(args.slice(2, 8), pin);
+  assert.throws(() => supervisor.start(fresh("half-pin").job, ["--prompt-file", c.prompt, ...pin.slice(0, 4)], { spawnWorker: mockedWorker }));
 });

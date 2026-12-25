@@ -53,6 +53,13 @@ const ENTRY_COMPAT = Object.freeze({
 // Only the unified real review uses this deployment's exact-pair contract.
 // Standalone wrappers and fixture adjudication retain their original behavior.
 const REAL_MODEL_POLICY = Object.freeze({ zcode: "GLM-5.4", mmx: "MiniMax-M4" });
+// ZCode has no model flag of its own, so the wrapper pins this selection for
+// one request. The host's default stays whatever the user works with.
+const ZCODE_PIN = Object.freeze({ model_id: REAL_MODEL_POLICY.zcode, reasoning_level: "max" });
+function reviewProviderId(env = process.env) {
+  const id = env.ZCODE_REVIEW_PROVIDER_ID || "bigmodel-api";
+  return id.length <= 64 && /^(?:account:)?[a-z0-9]+(?:-[a-z0-9]+){0,7}$/.test(id) ? id : null;
+}
 function matchesRealModelPolicy(policy) {
   return policy !== null && typeof policy === "object" && !Array.isArray(policy) &&
     Object.keys(policy).length === 2 && Object.entries(REAL_MODEL_POLICY)
@@ -116,7 +123,23 @@ class SelectionError extends Error {
   constructor(detail) { super(detail); this.detail = detail; }
 }
 
-function readModelSelection(env) {
+// Why the CLI could not serve the pinned model from this provider, by its own
+// rules (zcode-runtime 0.17.1), or null. It would not fail: it would silently
+// send the request to another model. What this file cannot show, such as the
+// built-in catalogue or the levels a model offers, is checked on the wire.
+function targetProblem({ providerConfigRules, modelConfigRules }, id) {
+  const builtin = id.startsWith("account:");
+  const rule = providerConfigRules.providerRules.find(item => item?.providerId === id);
+  if (!rule) return builtin ? null : "provider_missing";
+  if (rule.config?.visibility === "hidden") return "provider_hidden";
+  // The CLI ignores enabled=false on a built-in account provider.
+  if (!builtin && rule.enabled === false) return "provider_disabled";
+  const disabled = item => item?.providerId === id && item.modelId === ZCODE_PIN.model_id && item.config?.enabled === false;
+  return ["providerModelRules", "manualProviderModelRules"].some(key =>
+    Array.isArray(modelConfigRules?.[key]) && modelConfigRules[key].some(disabled)) ? "model_disabled" : null;
+}
+
+function readModelSelection(env, providerId) {
   let fd;
   try { fd = fs.openSync(providerConfigPath(env), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); }
   catch (error) {
@@ -135,39 +158,45 @@ function readModelSelection(env) {
       offset += count;
     }
     if (fs.fstatSync(fd).size !== stat.size) throw new SelectionError("changed_during_read");
-    let text, selection;
+    let text, file;
     try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
     catch { throw new SelectionError("invalid_utf8"); }
-    try { selection = strictJson(text)?.config?.defaultModelSelection; }
+    try { file = strictJson(text); }
     catch { throw new SelectionError("invalid_json"); }
+    if (file?.schemaVersion !== 1 || !Array.isArray(file.config?.providerConfigRules?.providerRules)) throw new SelectionError("invalid_selection");
+    const problem = targetProblem(file.config, providerId), selection = file.config.defaultModelSelection;
+    // The CLI treats the default selection as optional. A malformed one is not.
+    if (selection === undefined) return { problem, provider_id: null, model_id: null, reasoning_level: null };
     const field = value => {
       if (typeof value !== "string" || !value.trim() || /[\x00-\x1f\x7f]/.test(value)) throw new SelectionError("invalid_selection");
       return value;
     };
-    // A missing reasoning level only warns; a present but malformed one is unreadable.
     const options = selection?.options;
     if (options !== undefined && (!options || typeof options !== "object" || Array.isArray(options))) {
       throw new SelectionError("invalid_selection");
     }
-    return { provider_id: field(selection?.providerId), model_id: field(selection?.modelId),
+    return { problem, provider_id: field(selection?.providerId), model_id: field(selection?.modelId),
       reasoning_level: options?.reasoningLevel == null ? null : field(options.reasoningLevel) };
   } finally { fs.closeSync(fd); }
 }
 
 function selectionRemediation(category) {
   const step = {
-    zcode_default_model_mismatch: "Set the default ZCode model to GLM-5.4.",
-    zcode_reasoning_level_not_max: "Set the ZCode reasoning level to max.",
+    provider_id_invalid: "Set ZCODE_REVIEW_PROVIDER_ID to a provider ID such as bigmodel-api, or unset it.",
+    provider_missing: "Add the review provider in ZCode, or name another one in ZCODE_REVIEW_PROVIDER_ID.",
+    provider_hidden: "Make the review provider visible in ZCode.",
+    provider_disabled: "Enable the review provider in ZCode.",
+    model_disabled: "Enable GLM-5.4 for the review provider in ZCode.",
     not_found: "Check ZCODE_PERSONAL_PROVIDER_CONFIG_FILE or ZCODE_DATA_BASE_DIR and configure ZCode.",
     permission_denied: "Check read access for the account running ZCode.",
     io_error: "Check storage availability and retry after the file is stable.",
     changed_during_read: "Wait for the configuration update to finish.",
     not_regular_file: "Point ZCODE_PERSONAL_PROVIDER_CONFIG_FILE at a regular file.",
-  }[category] ?? "Restore a nonempty UTF-8 JSON configuration up to 1 MiB with a valid defaultModelSelection.";
+  }[category] ?? "Restore a nonempty UTF-8 JSON configuration up to 1 MiB that ZCode itself accepts.";
   return [step, "Recheck with review-run.js doctor --runtime --json."];
 }
 
-// Judge on the raw values, then record only allowlisted shapes. Anything else,
+// The host default is recorded for reference only, in allowlisted shapes. Anything else,
 // including a credential pasted into the wrong field, is recorded as "unlisted".
 const OBSERVED_SELECTION = Object.freeze({
   provider_id: value => value.length <= 32 && /^[a-z]+(?:-[a-z]+){0,3}$/.test(value),
@@ -175,34 +204,32 @@ const OBSERVED_SELECTION = Object.freeze({
   reasoning_level: value => ["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(value),
 });
 
-function checkZcodeDefaultModel(env) {
-  const expected = { model_id: REAL_MODEL_POLICY.zcode, reasoning_level: "max" };
-  const observed = { source: env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ? "env" : "default",
+function checkZcodeDefaultModel(env, providerId = reviewProviderId()) {
+  const effective = { provider_id: providerId, ...ZCODE_PIN };
+  const host_default = { source: env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ? "env" : "default",
     provider_id: null, model_id: null, reasoning_level: null };
-  const check = { name: "zcode:default_model", ok: false, expected, observed };
+  const check = { name: "zcode:default_model", ok: false, mode: "pinned_override", effective, host_default };
+  const refused = (reason, detail) => ({ ...check, reason, detail, remediation: selectionRemediation(detail) });
+  if (!providerId) return refused("zcode_target_provider_unavailable", "provider_id_invalid");
   let raw;
-  try { raw = readModelSelection(env); }
+  try { raw = readModelSelection(env, providerId); }
   catch (error) {
     // Classify by type or errno only: system messages can carry the configuration path.
-    const detail = error instanceof SelectionError ? error.detail :
-      ["EACCES", "EPERM"].includes(error?.code) ? "permission_denied" : "io_error";
-    return { ...check, reason: "zcode_model_selection_unreadable", detail, remediation: selectionRemediation(detail) };
+    return refused("zcode_model_selection_unreadable", error instanceof SelectionError ? error.detail :
+      ["EACCES", "EPERM"].includes(error?.code) ? "permission_denied" : "io_error");
   }
-  check.ok = raw.model_id === expected.model_id;
-  if (!check.ok) check.reason = "zcode_default_model_mismatch";
-  if (raw.reasoning_level !== expected.reasoning_level) check.warning = "zcode_reasoning_level_not_max";
-  if (!check.ok || check.warning) check.remediation = selectionRemediation(check.reason ?? check.warning);
   for (const [key, listed] of Object.entries(OBSERVED_SELECTION)) {
-    if (raw[key] !== null) observed[key] = listed(raw[key]) ? raw[key] : "unlisted";
+    if (raw[key] !== null) host_default[key] = listed(raw[key]) ? raw[key] : "unlisted";
   }
-  return check;
+  if (raw.problem) return refused("zcode_target_provider_unavailable", raw.problem);
+  return { ...check, ok: true, override_active: Object.keys(effective).some(key => raw[key] !== effective[key]) };
 }
 
 // A preflight refusal carries only fields that may be written to preflight.json.
 class PreflightError extends Error {
   constructor(fields) {
     super(fields.reason);
-    for (const key of ["side", "reason", "detail", "expected", "observed", "remediation", "failed_checks"]) {
+    for (const key of ["side", "reason", "detail", "effective", "host_default", "remediation", "failed_checks"]) {
       if (fields[key] !== undefined) this[key] = fields[key];
     }
   }
@@ -211,7 +238,8 @@ class PreflightError extends Error {
 function requireModelSelection(env) {
   const check = checkZcodeDefaultModel(env);
   if (!check.ok) throw new PreflightError({ ...check, side: "zcode" });
-  return { ...check.observed, checked_at: new Date().toISOString() };
+  const { mode, effective, host_default, override_active } = check;
+  return { mode, effective, host_default, override_active, checked_at: new Date().toISOString() };
 }
 
 function processStart(pid) {
@@ -933,6 +961,8 @@ function evaluateSideCore(side, { execution, stdoutBytes, observed, expected }) 
     if (receipt === null || typeof receipt !== "object" || Array.isArray(receipt)) throw new Error("not an object");
   } catch { return { eligible: false, gate: null, reason: "invalid_receipt:stdout_not_one_json_object", model: null, model_family: null, material_bound: false, review: null, diagnostic }; }
   keep(receipt);
+  // Present only when this invocation pinned a model; older archives have none.
+  const pinned = flag => side === "zcode" && expected.argv.includes(flag) ? expected.argv[expected.argv.indexOf(flag) + 1] : undefined;
   if (side === "zcode" && receipt.cli_invoked === false && execution.exit_code !== 0 &&
       ["cli_version_timeout", "cli_version_failed", "cli_version_unreadable", "unsupported_cli"].includes(receipt.status)) {
     return { eligible: false, gate: null, reason: "receipt:" + receipt.status, model: null,
@@ -947,6 +977,7 @@ function evaluateSideCore(side, { execution, stdoutBytes, observed, expected }) 
         !Number.isSafeInteger(outputLimit) || outputLimit < 1 || outputLimit > LIMITS.defaultMaxTokens ||
         budget.output_limit_verified !== true || budget.max_output_tokens !== outputLimit ||
         !expected.nativeEntry || budget.entry_sha256 !== expected.nativeEntry ||
+        (pinned("--model") !== undefined && budget.model_override?.wire_model_verified !== true) ||
         (execution.exit_code === 0 && !validNativeAttempts(side, expected.argv, receipt))) {
       return { eligible: false, gate: null, reason: "receipt:native_request_budget", model: null, model_family: null, material_bound: false, review: null, diagnostic };
     }
@@ -1012,6 +1043,11 @@ function evaluateSideCore(side, { execution, stdoutBytes, observed, expected }) 
   }
   if (expected.requiredModel !== undefined && receipt.model !== expected.requiredModel) {
     return { eligible: false, gate: null, reason: "receipt:model_policy_mismatch", model: receipt.model,
+      model_family: family(receipt.model), material_bound: true, review: null, diagnostic };
+  }
+  if (pinned("--model") !== undefined && (receipt.provider !== pinned("--provider") || receipt.model !== pinned("--model") ||
+      receipt.requested_reasoning_level !== pinned("--reasoning-level"))) {
+    return { eligible: false, gate: null, reason: "receipt:model_override_mismatch", model: receipt.model,
       model_family: family(receipt.model), material_bound: true, review: null, diagnostic };
   }
   return { eligible: true, gate: checked.review_gate, reason: null, model: receipt.model, model_family: family(receipt.model), material_bound: true, review: checked.review, diagnostic };
@@ -2077,7 +2113,7 @@ function savePreflight(out, materialKind, error) {
   const report = { status: "preflight_failed", round_status: "NOT_EVALUATED", review_gate: "NOT_EVALUATED",
     native_requests: 0, side: error.side ?? null, reason: error.reason ?? "runtime_unavailable",
     material_kind: materialKind, exit_code: 2 };
-  for (const field of ["dependency", "detail", "expected", "observed", "remediation", "version_probe", "failed_checks"]) {
+  for (const field of ["dependency", "detail", "effective", "host_default", "remediation", "version_probe", "failed_checks"]) {
     if (error[field] !== undefined) report[field] = error[field];
   }
   fs.mkdirSync(out, { mode: 0o700 });
@@ -2124,7 +2160,7 @@ async function main(argv) {
     if (args.json) process.stdout.write(JSON.stringify(report) + "\n");
     else {
       for (const check of report.checks) {
-        const detail = check.observed ? JSON.stringify(check) : !check.ok ? JSON.stringify(check).slice(0, 160) : "";
+        const detail = check.host_default ? JSON.stringify(check) : !check.ok ? JSON.stringify(check).slice(0, 160) : "";
         process.stdout.write(`${check.ok ? "ok" : "FAIL"}  ${check.name}${detail ? "  " + detail : ""}\n`);
       }
       process.stdout.write(`profiles (seconds): default=${report.profiles.default} video=${report.profiles.video}\n`);
@@ -2189,6 +2225,9 @@ async function main(argv) {
         process.stderr.write(`error: ${prefix}: ${report.reason}${detail}. No model request dispatched.\n`);
         return report.exit_code;
       }
+      // The wrapper gets exactly the selection the preflight approved.
+      const { provider_id, model_id, reasoning_level } = realBackend.modelSelection.effective;
+      argvBySide.zcode.push("--provider", provider_id, "--model", model_id, "--reasoning-level", reasoning_level);
     }
     if (plan?.sharded) {
       const result = await require("./sharded-review.js").runShardedReview({

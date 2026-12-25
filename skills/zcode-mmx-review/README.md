@@ -65,11 +65,21 @@ node scripts/review-run.js status --run <运行目录>
 node scripts/review-run.js verify --run <运行目录>
 ```
 
-真实派发前，入口先获取发布读锁，再执行 `doctor --runtime` 的全部检查，包括本地文件、清单、schema、默认模型和运行环境。随后再次核对实际环境中的模型、原生预算和指纹，运行一次 ZCode 原生 `--version`，限时 45 秒。ZCode 包装器在请求前独立核验版本。诊断失败时顶层 `reason` 取首个失败检查的原因。`doctor --offline` 不读取 provider 配置。两种诊断均不调用供应方原生 CLI，均列出 `profiles` 和 `parent_deadline` 警告，警告不改变退出码。`validate-mmx` 只读本地文件并给出单方判定，不能证明原始输入或两方独立性。
+真实派发前，入口先获取发布读锁，再执行 `doctor --runtime` 的全部检查，包括本地文件、清单、schema、审核用的 provider 和运行环境。随后再次核对实际环境中的 provider、原生预算和指纹，运行一次 ZCode 原生 `--version`，限时 45 秒。ZCode 包装器在请求前独立核验版本。诊断失败时顶层 `reason` 取首个失败检查的原因。`doctor --offline` 不读取 provider 配置。两种诊断均不调用供应方原生 CLI，均列出 `profiles` 和 `parent_deadline` 警告，警告不改变退出码。`validate-mmx` 只读本地文件并给出单方判定，不能证明原始输入或两方独立性。
 
-预检与 ZCode 包装器共用路径解析。优先取 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`（`source=env`），否则取 `ZCODE_DATA_BASE_DIR` 或用户主目录下的 `.zcode/v2/provider_config.json`（`source=default`）。相对路径在切换工作目录前解析。入口最多读取 1 MiB，严格解析 UTF-8 JSON，只提取 `config.defaultModelSelection` 的 `providerId`、`modelId` 和 `options.reasoningLevel`。当前预期为 `bigmodel-api / GLM-5.4 / max`。模型必须精确匹配 `GLM-5.4`，provider ID 仅作观测。推理档位缺失或非 `max` 时给出警告。先用原值判断，再把白名单外的观测值统一写成 `unlisted`，读不到的字段记为 `null`。真实回执仍须分别匹配 `GLM-5.4` 和 `MiniMax-M4`。
+真实轮次固定使用 `GLM-5.4 / max` 和 `MiniMax-M4`，与你在 ZCode 里日常选的默认模型无关。入口给 ZCode 包装器传 `--provider`、`--model` 和 `--reasoning-level`，由它在内存中替换这一次请求的默认选择，用户的配置文件不改、不复制。provider 默认为 `bigmodel-api`，可用环境变量 `ZCODE_REVIEW_PROVIDER_ID` 换成另一个 provider ID（小写字母、数字和连字符，内置账号 provider 带 `account:` 前缀）。
 
-模型不符时返回 `zcode_default_model_mismatch`。配置读取失败、超限、格式错误，或缺少有效的 provider / 模型 ID、`options` 不是对象、档位存在但无效时，返回 `zcode_model_selection_unreadable`。`detail` 取以下 10 个值之一：`not_found`、`permission_denied`、`io_error`、`changed_during_read`、`not_regular_file`、`empty`、`too_large`、`invalid_utf8`、`invalid_json`、`invalid_selection`。分类只依据错误类型和错误码，不读取系统报错原文，也不输出配置路径。两种失败都在原生版本探测前停止，按 `expected`、脱敏的 `observed` 和 `remediation` 排查。不要把完整配置、路径或密钥放进审核包。
+预检与 ZCode 包装器共用路径解析。优先取 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`（`source=env`），否则取 `ZCODE_DATA_BASE_DIR` 或用户主目录下的 `.zcode/v2/provider_config.json`（`source=default`）。相对路径在切换工作目录前解析。入口最多读取 1 MiB，严格解析 UTF-8 JSON，只看 provider 规则、模型规则和默认选择，不取凭据字段。`effective` 是本轮实际使用的选择，`host_default` 是宿主默认选择，仅供参考：白名单外的值写成 `unlisted`，没有的字段记为 `null`。两者不同时 `override_active` 为 `true`。
+
+ZCode 遇到不可用的选择不会报错，而是换成别的模型继续发送，所以有三道检查：
+
+1. 预检确认该 provider 可用。没有配置、被隐藏、被停用，或 `GLM-5.4` 在其中被停用时，返回 `zcode_target_provider_unavailable`，`detail` 分别为 `provider_missing`、`provider_hidden`、`provider_disabled`、`model_disabled`，环境变量不是合法 ID 时为 `provider_id_invalid`。内置账号 provider 可以没有个人条目，它是否提供该模型由下一道检查判断。
+2. 请求发出前核对正文中的模型，不符即停，零请求。
+3. 真实回执的 provider、模型和档位须与固定值一致，两侧模型须分别为 `GLM-5.4` 和 `MiniMax-M4`。
+
+固定模型期间，包装器拒绝对该配置文件及其锁、临时和备份文件的任何写入。手工改过的配置若不是 ZCode 自己的键序，ZCode 会尝试重写它，此时返回 `config_write_blocked`，原文件不变。在 ZCode 里保存一次设置即可恢复。
+
+配置读取失败、超限、格式错误，`schemaVersion` 不是 1，没有 provider 规则列表，或默认选择存在但无效时，返回 `zcode_model_selection_unreadable`。`detail` 取以下 10 个值之一：`not_found`、`permission_denied`、`io_error`、`changed_during_read`、`not_regular_file`、`empty`、`too_large`、`invalid_utf8`、`invalid_json`、`invalid_selection`。分类只依据错误类型和错误码，不读取系统报错原文，也不输出配置路径。两种预检失败都在原生版本探测前停止，按 `detail`、`host_default` 和 `remediation` 排查。不要把完整配置、路径或密钥放进审核包。
 
 fixture 后端只用 `tests/fixtures/backends/` 下的固定假 wrapper 与场景表（`scenarios.json` 里的键才可用）；不接受任何用户传入的脚本路径。
 
@@ -123,7 +133,7 @@ Mac 的材料审查会显示“用户目标未验收”。需要验证交付文�
 
 `result.json` 中每侧的 `failure` 只描述执行失败。有效票或仅因判票规则被拒时为 `null`。其余按执行和回执证据记录 `side`、`layer`、`basis` 和向下取整的 `at_seconds`（优先回执耗时，其次执行时长，未知为 `null`）。`layer` 取 `wrapper`（入口启动的包装器进程）、`cli`（原生 CLI）、`proxy` 或 `provider`。`proxy` 指 MMX 代理 guard 观测到的 CLI 到供应方之间的传输路径，无法据此判定具体代理节点。请求时限到期记为 `cli` / `request_timeout`。取消时 `layer` 为 `null`，未启动时 `layer` 与 `at_seconds` 都为 `null`。当前归档重放会核对 `failure` 和材料分类，旧指纹兼容归档不补造字段。
 
-真实轮次的 `zcode-model-selection.json` 仅记录来源类型、三个观测字段及检查时间。ZCode 证据位于 `<out>/zcode-artifacts/`，清单登记存在的 `receipt.json`、`launch.json`、`progress.json`、`stdout.ndjson`、`stderr.log` 和 `prompt.txt`。分片父目录保留自身预检记录，每个 `parts/S-xxxx/run/` 独立预检并归档。顺序派发和另开目录的重试沿用同一布局。私有 HOME 位于临时目录，路径见 `launch.json` 的 `scratch_home`，不随证据复制。回执记录 `auth_link_removed`、`requested_reasoning_level` 和 `effective_reasoning_level`。
+真实轮次的 `zcode-model-selection.json` 只记录 `mode`、`effective`、`host_default`、`override_active` 和检查时间。ZCode 证据位于 `<out>/zcode-artifacts/`，清单登记存在的 `receipt.json`、`launch.json`、`progress.json`、`stdout.ndjson`、`stderr.log` 和 `prompt.txt`。分片父目录保留自身预检记录，每个 `parts/S-xxxx/run/` 独立预检并归档。顺序派发和另开目录的重试沿用同一布局。私有 HOME 位于临时目录，路径见 `launch.json` 的 `scratch_home`，不随证据复制。回执记录 `auth_link_removed`、`requested_reasoning_level`、`effective_reasoning_level` 和 `model_override`。`native_request_budget.model_override` 记录覆写是否生效、正文模型是否核对，以及正文里实际的推理字段 `wire_thinking` 与 `wire_effort`。
 
 `verify --run` 先核对清单摘要，再复算材料绑定、投票资格和结果。入口代码更新后，仍兼容指纹与冻结表 `ENTRY_COMPAT` 精确匹配的既有 0.5.0 和 0.4.7 归档，单包与分片都可复算，并标出 `compatible_entry_version`。这两类兼容档都不能用作 `--retry-from` 的来源，需要重试时用新目录重新运行。其他代码指纹漂移仍报告 `integrity=ok`、`replay=version_drift` 并退出 2，可用归档对应版本复算。只有 `replay=match` 且完整性通过才退出 0。回执诊断包含包装器和原生 CLI 的退出码、生效时限、协议错误及可核验的供应方 HTTP 状态、错误码和 `Retry-After`。Mac MMX 同时记录尝试次数和 Key 序号，可用 `MMX_KEY_POOL=0` 临时使用保存的登录。已知终态的新一轮可以关联前次归档清单及结果的指纹。
 

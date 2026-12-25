@@ -57,6 +57,7 @@ exports.run = scenario => {
     argv_prompt_bytes: Buffer.byteLength(argvPrompt ?? "", "utf8"),
     mode: value("--mode"),
     denied_tools: denied,
+    pin: process.env.ZCODE_WRAPPER_MODEL_OVERRIDE ?? null,
   };
   fs.writeFileSync(path.join(path.dirname(work), "attachment-observed.json"), JSON.stringify(observed), { flag: "wx", mode: 0o600 });
   if (scenario === "kill_wrapper") { process.kill(process.ppid, "SIGKILL"); return; }
@@ -80,7 +81,13 @@ exports.run = scenario => {
   if (scenario === "review_bad") text = "not a review";
   if (scenario === "large") text = "中文🌟".repeat(80000);
   let output = "";
-  if (scenario !== "missing_model") output += emit("session.updated", { messageCount: 3, iteration: 1, providerId: "fake-provider", modelId: "GLM-test", toolCount: scenario === "exposed_tools" ? 1 : 0 });
+  if (scenario.startsWith("pin_")) {
+    const pin = JSON.parse(process.env.ZCODE_WRAPPER_MODEL_OVERRIDE);
+    output += emit("session.updated", { messageCount: 3, iteration: 1, toolCount: 0, type: "model_request_started", querySource: "main_turn",
+      providerId: scenario === "pin_other_provider" ? "account:other-plan" : pin.providerId,
+      modelId: scenario === "pin_other_model" ? "GLM-5.3-Flash" : pin.modelId,
+      ...(scenario === "pin_no_level" ? {} : { modelCall: { reasoning: { requestedLevel: scenario === "pin_other_level" ? "low" : pin.reasoningLevel } } }) });
+  } else if (scenario !== "missing_model") output += emit("session.updated", { messageCount: 3, iteration: 1, providerId: "fake-provider", modelId: "GLM-test", toolCount: scenario === "exposed_tools" ? 1 : 0 });
   if (scenario === "network_events") {
     output += emit("session.updated", { providerId: "fake-provider", modelId: "GLM-test", querySource: "main_turn", type: "request_start", requestHeaderCount: 0 });
     output += emit("session.updated", { providerId: "fake-provider", modelId: "GLM-test", querySource: "main_turn", type: "response_headers", responseHeaderCount: 0 });

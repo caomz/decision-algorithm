@@ -235,3 +235,207 @@ const assert=require("node:assert/strict"), original=${JSON.stringify(original)}
     assert.equal(proof.blocked_output_tokens, scenario === "excessive-limit" ? 9 : undefined);
   });
 }
+
+// Pinned model. The child stands in for the CLI: it reads the provider file
+// through fs/promises like zcode-runtime 0.17.1 does, then sends one request.
+const PIN = { providerId: "bigmodel-api", modelId: "GLM-5.4", reasoningLevel: "max" };
+const SECRET = "synthetic-provider-secret";
+function providerFile(selection = { providerId: "bigmodel-api", modelId: "GLM-5.3-Flash", options: { reasoningLevel: "low" } }) {
+  return { schemaVersion: 1, config: {
+    providerOrder: ["bigmodel-api"],
+    providerConfigRules: { providerRules: [{ providerId: "bigmodel-api", enabled: true,
+      config: { access: { type: "api-key", apiKey: SECRET }, personalModelIds: ["GLM-5.3-Flash", "GLM-5.4"] } }] },
+    modelConfigRules: { providerModelRules: [], manualProviderModelRules: [] },
+    ...(selection ? { defaultModelSelection: selection } : {}),
+  } };
+}
+const pinnedPrelude = `
+const fs = require("node:fs"), path = require("node:path"), { pathToFileURL } = require("node:url");
+const file = process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE, dir = path.dirname(file), url = process.argv[2];
+const post = (body, target = url) => fetch(target, { method: "POST", body: JSON.stringify(body) }).then(r => r.text());
+const read = async options => { const data = await fs.promises.readFile(file, options); return JSON.parse(data); };
+const report = value => fs.writeFileSync(path.join(__dirname, "report.json"), JSON.stringify(value));
+const main = async () => {`;
+async function pinned(t, body, { pin = JSON.stringify(PIN), config = providerFile(), env = {} } = {}) {
+  const bodies = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", chunk => chunks.push(chunk));
+    req.on("end", () => { bodies.push(JSON.parse(Buffer.concat(chunks))); res.end("ok"); });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "z-budget-pin-"));
+  const evidence = path.join(root, "evidence"), store = path.join(root, "store"), client = path.join(root, "client.cjs");
+  for (const dir of [evidence, store]) fs.mkdirSync(dir);
+  const file = path.join(store, "provider_config.json");
+  fs.writeFileSync(file, typeof config === "string" ? config : JSON.stringify(config, null, 2), { mode: 0o600 });
+  fs.writeFileSync(client, pinnedPrelude + body + "\n};\nmain().catch(error => { process.stderr.write(String(error.message)); process.exitCode = 1; });");
+  const state = () => { const s = fs.statSync(file, { bigint: true });
+    return { bytes: fs.readFileSync(file, "utf8"), mtime: s.mtimeNs, ctime: s.ctimeNs, ino: s.ino, mode: s.mode, links: s.nlink, siblings: fs.readdirSync(store) }; };
+  const before = state();
+  const child = spawn(process.execPath, ["--require", preload, client, "http://127.0.0.1:" + server.address().port + "/v1/messages"], {
+    cwd: root, stdio: ["ignore", "ignore", "pipe"],
+    env: { HOME: root, TMPDIR: root, ZCODE_WRAPPER_BUDGET_DIR: evidence, ZCODE_WRAPPER_ENTRY_SHA256: budget.digest(client),
+      ZCODE_WRAPPER_OUTPUT_LIMIT: "8", ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: file,
+      ...(pin === undefined || pin === null ? {} : { ZCODE_WRAPPER_MODEL_OVERRIDE: pin }), ...env },
+  });
+  let stderr = "";
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  const [code] = await once(child, "close");
+  assert.ok(!stderr.includes(SECRET));
+  for (const name of fs.readdirSync(evidence)) assert.ok(!fs.readFileSync(path.join(evidence, name), "utf8").includes(SECRET));
+  const reportFile = path.join(root, "report.json");
+  return { code, stderr, bodies, file, before, after: fs.existsSync(file) ? state() : null, armed: fs.existsSync(path.join(evidence, "armed")),
+    report: fs.existsSync(reportFile) ? JSON.parse(fs.readFileSync(reportFile, "utf8")) : null,
+    seen: budget.observation(evidence, { level: "local_test", entry_sha256: "x", max_output_tokens: 8, ...(pin == null ? {} : { model_override: true }) }, 1) };
+}
+
+test("a pinned model replaces the host default in memory for every read and reaches the wire", { timeout: 15000 }, async t => {
+  const run = await pinned(t, `
+  const first = await read("utf8"), polled = [await read("utf8"), await read({ encoding: "utf8" })];
+  const raw = await fs.promises.readFile(file);
+  report({ first, same: polled.every(value => JSON.stringify(value) === JSON.stringify(first)), buffer: Buffer.isBuffer(raw), raw: JSON.parse(raw) });
+  await post({ model: first.config.defaultModelSelection.modelId, max_tokens: 8, thinking: { type: "enabled" }, output_config: { effort: "max" } });`);
+  assert.equal(run.code, 0, run.stderr);
+  const expected = providerFile({ providerId: "bigmodel-api", modelId: "GLM-5.4", options: { reasoningLevel: "max" } });
+  // Byte-for-byte the canonical encoding, so the CLI finds nothing to rewrite.
+  assert.equal(JSON.stringify(run.report.first), JSON.stringify(expected));
+  assert.deepEqual([run.report.same, run.report.buffer, JSON.stringify(run.report.raw)], [true, true, JSON.stringify(expected)]);
+  assert.equal(run.bodies[0].model, "GLM-5.4");
+  assert.deepEqual(run.after, run.before);
+  assert.equal(run.seen.blocked, false);
+  assert.deepEqual(run.seen.model_override, { applied: true, wire_model_verified: true, wire_thinking: "enabled", wire_effort: "max" });
+});
+
+test("a pinned model puts the selection in canonical position whatever the host file had", { timeout: 15000 }, async t => {
+  const canonical = providerFile();
+  const { defaultModelSelection, ...config } = canonical.config;
+  for (const [label, host] of Object.entries({
+    absent: { schemaVersion: 1, config },
+    first: { schemaVersion: 1, config: { defaultModelSelection, ...config } },
+    "envelope reversed": { config: canonical.config, schemaVersion: 1 },
+  })) {
+    const run = await pinned(t, "report(await read('utf8')); await post({ model: 'GLM-5.4', max_tokens: 8 });", { config: host });
+    assert.equal(run.code, 0, label + run.stderr);
+    assert.equal(JSON.stringify(run.report), JSON.stringify(providerFile({ providerId: "bigmodel-api", modelId: "GLM-5.4", options: { reasoningLevel: "max" } })), label);
+    assert.deepEqual(run.after, run.before, label);
+  }
+});
+
+for (const [label, body, config, reason, detail] of [
+  ["a silent fallback to another model", "await read('utf8'); await post({ model: 'GLM-5.3-Flash', max_tokens: 8 });", undefined, "model_override_mismatch", "different"],
+  ["a body without a model", "await read('utf8'); await post({ max_tokens: 8 });", undefined, "model_override_mismatch", "absent"],
+  ["a null model", "await read('utf8'); await post({ model: null, max_tokens: 8 });", undefined, "model_override_mismatch", "absent"],
+  ["a file that was never read", "await post({ model: 'GLM-5.4', max_tokens: 8 });", undefined, "model_override_not_applied"],
+  ["a read path the pin does not cover", "JSON.parse(fs.readFileSync(file, 'utf8')); await post({ model: 'GLM-5.4', max_tokens: 8 });", undefined, "model_override_not_applied"],
+  ["another schema version", "await read('utf8'); await post({ model: 'GLM-5.4', max_tokens: 8 });", { ...providerFile(), schemaVersion: 2 }, "model_override_not_applied"],
+  ["a file that is not JSON", "await read('utf8').catch(() => {}); await post({ model: 'GLM-5.4', max_tokens: 8 });", "{", "model_override_not_applied"],
+]) {
+  test("a pinned request is refused before dispatch for " + label, { timeout: 15000 }, async t => {
+    const run = await pinned(t, body, { config });
+    assert.equal(run.code, 1);
+    assert.equal(run.bodies.length, 0);
+    assert.equal(run.seen.attempts, 0);
+    assert.equal(run.seen.blocked_reason, reason);
+    assert.equal(run.seen.blocked_detail, detail);
+    assert.equal(run.seen.model_override.wire_model_verified, false);
+    assert.deepEqual(run.after, run.before);
+  });
+}
+
+const attempts = {
+  promises: ["writeFile(file, 'x')", "writeFile(tmp, 'x')", "writeFile(file + '.corrupt-1.bak', 'x')", "appendFile(file, 'x')", "truncate(file)",
+    "open(file, 'r+')", "open(file, 'w')", "open(file, fs.constants.O_WRONLY)", "rename(other, file)", "rename(file, other)", "rm(file)", "unlink(file)",
+    "mkdir(file + '.lock')", "writeFile(path.join(file + '.lock', 'owner-1.json'), 'x')", "copyFile(other, file)", "copyFile(file, other)",
+    "link(file, other + '2')", "symlink(other, tmp)", "chmod(file, 0o644)", "utimes(file, 1, 1)", "cp(other, file, { force: true })",
+    "rm(dir, { recursive: true })", "rename(dir, dir + '-moved')", "writeFile(alias, 'x')", "writeFile(path.relative(process.cwd(), file), 'x')",
+    "writeFile(pathToFileURL(file), 'x')", "writeFile(Buffer.from(file), 'x')", "mkdir(path.join(path.dirname(alias), 'provider_config.json.lock'))"],
+  Sync: ["writeFileSync(file, 'x')", "openSync(file, 'a')", "renameSync(other, file)", "unlinkSync(file)", "mkdirSync(file + '.lock')", "rmSync(dir, { recursive: true })"],
+  callback: ["writeFile(file, 'x', done)", "rename(other, file, done)", "mkdir(file + '.lock', done)", "open(file, 'w', done)"],
+};
+test("with a pinned model every write to the provider file, its lock, temporary or backup files is refused", {
+  skip: process.platform === "win32" && "requires POSIX links", timeout: 15000,
+}, async t => {
+  const run = await pinned(t, `
+  const other = path.join(__dirname, "other"), tmp = path.join(dir, ".provider_config.json.1.2.abc.tmp"), link = path.join(__dirname, "linked");
+  fs.writeFileSync(other, "{}"); fs.symlinkSync(dir, link);
+  const alias = path.join(link, process.platform === "darwin" ? "PROVIDER_CONFIG.json" : "provider_config.json");
+  await read("utf8");
+  const codes = {};
+  const attempt = async (label, run) => { try { await run(); codes[label] = "ALLOWED"; } catch (error) { codes[label] = error.code; } };
+  ${attempts.promises.map(call => `await attempt(${JSON.stringify(call)}, () => fs.promises.${call});`).join("\n  ")}
+  ${attempts.Sync.map(call => `await attempt(${JSON.stringify(call)}, () => fs.${call});`).join("\n  ")}
+  ${attempts.callback.map(call => `await attempt(${JSON.stringify("callback " + call)}, () => new Promise((ok, bad) => { const done = error => error ? bad(error) : ok(); fs.${call}; }));`).join("\n  ")}
+  await attempt("stream", () => new Promise((ok, bad) => fs.createWriteStream(file).on("open", ok).on("error", bad)));
+  report(codes);
+  await post({ model: "GLM-5.4", max_tokens: 8 });`);
+  assert.deepEqual(new Set(Object.values(run.report)), new Set(["EROFS"]), JSON.stringify(run.report));
+  assert.equal(Object.keys(run.report).length, Object.values(attempts).flat().length + 1);
+  assert.deepEqual(run.after, run.before);
+  assert.equal(run.seen.blocked_reason, "config_write_blocked");
+  assert.equal(run.bodies.length, 0, "a refused write must also refuse the request");
+  assert.equal(run.code, 1);
+});
+
+test("a pinned model leaves unrelated files and reads alone", { timeout: 15000 }, async t => {
+  const run = await pinned(t, `
+  const state = path.join(dir, "telemetry-state.json");
+  await fs.promises.mkdir(dir, { recursive: true });
+  await fs.promises.writeFile(state + ".tmp", "{}"); await fs.promises.rename(state + ".tmp", state);
+  fs.appendFileSync(state, " "); fs.unlinkSync(state);
+  const handle = await fs.promises.open(file, "r"); await handle.close();
+  report({ own: fs.readFileSync(__filename, "utf8") === await fs.promises.readFile(__filename, "utf8") });
+  const { config } = await read("utf8");
+  await post({ model: config.defaultModelSelection.modelId, max_tokens: 8 });`);
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(run.report, { own: true });
+  assert.equal(run.seen.blocked, false);
+  assert.deepEqual(run.seen.model_override, { applied: true, wire_model_verified: true, wire_thinking: null, wire_effort: null });
+  assert.deepEqual(run.after.bytes, run.before.bytes);
+});
+
+for (const pin of ["", "{", "null", "[]", "{}", JSON.stringify({ ...PIN, extra: "x" }), JSON.stringify({ ...PIN, modelId: 5 }),
+  JSON.stringify({ ...PIN, modelId: " GLM-5.4" }), JSON.stringify({ providerId: PIN.providerId, modelId: PIN.modelId })]) {
+  test("a malformed pin stops the runtime before it starts: " + (pin || "empty"), { timeout: 15000 }, async t => {
+    const run = await pinned(t, "await post({ model: 'GLM-5.4', max_tokens: 8 });", { pin });
+    assert.notEqual(run.code, 0);
+    assert.equal(run.armed, false);
+    assert.equal(run.bodies.length, 0);
+    assert.equal(run.seen.blocked_reason, "model_override_invalid");
+  });
+}
+
+test("without a pin nothing is replaced, protected or reported", { timeout: 15000 }, async t => {
+  const run = await pinned(t, `
+  const { config } = await read("utf8");
+  await fs.promises.mkdir(file + ".lock"); await fs.promises.rmdir(file + ".lock");
+  await fs.promises.writeFile(file, "{}");
+  await post({ model: config.defaultModelSelection.modelId, max_tokens: 8 });`, { pin: null });
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(run.bodies[0].model, "GLM-5.3-Flash");
+  assert.equal(run.after.bytes, "{}");
+  assert.equal(Object.hasOwn(run.seen, "model_override"), false);
+});
+
+test("the pin follows the provider file through links, by either name", {
+  skip: process.platform === "win32" && "requires POSIX links", timeout: 15000,
+}, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "z-budget-link-")), store = path.join(root, "real"), alias = path.join(root, "alias");
+  fs.mkdirSync(store);
+  fs.symlinkSync(store, alias);
+  const real = path.join(store, "provider_config.json"), linked = path.join(alias, "linked.json");
+  fs.writeFileSync(real, JSON.stringify(providerFile()));
+  fs.symlinkSync("provider_config.json", path.join(store, "linked.json"));
+  const run = await pinned(t, `
+  const names = ${JSON.stringify([linked, path.join(alias, "provider_config.json"), real])};
+  const models = [], codes = [];
+  for (const name of names) models.push(JSON.parse(await fs.promises.readFile(name, "utf8")).config.defaultModelSelection.modelId);
+  for (const name of [...names, ...names.map(name => name + ".lock")]) codes.push(await fs.promises.writeFile(name, "x").then(() => "ALLOWED", error => error.code));
+  report({ models, codes });`, { env: { ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: linked } });
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(run.report.models, ["GLM-5.4", "GLM-5.4", "GLM-5.4"]);
+  assert.deepEqual(new Set(run.report.codes), new Set(["EROFS"]));
+  assert.deepEqual(fs.readdirSync(store).sort(), ["linked.json", "provider_config.json"]);
+});

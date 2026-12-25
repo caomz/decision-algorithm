@@ -59,9 +59,10 @@ exports.run = function run(modelId = "GLM-test") {
   const sawReviewMaterial = prompt.includes("REVIEW_SCHEMA\n") || attachContents.some(bytes => bytes.includes(Buffer.from("REVIEW_SCHEMA\n")));
   const text = sawReviewMaterial ? JSON.stringify(review) : "ok";
   let output = "";
-  output += emit("session.updated", { messageCount: 3, iteration: 1, providerId: "fake-provider", modelId, toolCount: 0,
+  const pin = process.env.ZCODE_WRAPPER_MODEL_OVERRIDE ? JSON.parse(process.env.ZCODE_WRAPPER_MODEL_OVERRIDE) : null;
+  output += emit("session.updated", { messageCount: 3, iteration: 1, providerId: pin?.providerId ?? "fake-provider", modelId, toolCount: 0,
     type: "model_request_started", querySource: "main_turn",
-    modelCall: { reasoning: { requestedLevel: "max", effectiveLevel: "unknown" } } });
+    modelCall: { reasoning: { requestedLevel: pin?.reasoningLevel ?? "max", effectiveLevel: "unknown" } } });
   output += emit("session.updated", { querySource: "main_turn", stopReason: "stop", toolCallCount: 0 });
   output += emit("turn.completed", { response: text, resultType: "success", toolCallCount: 0 });
   output += JSON.stringify({ ...id, type: "result", response: text, projection: { status: "idle" }, usage: { inputTokens: 12, outputTokens: 4 } }) + "\n";
