@@ -4,6 +4,41 @@
 
 本文件是**事实记录**，不是契约。契约见 [verification.md](verification.md)。
 
+## 2026-11-27 v2.8.1 交叉审核后加固（macOS arm64，mmx-cli 1.0.29，Node v24.15.0；Windows 未运行）
+
+本轮改动（v2.8.0，提交 `dc309ef`）经 ZCode（GLM-5.3-Flash）与 MMX（MiniMax-M3.1-Flash）分片复核，两侧都命中同一批问题，已全部处置：
+
+| 发现 | 来源 | 处置 |
+|---|---|---|
+| 启动脚本判定用文本包含，可能替换用户实际指向的其它程序 | MMX P1 / ZCode P2 | 改为按命令行判定：最后一条命令必须执行已审计入口（或经 node/bun/deno 转发），脚本内其它命令不得执行别的绝对路径程序；新增「只提到路径的脚本不被替换」用例 |
+| 显式 `--cli-entry` 指向不存在的路径时静默回退到别的入口 | MMX P1 / ZCode P2 | 显式值一旦给出即 fail closed（`unverified_native_entry`），不再回退；新增用例 |
+| PATH 入口摘要不匹配被归类为 `unverified_launcher` | MMX P2 / ZCode P2 | 改为 `unverified_native_entry`，detail 区分摘要不符与非已审包 |
+| 旁路丢失启动脚本的环境清理，与「凭据隔离不变」的表述冲突 | MMX P1（文档片） | 改为准确表述：旁路后是 skill 自己的子进程环境；父环境存在代理变量或非 `/v1` 结尾的 `MINIMAX_BASE_URL` 时默认拒绝旁路（`launcher_environment_differs`），需 `MMX_ALLOW_LAUNCHER_BYPASS=1` |
+| `--preflight` 用 `argv.includes` 识别，值位置的 `--preflight` 被静默剔除 | ZCode P2 | 改为按 flag 位置识别；值位置出现即 `usage_error` |
+| `MMX_REQUIRE_PATH_LAUNCHER` 的语义与实际不一致 | MMX P2 | 语义改为「禁止回退旁路」，显式入口仍然优先；优先级表写入 SKILL.md |
+| Windows 路径大小写、`APPDATA` 未走 `envKey`、`.cmd` shim 不被识别 | ZCode P2 | 目标比较按平台归一大小写；`APPDATA` 走 `envKey`；`.cmd` shim 用 `npmShimEntry` 解析后计入目标 |
+| 旁路/preflight/显式入口的测试只依赖 wrapper 自报字段 | MMX P2（测试片）/ ZCode P2 | 启动脚本写 marker 文件并断言未被执行；preflight 断言调用日志为空且未申领预算；缺运行时断言 `reason=cli_missing`；显式入口断言 `fetch_timeout_guard=preloaded`；新增被篡改包的摘要拒绝用例 |
+
+| 路径 | 覆盖方式 | 结果 |
+|---|---|---|
+| `node --test "skills/mmx/tests/*.test.js"` | mock / 构造 | 147/147 通过（v2.8.0 为 143/143；新增 4 个用例：只提到路径的脚本、注入参数的脚本、出站环境闸门、显式入口不可解析/摘要不符） |
+| 旁路可观察性 | mock：启动脚本先 `touch` marker 再 exec | marker 不存在，旁路确实没有执行启动脚本 |
+| 本机 PATH 首项为自建启动脚本 | 真实：`~/.local/bin/mmx`（自建 bash 包装器，exec 指向 npm bin） | `--preflight` 返回 `preflight_ok`，`source=audited_package_fallback`、`bypassed=true`、`path_launcher=/Users/mingtian/.local/bin/mmx`、`entry_sha256=f70cc9e4…fc0522`、`fetch_timeout_guard=preloaded`、`cli_invoked=false` |
+| 真实 API 冒烟（走旁路路径） | 真实 ×2：分支版与受管安装正本各一次 | 均 `ok`、`MiniMax-M3.1-Flash`、`end_turn`、未截断；`native_request_budget.attempts=1`、`verified=true`、`output_limit_verified=true` |
+| 分片批量走同一入口 | 真实 ×3 片：`mmx-batch.js` 带 `--system-file` | 传输 gate `PASS`，3/3 片 `ok`；本机 PATH 未做任何调整即可解析入口（v2.8.0 之前同样环境会四片全部零请求失败） |
+| Windows：npm shim 预加载、PowerShell / Git Bash、超过 300 秒的真实请求 | — | **未运行**，待值班机实测 |
+
+## 2026-11-26 v2.8.0 入口解析验证（macOS arm64，mmx-cli 1.0.29，Node v24.15.0；Windows 未运行）
+
+| 路径 | 覆盖方式 | 结果 |
+|---|---|---|
+| `node --test "skills/mmx/tests/*.test.js"` | mock / 构造 | 143/143 通过（新增 6 个用例：启动脚本旁路、外来脚本不替换、`MMX_REQUIRE_PATH_LAUNCHER`、`--preflight` 成功与失败、`--cli-entry` 接受与拒绝） |
+| 本机 PATH 首项为自建启动脚本 | 真实：PATH 第一项是 `~/.local/bin/mmx`（自建 bash 包装器，exec 指向 npm bin） | 修复前：`native_budget_unavailable` / `unverified_launcher`，四片全部零请求失败；修复后 `--preflight` 返回 `preflight_ok`，`source=audited_package_fallback`、`bypassed=true`、`path_launcher=/Users/mingtian/.local/bin/mmx`、`audited_entry=/Users/mingtian/.npm-global/lib/node_modules/mmx-cli/dist/mmx.mjs`、`entry_sha256=f70cc9e4…fc0522`、`fetch_timeout_guard=preloaded`、`cli_invoked=false`（未花额度） |
+| 真实 API 冒烟（走旁路路径） | 真实 ×1：`--max-tokens 8192 --timeout 120 --wrap-timeout 150` | `ok`、`MiniMax-M3.1-Flash`、`end_turn`、未截断；`native_request_budget.attempts=1`、`verified=true`、`output_limit_verified=true`；`launch_resolution.bypassed=true` |
+| 外来启动脚本不被替换 | mock：PATH 里的 `mmx` 是 `exec /bin/echo` 脚本 | `native_budget_unavailable` / `unverified_launcher`，`cli_invoked=false`，`detail` 指向 `--cli-entry` 与 npm bin 优先级 |
+| 显式 `--cli-entry` | mock：指向已审计包入口 / 指向非包文件 | 前者 `ok` 且 `source=explicit`；后者 `unverified_native_entry`，`cli_invoked=false` |
+| Windows：npm shim 预加载、PowerShell / Git Bash、超过 300 秒的真实请求 | — | **未运行**，待值班机实测 |
+
 ## 2026-11-19 v2.7.0 回传验证（macOS，mmx-cli 1.0.29，Node v24.15.0；Windows 未运行）
 
 | 路径 | 覆盖方式 | 结果 |
@@ -116,22 +151,8 @@
 | `mcode-verify.js` 包装器契约测试 | 真实 ×8 | node --check / effort 枚举校验 / `--model` 白名单 / `--timeout` 严格整数与上限 / `--dump-config` 不吞参且不落盘 / `--effort bogus` 立即 exit 1 且零落盘零模型调用 / 临时目录零残留 |
 | POSIX 路径校验 / Windows junction 判定 | — | **未覆盖**（本机为 Windows） |
 
-## 2026-12-15 v2.8.0：交叉验证默认入口改为 `mcode-verify.js` + `DeepSeek-Flash`（Windows 原生；2026-12-16 补真实验收）
-
-| 路径 | 覆盖方式 | 结果 |
-|---|---|---|
-| prompt 经 stdin 逐字节送达 mcode；argv 为 `--model custom_provider:<provider>/DeepSeek-Flash --effort max --mode lightweight`；lightweight 不带 `--permission` | 构造（假 mcode，`zcode-mmx-review/tests/delivery-mcode.test.js`） | 逐字节相等 |
-| 真实包装器的回执交给 `review-run.js` 的门禁 | 构造 | `eligible=true`、`gate=PASS`、`model_family=deepseek`、`material_bound=true` |
-| `--mode standard` 的回执 | 构造 | 门禁拒绝：`receipt:context_mode` |
-| 运行时未报告模型 / CLI 不支持 `--mode` / CLI 非零退出 | 构造 | `model_identity_source=requested_model`（门禁拒绝）/ `mode_unsupported` / 非 `ok` |
-| 临时 Runtime 配置带请求的模型与密钥，运行结束后目录已删除 | 构造 | 通过 |
-| fixture 判定矩阵：`DeepSeek-Flash` 对 GLM 完整 PASS；同族、身份未验证、旧 `mmx-chat.js` 回执、standard、停止原因、未知模型族 | fixture | 均按预期；完整 PASS 只在两方族已知且不同时给出 |
-| lightweight 模式 + `DeepSeek-Flash` 的真实调用（`@minimax-ai/code` 0.7.6，`--model DeepSeek-Flash --effort max --mode lightweight --timeout 300`；2026-12-16，用户指示） | 真实 ×2 | 冒烟：`status:"ok"`、`text:"MMX_REAL_OK"`、`model:"custom_provider:cc-switch-mini-max/DeepSeek-Flash"`、`model_identity_source:"runtime.session_model"`、`context_mode:"lightweight"`、`exit_code:0`，input 1000 / output 22，48 s。评审形态（`buildPrompt` 生成的 3412 字节 review 提示词，3 条事实）：回复恰为一个 review-v1 JSON（`confirmed_defect` / P1，引用 F1–F3），`validateReview` 复判 `review_gate=FAIL`，`evaluateSide` 判 `eligible=true`、`model_family=deepseek`、`material_bound=true`，input 1548 / output 489，19 s |
-| 同通道遇到额度不足（2026-12-15） | 真实 ×1 | 上游 500「当前已达到 Token Plan 用量上限 (2067)」→ 回执 `api_error`、`exit_code:4`、`upstream_status:"failed"`；未重发，密钥临时目录已自清。1.2.1 起同类错误单列 `quota_error`（离线构造覆盖，真实样本当时按旧版归类） |
-
 ## 仍未覆盖
 
-- `mcode-verify.js` 在真实调用中的 `timeout`、`limit_exceeded` 与大材料表现；`quota_error` 分类目前只有离线构造覆盖（真实样本发生在 1.2.0）。
 - Linux / WSL 的真机调用路径。
 - 真实未认证机上的 `auth_error`。
 - 真实请求的 `timeout`（仅 mock 与构造覆盖）。

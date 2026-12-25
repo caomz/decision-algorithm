@@ -1,27 +1,13 @@
 # 供应方审核规则
 
-> **V2.1 当前边界（2026-11-26）**：以[最新调度合同](zcode-mmx-review.md)和当前会话授权为准。当前候选只做 fixture/受控本地服务测试，不调用真实供应方；统一入口 real 被拒绝，持久任务默认关闭。下文历史真实运行回执不构成本提交验收证据。默认 ZCode 主校验优先，MMX 并发 1、自动重试 0；任何有效 P1 保留。
-
-### 授权与重试的层次（2026-11-27 统一口径）
-
-1. **工具内自动重试**：恒为 0，由代码强制；含 UNKNOWN、超时、截断、额度与网络失败的自动重发。
-2. **宿主发起的同材料再评审**：仅当当前会话授权允许且原任务终态已验证（非 UNKNOWN）时，由宿主核对原回执后执行；不为此重新申请材料或额度。
-3. **材料修改后的新一轮**：新版本、新运行目录，计入轮次硬上限。
-
-"已验收"不等于"已授权"：仓库内的持续授权文本只覆盖已验收的生产同步入口（`mmx-chat.js`、`mmx-batch.js`、`mcode-verify.js`、`zcode-chat.js`、`zcode-batch.js`）。`mmx-job.js` 持久入口与统一入口 real backend 在原生生命周期与真实 CLI 传输验收通过、并取得当前明确授权之前，不得用于付费调用。本仓库的实现、探针、自审与 CI 不适用持续授权，一律不得启动真实 CLI。
-
-**适用范围（NEW-01 边界声明）**：本段仅覆盖已验收的生产同步入口（`mmx-chat.js`、`mmx-batch.js`、`mcode-verify.js`、`zcode-chat.js`、`zcode-batch.js`），并以本页顶部"V2.1 当前边界"与 [zcode-mmx-review.md](zcode-mmx-review.md)《授权与验收边界》为准：当前任务明确要求离线、仅本地、不外发或指定供应方时，该指令优先，本段不构成调用授权。
-
-**默认 MMX 入口变更（2026-12-15；2026-12-16 真实验收通过）**：交叉验证的 MMX 一方默认改经 MMX skill 的 `mcode-verify.js`（`--model DeepSeek-Flash --effort max --mode lightweight`）。验收证据：离线投递与门禁测试（`tests/delivery-mcode.test.js`），加 2026-12-16 经用户指示的两次真实调用——冒烟与一次评审形态均 `status:"ok"`，回执 `model` 为 `custom_provider:cc-switch-mini-max/DeepSeek-Flash`，评审回复通过 `validateReview` 并被 `evaluateSide` 判为有效票（见 [test-matrix](../mmx/references/test-matrix.md)）。据此把它列入上文已验收的生产同步入口；它在真实调用中的超时与大材料表现仍未验收。额度 / 限流自 1.2.1 起单列 `quota_error`（离线构造覆盖）。
-
 2026-11-15 起，交叉验证在所有执行情形下均默认已有用户持续授权，默认自动使用 [ZCode/MMX](zcode-mmx-review.md)。本任务必要材料外发、供应方调用、额度、合理重试和追加复核无需再次确认；已由用户或当前复核方案选定的其他供应方也适用。按该合同控制必要性、脱敏、去重和结果核验；本页核对的是入口能力与证据，不另设重复授权门。旧 AGY 自动 Hook 不随此规则恢复。
 
 | 审核任务 | 调用路径 | 验收证据 |
 | --- | --- | --- |
-| 默认 ZCode/MMX 双模型复核 | 任务负责者分别调用已安装的两方文本 skill，使用相同必要材料并脱敏 | 两份完整原始回执、实际模型独立性、材料覆盖、各自判定与本地处置；详见[默认合同](zcode-mmx-review.md) |
+| 默认 ZCode/MMX 双模型复核 | 本机 Mac 默认运行 [统一入口](README.md) 的 `review-run.js`，单方按指定 skill 调用 | 双侧实际 CLI 材料观测、原始回执、模型独立性、`round_status`、`review_gate` 与本地处置；详见[默认合同](zcode-mmx-review.md) |
 | AGY 审核 | AGY 主审核 Agent 派发原生子 Agent | 实际子会话 ID、终态、结构化回传和工具边界记录 |
-| MMX 审核 | 已安装的 MMX skill：交叉验证默认 `mcode-verify.js`（`DeepSeek-Flash`，lightweight，单片一次调用、自动重试 0）；`/mmx` 走 MMX CLI 时为单片 `mmx-chat.js` 单轮入口、多分片 `mmx-batch.js` 批量入口（默认并发 1 + 传输层 gate + 自动重试 0） | 实际模型（`<provider>/<model>`）、运行终态、上下文模式、完整回复和结构化判定 |
-| ZCode 文本交叉验证 | 已安装的 [zcode skill](../zcode/SKILL.md)：单片默认同步 `zcode-chat.js`；`zcode-run.js start` 仅作为显式后台入口（原生生命周期验收前不默认）；多分片 `zcode-batch.js` 批量入口（有界队列 + 双 gate 聚合） | 实际模型、完整回执、退出码/信号、零工具边界、review-v1 发现与本地处置 |
+| MMX 审核 | 已安装的 MMX skill：单片 `mmx-chat.js` 单轮入口、多分片 `mmx-batch.js` 批量入口（并行 + 传输层 gate + 预算自愈） | 实际模型、完整回复、结束原因和结构化判定 |
+| ZCode 文本交叉验证 | 已安装的 [zcode skill](../zcode/SKILL.md)：单片 `zcode-run.js` 持久后台入口、多分片 `zcode-batch.js` 批量入口（并行 + 双 gate 聚合） | 实际模型、完整回执、退出码/信号、零工具边界、review-v1 发现与本地处置 |
 | 项目双模型摘要复核 | 项目指定协调器及其摘要合同 | 两方各自回执、模型身份、材料覆盖和项目门禁 |
 
 本持续授权同时满足下文旧协议所述的“本轮授权”“须另行获准”等交叉验证许可前置，不再为这些相同动作请示；所选入口的实际权限、参数、完整回执与验收要求仍须满足。
@@ -46,7 +32,7 @@
 - 协议 1 双子回执的启动计划未标协议版本。CLI 版本及可执行文件哈希、runner 和角色指纹、有效模型配置、`strict` 隔离权限，以及证据和风险各一次派发和回传的守卫均匹配时，方可复用该回执。当前 `project_review.py` 生成协议 2 计划，runner 指纹与该协议 1 回执不同。按下方协议 2 回执核对当前入口。
 - 入口配置和权限边界匹配时，直接复用对应通过回执。开新会话、恢复会话或开始一项新审核，都无需为此重跑合成测试。实际审核仍按本轮授权取材，并保留本轮运行回执。
 - ZCode 另核对独立安装清单、CLI 版本与实际入口指纹、wrapper/监督器、有效模型选项及 plan/零工具边界；以 ZCode 对应验收回执为依据，不套用 AGY 或 MMX 的发布清单和终态协议。
-- CLI、runner、实际使用的角色、模型或有效配置发生相关变化，权限或回传范围扩大，证据缺失，或出现相关运行异常时，只重新核验受影响的入口。必要真实重验沿用持续授权，无需再问材料或额度许可；失败保留回执，按默认合同诊断、修正后在终态已验证（非 UNKNOWN）的前提下重试，不盲重发。
+- CLI、runner、实际使用的角色、模型或有效配置发生相关变化，权限或回传范围扩大，证据缺失，或出现相关运行异常时，只重新核验受影响的入口。必要真实重验沿用持续授权，无需再问材料或额度许可；失败保留回执，按默认合同诊断、修正后合理重试，不盲重发。
 
 ## AGY 原生多 Agent 审核
 
@@ -90,15 +76,15 @@ python3 -B /Users/mingtian/.agents/harness/providers/agy/project_review.py prepa
 
 ## MMX 常规单轮审核
 
-按 [MMX skill](../mmx/SKILL.md) 选择 Review 或 Challenge。交叉验证默认经已安装的 `mcode-verify.js` 发送一份获准材料（`--model DeepSeek-Flash --effort max --mode lightweight`），验证回执的模型身份来源、运行终态、上下文模式、完整回复和结构化发现，保存原文回执；多分片时逐片调用，各自保存回执后再合并判定。`/mmx` 走 MMX CLI 时通过 `mmx-chat.js` / `mmx-batch.js` 发送，多分片评审用 `mmx-batch.js` 一次送整批（默认并发 1、自动重试 0、8–16 KiB 逻辑分片初值），不绕过 wrapper 裸调 CLI（默认 4096 预算必截断）。使用本机配置的超时，按既有规则处理失败和重试。
+按 [MMX skill](../mmx/SKILL.md) 通过包装器发送获准材料，验证完整响应、终态和结构化发现。先运行 `--preflight` 查看已审计入口和代理 guard。多分片用 `mmx-batch.js`，默认每片一次。
 
 ## ZCode 文本交叉验证
 
 默认与 MMX 一起按[双模型合同](zcode-mmx-review.md)执行；用户最新的单方或跳过指令优先。按 [zcode skill](../zcode/SKILL.md) 选择 Review 或 Challenge，自行选取任务所需材料、脱敏并分配稳定证据 ID。材料类型、额度和必要追加调用均已有授权；模型与时限据实际 CLI 支持核对。
 
-V2.1 默认使用同步 wrapper 交付主结果；已有 `zcode-run.js start` 仅作为显式后台入口，原生生命周期和真实传输验收前不默认启用。已创建的 job 使用同一 `status` 跟踪。观察超时或 `unknown` 时继续核对原进程；`finished` 只表示外层进程退出。实际接受需同时核对退出码/信号、wrapper 完整性、运行事件中的模型和零工具边界、review-v1 结构化发现及本地处置。失败保留原始回执；wrapper 单次调用与外层有依据的追加调用分开记录，后者按持续授权自行执行。
+优先使用 `zcode-run.js start` 创建一次私有 job，再用同一 job 的 `status` 跟踪。观察超时或 `unknown` 时继续核对原进程；`finished` 只表示外层进程退出。实际接受需同时核对退出码/信号、wrapper 完整性、运行事件中的模型和零工具边界、review-v1 结构化发现及本地处置。失败保留原始回执；wrapper 单次调用与外层有依据的追加调用分开记录，后者按持续授权自行执行。
 
-多分片评审用 `zcode-batch.js` 一次送整批：每片仍是完整单片调用（guarded/零工具/独立证据目录），批级回执带 `transport_gate` 与内容 `gate`（任一片 review_gate=FAIL 即 FAIL，不被传输失败掩盖）；所有失败自动重试 0 次，未知终态只查询原任务。批内默认并发 1，supervisor/批次截止与宿主等待分开，不沿用包含两次调用的旧预算公式，也不绕过 wrapper 裸调 CLI。
+多片用 `zcode-batch.js`。批级分别保留传输和审核判定。已确认限流时，只有显式选择 `--allow-paid-retry` 且符合供应方退避信息才可追加一次。超时、取消或断线时保留原请求和回执。
 
 入口验收匹配时复用上表证据；本次任务的审核结论仍以本轮实际回执为准。自动调用的触发、授权和次数以双模型合同为准。
 

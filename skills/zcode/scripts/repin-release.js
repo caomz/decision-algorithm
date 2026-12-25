@@ -25,16 +25,13 @@ const RELEASE_MARKER = ".zcode-release.json";
 const REQUIRED_FILES = [
   "SKILL.md",
   "scripts/zcode-chat.js",
+  "scripts/request-budget.js",
+  "scripts/request-budget-preload.cjs",
   "scripts/zcode-run.js",
   "scripts/zcode-batch.js",
-  "scripts/batch-safety.js",
   "scripts/review.js",
   "references/review-v1.schema.json",
 ];
-// Test fixtures are evaluation assets, not release artifacts: evaluator
-// snapshots deliberately omit them, and a manifest referencing them would
-// fail checkInstall() on every such snapshot. They must never be pinned.
-const TEST_FIXTURES = ["test-prompts.json", "trigger-tests.json"];
 // The wrapper rejects any path segment outside this set, so a file that does
 // not match can never be listed in a manifest it would accept.
 const SAFE_SEGMENT = /^[A-Za-z0-9_.-]+$/;
@@ -119,15 +116,6 @@ function main() {
   const skipped = [];
   const excluded = [];
   walk(root, "", files, skipped, excluded);
-  // Fixtures likewise cannot be listed: a snapshot without them would fail
-  // install verification through no fault of its own.
-  for (const fixture of TEST_FIXTURES) {
-    const index = files.indexOf(fixture);
-    if (index !== -1) {
-      files.splice(index, 1);
-      excluded.push(fixture);
-    }
-  }
 
   const digests = {};
   for (const relative of files.sort()) {
@@ -162,7 +150,7 @@ function main() {
   }
   if (excluded.length) {
     process.stderr.write(`repin-release: left ${excluded.length} path(s) out of the manifest ` +
-      `(hidden entry, cache directory, test fixture, or a type other than ${[...RELEASE_EXTENSIONS].join(" ")}):\n`);
+      `(hidden entry, cache directory, or a type other than ${[...RELEASE_EXTENSIONS].join(" ")}):\n`);
     for (const relative of excluded.sort()) process.stderr.write(`  - ${relative}\n`);
   }
   process.stdout.write(`files: ${Object.keys(digests).length}\n`);

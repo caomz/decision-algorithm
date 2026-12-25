@@ -7,7 +7,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
-exports.run = function run() {
+exports.run = function run(modelId = "GLM-test") {
   const args = process.argv.slice(2);
 
   if (args.includes("--version")) {
@@ -42,7 +42,8 @@ exports.run = function run() {
   const denied = value("--disallowed-tools").split(",");
   const isolated = ["plan", "guarded"].includes(value("--mode")) && value("--workflow-mode") === "disabled" &&
     value("--toolsearch-mode") === "off" && value("--output-format") === "stream-json" &&
-    work !== home && path.dirname(work) === path.dirname(home) &&
+    work !== home && path.dirname(work) !== path.dirname(home) &&
+    path.basename(home).startsWith("zcode-home-") && path.dirname(home) === require("node:os").tmpdir() &&
     process.cwd() === fs.realpathSync(work) &&
     !process.env.ZCODE_MODEL && !process.env.FAKE_UNTRUSTED && !process.env.NODE_OPTIONS &&
     config.features.mcp === false && config.features.memory === false && config.features.subagent === false &&
@@ -58,7 +59,9 @@ exports.run = function run() {
   const sawReviewMaterial = prompt.includes("REVIEW_SCHEMA\n") || attachContents.some(bytes => bytes.includes(Buffer.from("REVIEW_SCHEMA\n")));
   const text = sawReviewMaterial ? JSON.stringify(review) : "ok";
   let output = "";
-  output += emit("session.updated", { messageCount: 3, iteration: 1, providerId: "fake-provider", modelId: "GLM-test", toolCount: 0 });
+  output += emit("session.updated", { messageCount: 3, iteration: 1, providerId: "fake-provider", modelId, toolCount: 0,
+    type: "model_request_started", querySource: "main_turn",
+    modelCall: { reasoning: { requestedLevel: "max", effectiveLevel: "unknown" } } });
   output += emit("session.updated", { querySource: "main_turn", stopReason: "stop", toolCallCount: 0 });
   output += emit("turn.completed", { response: text, resultType: "success", toolCallCount: 0 });
   output += JSON.stringify({ ...id, type: "result", response: text, projection: { status: "idle" }, usage: { inputTokens: 12, outputTokens: 4 } }) + "\n";

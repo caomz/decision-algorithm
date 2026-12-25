@@ -11,15 +11,10 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
-const { cleanEnv } = require("./support/env.js");
 
 const skillDir = path.resolve(__dirname, "..");
 const repin = path.join(skillDir, "scripts", "repin-release.js");
 const MARKER = ".gstack-cross-validation-release.json";
-// Evaluation fixtures live beside the skill but are never release content:
-// evaluator snapshots deliberately omit them, so a marker referencing them
-// would fail install verification on every such snapshot.
-const TEST_FIXTURES = ["test-prompts.json", "trigger-tests.json"];
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "mmx-repin-"));
 // Cleanup removes exactly what these tests created, one path at a time.
 const createdFiles = new Set();
@@ -81,7 +76,8 @@ const LEFT_OUT = {
 };
 // A left-out directory is reported once, not file by file.
 const REPORTED = ["agy/.git", "cross-validation/run.sh", "cross-validation/scripts/__pycache__",
-  "mmx/.DS_Store", "mmx/._SKILL.md", "mmx/CHANGES.MD", "mmx/SHA256SUMS.txt", "mmx/node_modules"];
+  "mmx/.DS_Store", "mmx/._SKILL.md", "mmx/CHANGES.MD", "mmx/SHA256SUMS.txt", "mmx/node_modules",
+  "mmx/tests/fixtures/batch-wrapper-preload.cjs", "mmx/tests/fixtures/native-budget-fixture.cjs"];
 
 function makeRelease({ leftOut = true, omit = [] } = {}) {
   const managed = path.join(root, `managed-${counter++}`);
@@ -94,14 +90,14 @@ function makeRelease({ leftOut = true, omit = [] } = {}) {
   return managed;
 }
 function runRepin(managed, ...args) {
-  const result = spawnSync(process.execPath, [repin, "--root", managed, ...args], { encoding: "utf8", timeout: 15000, env: cleanEnv() });
+  const result = spawnSync(process.execPath, [repin, "--root", managed, ...args], { encoding: "utf8", timeout: 15000 });
   const marker = path.join(managed, MARKER);
   if (fs.existsSync(marker)) createdFiles.add(marker);
   return { result, marker };
 }
 function installCheck(managed) {
   const run = spawnSync(process.execPath, [path.join(managed, "mmx", "scripts", "mmx-chat.js"),
-    "--prompt-file", path.join(managed, "missing-prompt.txt")], { encoding: "utf8", timeout: 15000, env: cleanEnv() });
+    "--prompt-file", path.join(managed, "missing-prompt.txt")], { encoding: "utf8", timeout: 15000 });
   const receipt = JSON.parse(run.stdout);
   assert.equal(receipt.cli_invoked, false);
   return receipt.status;
@@ -119,13 +115,10 @@ test("a re-pin pins the whole release and reports every path it leaves out", () 
   const { result, marker } = runRepin(managed);
   assert.equal(result.status, 0, result.stderr);
   const release = JSON.parse(fs.readFileSync(marker, "utf8"));
-  // Every release-type file of the release must be pinned. Evaluation fixtures
-  // are the exception: they are never release content (see TEST_FIXTURES).
-  const expected = [...Object.keys(SIBLINGS),
-    ...skillFiles().map(relative => `mmx/${relative}`)
-      .filter(relative => !TEST_FIXTURES.includes(path.basename(relative)))].sort();
-  assert.ok(!Object.keys(release.files).some(relative => TEST_FIXTURES.includes(path.basename(relative))),
-    "fixtures must not be pinned");
+  // Every file of the skill must be a release type. A new type is a decision
+  // for RELEASE_EXTENSIONS and the installer, not a silent gap in the marker.
+  const expected = [...Object.keys(SIBLINGS), ...skillFiles().map(relative => `mmx/${relative}`)
+    .filter(name => !REPORTED.includes(name))].sort();
   assert.deepEqual(Object.keys(release.files), expected);
   for (const name of expected) {
     assert.equal(release.files[name], sha256(fs.readFileSync(path.join(managed, ...name.split("/")))), name);
@@ -133,11 +126,8 @@ test("a re-pin pins the whole release and reports every path it leaves out", () 
   assert.equal(release.format, 1);
   assert.equal(release.state, "active");
   assert.equal(release.release_id, sha256(JSON.stringify(release.files)));
-  const reported = [...REPORTED, ...skillFiles()
-    .filter(relative => TEST_FIXTURES.includes(relative))
-    .map(relative => `mmx/${relative}`)];
-  assert.match(result.stderr, new RegExp(`left ${reported.length} path\\(s\\) out of the marker`));
-  for (const name of reported) assert.ok(result.stderr.includes(`  - ${name}\n`), name);
+  assert.match(result.stderr, new RegExp(`left ${REPORTED.length} path\\(s\\) out of the marker`));
+  for (const name of REPORTED) assert.ok(result.stderr.includes(`  - ${name}\n`), name);
   const skipped = ["mmx/bad name.md", ...(symlinked ? ["agy/linked.md"] : [])];
   assert.match(result.stderr, new RegExp(`skipped ${skipped.length} path\\(s\\) the wrapper cannot verify`));
   for (const name of skipped) assert.ok(result.stderr.includes(`  - ${name}\n`), name);
@@ -148,14 +138,29 @@ test("a re-pin pins the whole release and reports every path it leaves out", () 
   assert.equal(fs.readFileSync(marker, "utf8"), bytes);
 });
 
+test("a frozen base inventory retains its existing reviewed CJS pin", () => {
+  const managed = makeRelease();
+  const made = runRepin(managed);
+  assert.equal(made.result.status, 0, made.result.stderr);
+  const base = JSON.parse(fs.readFileSync(made.marker, "utf8"));
+  const name = "mmx/tests/fixtures/native-budget-fixture.cjs";
+  const content = fs.readFileSync(path.join(managed, name));
+  const files = { ...base.files, [name]: sha256(content) };
+  base.files = Object.fromEntries(Object.keys(files).sort().map(key => [key, files[key]]));
+  base.release_id = sha256(JSON.stringify(base.files));
+  const originalMarker = path.join(managed, "base.json");
+  put(managed, "base.json", JSON.stringify(base));
+  const updated = runRepin(managed, "--base-manifest", originalMarker);
+  assert.equal(updated.result.status, 0, updated.result.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(updated.marker, "utf8")).files[name], sha256(content));
+});
+
 test("files left out of the marker can change without locking the wrapper out", () => {
   const managed = makeRelease();
   assert.equal(runRepin(managed).result.status, 0);
   assert.equal(installCheck(managed), "usage_error");
   // What Python, Finder, a package manager or a checksum run does afterwards.
   for (const name of Object.keys(LEFT_OUT)) put(managed, name, `rewritten ${name}`);
-  // Fixtures are evaluation assets: rewriting one must not lock the wrapper.
-  put(managed, "mmx/test-prompts.json", "rewritten fixture\n");
   put(managed, "cross-validation/scripts/__pycache__/cross_validate.cpython-314.pyc", "recompiled");
   put(managed, "agy/._SKILL.md", "new AppleDouble file");
   assert.equal(installCheck(managed), "usage_error");

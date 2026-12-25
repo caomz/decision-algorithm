@@ -14,25 +14,6 @@ const DEFAULT_ROOT = path.join(os.homedir(), ".zmx", "locks");
 const DEFAULT_WAIT_MS = 120000;
 const POLL_MS = 100;
 
-function syncDirectory(dir) {
-  if (process.platform === "win32") return false;
-  const fd = fs.openSync(dir, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY || 0) | (fs.constants.O_NOFOLLOW || 0));
-  try {
-    if (!fs.fstatSync(fd).isDirectory()) throw slotError("MMX_SLOT_UNSAFE", "MMX slot sync target is not a directory");
-    fs.fsyncSync(fd);
-  } finally { fs.closeSync(fd); }
-  return true;
-}
-function syncCreatedPath(dir, firstCreated) {
-  syncDirectory(dir);
-  if (!firstCreated) return;
-  const stop = path.dirname(firstCreated);
-  for (let parent = path.dirname(dir); ; parent = path.dirname(parent)) {
-    syncDirectory(parent);
-    if (parent === stop || parent === path.dirname(parent)) break;
-  }
-}
-
 function slotError(code, message) {
   return Object.assign(new Error(message), { code });
 }
@@ -88,15 +69,13 @@ async function acquireMmxSlot(options = {}) {
   // No symlinks in the two managed directory components; avoid following a
   // user-supplied symlink at the exact lock namespace boundary.
   const namespace = path.join(root, "mmx");
-  const firstRoot = fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const rootStat = assertPrivateDirectory(root);
-  syncCreatedPath(root, firstRoot);
-  const firstNamespace = fs.mkdirSync(namespace, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(namespace, { recursive: true, mode: 0o700 });
   const namespaceStat = assertPrivateDirectory(namespace);
-  syncCreatedPath(namespace, firstNamespace);
 
   const lockDir = path.join(namespace, "slot-0");
-  const started = performance.now();
+  const started = Date.now();
   const ownerId = randomUUID();
   while (true) {
     if (signal?.aborted) throw slotError("MMX_SLOT_CANCELLED", "Waiting for the MMX slot was cancelled");
@@ -107,13 +86,9 @@ async function acquireMmxSlot(options = {}) {
       const lockStat = assertPrivateDirectory(lockDir);
       const ownerFile = path.join(lockDir, "owner.json");
       try {
-        const fd = fs.openSync(ownerFile, "wx", 0o600);
-        try {
-          fs.writeFileSync(fd, JSON.stringify({ format: 1, owner_id: ownerId, pid: process.pid, created_ms: Date.now() }) + "\n");
-          fs.fsyncSync(fd);
-        } finally { fs.closeSync(fd); }
-        syncDirectory(lockDir);
-        syncDirectory(namespace);
+        fs.writeFileSync(ownerFile, JSON.stringify({
+          format: 1, owner_id: ownerId, pid: process.pid, created_ms: Date.now(),
+        }) + "\n", { flag: "wx", mode: 0o600 });
       } catch (error) {
         try { fs.rmdirSync(lockDir); } catch {}
         throw slotError("MMX_SLOT_IO", "MMX slot owner record could not be written");
@@ -122,7 +97,7 @@ async function acquireMmxSlot(options = {}) {
       let released = false;
       return {
         path: lockDir,
-        waited_ms: performance.now() - started,
+        waited_ms: Date.now() - started,
         release() {
           if (released) return;
           // Never delete another process's lock after an unexpected replacement.
@@ -140,9 +115,7 @@ async function acquireMmxSlot(options = {}) {
             throw slotError("MMX_SLOT_UNSAFE", "MMX lock ownership changed");
           }
           fs.unlinkSync(ownerFile);
-          syncDirectory(lockDir);
           fs.rmdirSync(lockDir);
-          syncDirectory(namespace);
           released = true;
         },
       };
@@ -154,7 +127,7 @@ async function acquireMmxSlot(options = {}) {
         // A cooperating owner can release after mkdir sees EEXIST but before
         // lstat. The vanished directory is available again, not an I/O failure.
         if (statError.code === "ENOENT") {
-          if (performance.now() - started >= waitMs) {
+          if (Date.now() - started >= waitMs) {
             throw slotError("MMX_SLOT_BUSY", "MMX slot changed while waiting; acquisition deadline expired");
           }
           continue;
@@ -164,10 +137,10 @@ async function acquireMmxSlot(options = {}) {
       if (!st.isDirectory() || st.isSymbolicLink()) {
         throw slotError("MMX_SLOT_UNSAFE", "MMX slot is not a directory");
       }
-      if (performance.now() - started >= waitMs) {
+      if (Date.now() - started >= waitMs) {
         throw slotError("MMX_SLOT_BUSY", "MMX provider slot is occupied; the previous request may still be running");
       }
-      await sleep(Math.min(POLL_MS, Math.max(1, waitMs - (performance.now() - started))), signal);
+      await sleep(Math.min(POLL_MS, Math.max(1, waitMs - (Date.now() - started))), signal);
     }
   }
 }

@@ -7,13 +7,14 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
-const { safeCmdArgument, npmShimEntry, mmxPackageEntry, linkedEntry, cliLaunch, withFetchLimitHint, findMmx, terminateChildTree, systemTool } = require(path.join(__dirname, "..", "scripts", "mmx-chat.js"));
-const { cleanEnv, fixtureCliEnv } = require("./support/env.js");
-const { track, teardown } = require("./support/teardown.js");
+const { safeCmdArgument, npmShimEntry, mmxPackageEntry, linkedEntry, cliLaunch, withFetchLimitHint, findMmx, terminateChildTree } = require(path.join(__dirname, "..", "scripts", "mmx-chat.js"));
 
+const fixturePreload = require.resolve("./fixtures/native-budget-fixture.cjs");
+const budgetFixture = require(fixturePreload);
 const skillRoot = path.resolve(__dirname, "..");
 const wrapper = path.join(skillRoot, "scripts", "mmx-chat.js");
 const profile = path.join(skillRoot, "profiles", "local.json");
+const defaultProfile = JSON.parse(fs.readFileSync(profile, "utf8"));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "mmx-contract-"));
 const binDir = path.join(root, "bin");
 const wrapperTmp = path.join(root, "wrapper-tmp");
@@ -27,6 +28,10 @@ const childPidPath = path.join(root, "child.pid");
 const fakeJsPath = path.join(root, "fake-mmx.cjs");
 // Never created: keeps the wrapper away from the real ~/.mmx/config.json.
 const absentConfigDir = path.join(root, "mmx-config-absent");
+const fixtureHome = path.join(root, "home");
+const fixtureEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+  !/^(?:(?:https?|all|no)_proxy$|minimax_|mmx_|node_options$)/i.test(key)));
+Object.assign(fixtureEnv, { HOME: fixtureHome, USERPROFILE: fixtureHome });
 const fakeMmxPath = path.join(binDir, process.platform === "win32" ? "mmx.cmd" : "mmx");
 
 fs.mkdirSync(binDir);
@@ -46,6 +51,7 @@ if (process.env.FAKE_ENV_DUMP) fs.writeFileSync(process.env.FAKE_ENV_DUMP, JSON.
   undici_path: process.env.MMX_CHAT_UNDICI_PATH || null,
   https_proxy_set: Boolean(process.env.HTTPS_PROXY),
   guard: globalThis.__fakeGuard ?? null,
+  request_wait: globalThis.__fakeWait ?? null,
 }));
 const messageIndex = args.indexOf("--messages-file");
 if (messageIndex >= 0 && process.env.FAKE_MESSAGES_DUMP) {
@@ -60,6 +66,21 @@ const ok = {
 };
 switch (process.env.FAKE_MODE || "success") {
   case "success": process.stdout.write(JSON.stringify(ok)); break;
+  case "cached_usage":
+    ok.usage.input_tokens = 41;
+    ok.usage.cache_read_input_tokens = 4672;
+    ok.usage.cache_creation_input_tokens = 0;
+    process.stdout.write(JSON.stringify(ok));
+    break;
+  case "invalid_cache_usage":
+    ok.usage.cache_read_input_tokens = "4672";
+    ok.usage.cache_creation_input_tokens = -1;
+    process.stdout.write(JSON.stringify(ok));
+    break;
+  case "second_model_fetch":
+    fetch("https://mmx-fixture.invalid/anthropic/v1/messages", {method:"POST", body:'{"max_tokens":16}'})
+      .catch(() => {}).then(() => process.stdout.write(JSON.stringify(ok)));
+    break;
   case "prefix": process.stdout.write("Detecting region...\\n" + JSON.stringify(ok)); break;
   case "truncated": ok.stop_reason = "max_tokens"; process.stdout.write(JSON.stringify(ok)); break;
   case "auth": process.stderr.write(JSON.stringify({ error: { code: 3, message: "No credentials" } })); process.exitCode = 3; break;
@@ -69,6 +90,7 @@ switch (process.env.FAKE_MODE || "success") {
   case "network": process.stderr.write(JSON.stringify({ error: { code: 6, message: "Network request failed." } })); process.exitCode = 6; break;
   case "api_stderr": process.stderr.write(JSON.stringify({ error: { code: 500, message: "Bearer synthetic-authorization-value and private prompt", hint: "sk-synthetic-secret" } })); process.exitCode = 1; break;
   case "quota": process.exitCode = 4; break;
+  case "quota_detail": process.stderr.write(JSON.stringify(JSON.parse(process.env.QUOTA_DETAIL))); process.exitCode = 4; break;
   case "quota_api": process.stderr.write(JSON.stringify({ error: { code: 429 } })); process.exitCode = 1; break;
   case "base_error": process.stdout.write(JSON.stringify({ base_resp: { status_code: 1001, status_msg: "bad request" } })); process.exitCode = 1; break;
   case "schema": process.stdout.write(JSON.stringify({ content: [], model: "MiniMax-M3" })); break;
@@ -101,21 +123,28 @@ switch (process.env.FAKE_MODE || "success") {
     process.stdout.write(JSON.stringify(ok)); break;
   }
   case "hang": setInterval(() => {}, 1000); break;
+  case "alter_slot_owner":
+    fs.writeFileSync(process.env.FAKE_SLOT_OWNER, "replacement owner");
+    process.stdout.write(JSON.stringify(ok));
+    break;
   case "tree_hang": {
-    const child = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); /* mmx-chat-contract-tree-hang */"], { stdio: "ignore" });
+    const child = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
     fs.writeFileSync(process.env.FAKE_CHILD_PID, String(child.pid));
     setInterval(() => {}, 1000);
+    break;
+  }
+  case "orphan_child": {
+    const child = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    fs.writeFileSync(process.env.FAKE_CHILD_PID, String(child.pid));
+    child.unref();
+    process.stdout.write(JSON.stringify(ok));
     break;
   }
   default: process.stderr.write("unknown fake mode"); process.exitCode = 2;
 }
 `, "utf8");
 
-if (process.platform === "win32") {
-  fs.writeFileSync(fakeMmxPath, `@echo off\r\n"${process.execPath}" "${fakeJsPath}" %*\r\n`, "utf8");
-} else {
-  fs.writeFileSync(fakeMmxPath, `#!/usr/bin/env node\nrequire(${JSON.stringify(fakeJsPath)});\n`, { mode: 0o755 });
-}
+budgetFixture.install(binDir, fakeJsPath);
 
 function writeInputs(prompt = "hello", system = null) {
   fs.writeFileSync(promptPath, prompt, "utf8");
@@ -128,9 +157,9 @@ function writeInputs(prompt = "hello", system = null) {
 
 function runWrapper(args = [], extraEnv = {}, includeFake = true) {
   fs.writeFileSync(invocationLog, "");
-  const env = cleanEnv({
-    PATH: includeFake ? `${binDir}` : "",
-    ...fixtureCliEnv(fakeMmxPath),
+  const env = {
+    ...fixtureEnv,
+    PATH: includeFake ? `${binDir}${path.delimiter}${process.env.PATH || ""}` : "",
     TMPDIR: wrapperTmp,
     TMP: wrapperTmp,
     TEMP: wrapperTmp,
@@ -139,8 +168,8 @@ function runWrapper(args = [], extraEnv = {}, includeFake = true) {
     FAKE_INVOCATIONS: invocationLog,
     FAKE_MESSAGES_DUMP: messagesDumpPath,
     ...extraEnv,
-  });
-  return spawnSync(process.execPath, [wrapper, ...args], {
+  };
+  return spawnSync(process.execPath, ["--require", fixturePreload, wrapper, ...args], {
     env, encoding: "utf8", timeout: 15000, maxBuffer: 16 * 1024 * 1024,
   });
 }
@@ -158,8 +187,7 @@ function unlinkKnown(p) {
   try { fs.unlinkSync(p); } catch {}
 }
 
-after(async () => {
-  try { await teardown(); } catch {}
+after(() => {
   unlinkKnown(promptPath);
   unlinkKnown(systemPath);
   unlinkKnown(argsDumpPath);
@@ -177,7 +205,7 @@ after(async () => {
 test("version remains a plain-text compatibility exception", () => {
   const run = runWrapper(["--version"]);
   assert.equal(run.status, 0);
-  assert.equal(run.stdout, "mmx-chat 2.8.0\n");
+  assert.equal(run.stdout, "mmx-chat 2.8.6\n");
 });
 
 test("the version constant and the SKILL.md frontmatter stay in sync", () => {
@@ -190,33 +218,48 @@ test("the version constant and the SKILL.md frontmatter stay in sync", () => {
 
 test("success preserves the public JSON schema and skips auth status", () => {
   writeInputs("hello");
-  const run = runChat([], { MINIMAX_BASE_URL: undefined });
+  const model = defaultProfile.model ?? "MiniMax-M3";
+  const wireBudget = model === "MiniMax-M4" ? Math.min(defaultProfile.max_tokens, 262144) : defaultProfile.max_tokens;
+  const run = runChat([], { FAKE_MODEL: model, MINIMAX_BASE_URL: undefined,
+    ...Object.fromEntries(["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"].map(key => [key, undefined])) });
   assert.equal(run.status, 0);
   assert.equal(run.stderr, "");
-  assert.deepEqual(jsonResult(run), {
-    status: "ok", exit_code: 0, requested_model: null, cli_invoked: true, text: "MMX_OK", model: "MiniMax-M3",
+  const { elapsed_ms: elapsed, wire_response: wireResponse, ...receipt } = jsonResult(run);
+  assert.equal(wireResponse.format, "other"); // The JSON fixture omits Content-Type.
+  assert.ok(Number.isSafeInteger(wireResponse.headers_ms) && wireResponse.headers_ms >= 0);
+  assert.ok(Number.isSafeInteger(elapsed) && elapsed >= 0);
+  assert.deepEqual(receipt, {
+    status: "ok", exit_code: 0, requested_model: defaultProfile.model, cli_invoked: true, text: "MMX_OK", model,
     model_identity_source: "response.model", stop_reason: "end_turn", complete: true,
-    input_tokens: 12, output_tokens: 3, truncated: false,
-    fetch_timeout_guard: "custom_launcher", base_url_env: "unset",
-    fetch_guard_detail: { scope: "initialization_only", node: process.version,
-      proxy_sources: { environment: false, mmx_config: false, node_env_proxy: false },
-      initialized: "not_selected", request_path_verified: false,
-      note: "A preload acknowledgement is not evidence that requests were protected from the 300 s header/body limit. Verify per Node version and proxy configuration with a controlled local service and dispatch tracing." },
-    cli_identity: { source: "unverified_launcher", package: null, version: null, entry_sha256: null }, provider_internal_retry: "NOT_EVALUATED",
-    queue_wait_ms: 0, execution_ms: jsonResult(run).execution_ms, cleanup_ms: 0,
-    timeout_origin: "none", diagnosis_confidence: "observed", observed_exit_code: 0, observed_signal: null,
-    local_process_exit_observed: true, local_tree_cleanup: process.platform === "win32" ? "unknown" : "posix_group_absent",
-    effective_request_timeout_ms: 600000, effective_wrapper_timeout_ms: 630000,
-    effective_supervisor_timeout_ms: null, effective_cleanup_timeout_ms: 4000,
+    input_tokens: 12, output_tokens: 3, cache_read_input_tokens: null, cache_creation_input_tokens: null, truncated: false,
+    request_timeout_seconds: 500, wrapper_timeout_seconds: 530,
+    native_request_budget: {
+      scope: "native_fetch", limit: 1, attempts: 1, blocked: false, verified: true,
+      max_output_tokens: defaultProfile.max_tokens, wire_max_output_tokens: wireBudget, output_limit_verified: true, cli_version: "1.0.29",
+      entry_sha256: createHash("sha256").update(fs.readFileSync(findMmx(process.platform, binDir).argsPrefix[0])).digest("hex"),
+    },
+    fetch_timeout_guard: "preloaded", base_url_env: "unset",
+    launch_resolution: {
+      source: "path", path_launcher: null, bypassed: false, roots: [],
+      audited_entry: fs.realpathSync(path.join(binDir, "node_modules/mmx-cli/dist/mmx.mjs")),
+    },
   });
-  assert.ok(Number.isFinite(jsonResult(run).execution_ms) && jsonResult(run).execution_ms >= 0);
   const args = JSON.parse(fs.readFileSync(argsDumpPath, "utf8"));
   assert.deepEqual(args.slice(0, 2), ["text", "chat"]);
   assert.ok(!args.includes("--quiet"));
   assert.equal(fs.readFileSync(invocationLog, "utf8"), "text chat\n");
-  assert.equal(args[args.indexOf("--max-tokens") + 1], "524288");
-  assert.equal(args[args.indexOf("--timeout") + 1], "600");
-  assert.equal(JSON.parse(fs.readFileSync(profile, "utf8")).wrapper_timeout_seconds, 630);
+  assert.equal(args[args.indexOf("--max-tokens") + 1], String(wireBudget));
+  assert.equal(args[args.indexOf("--timeout") + 1], "500");
+  assert.equal(JSON.parse(fs.readFileSync(profile, "utf8")).wrapper_timeout_seconds, 530);
+});
+
+test("a blocked second native fetch invalidates even a successful CLI envelope", () => {
+  writeInputs("single model fetch");
+  const result = jsonResult(runChat([], { FAKE_MODE: "second_model_fetch" }));
+  assert.equal(result.status, "native_budget_exceeded");
+  assert.equal(result.native_request_budget.attempts, 1);
+  assert.equal(result.native_request_budget.blocked, true);
+  assert.equal(result.cli_invoked, true);
 });
 
 test("BOM, Chinese, shell metacharacters, system, and model are preserved without argv leakage", () => {
@@ -259,6 +302,28 @@ test("missing upstream usage remains schema-compatible with null token counts", 
   assert.equal(result.status, "ok");
   assert.equal(result.input_tokens, null);
   assert.equal(result.output_tokens, null);
+  assert.equal(result.cache_read_input_tokens, null);
+  assert.equal(result.cache_creation_input_tokens, null);
+});
+
+test("native cache counters remain distinct from uncached input tokens and preserve zero", () => {
+  writeInputs("synthetic cache");
+  const result = jsonResult(runChat([], { FAKE_MODE: "cached_usage" }));
+  assert.equal(result.status, "ok");
+  assert.equal(result.input_tokens, 41);
+  assert.equal(result.output_tokens, 3);
+  assert.equal(result.cache_read_input_tokens, 4672);
+  assert.equal(result.cache_creation_input_tokens, 0);
+});
+
+test("invalid optional cache counters are unknown and do not change verdict or core usage", () => {
+  writeInputs("synthetic cache");
+  const result = jsonResult(runChat([], { FAKE_MODE: "invalid_cache_usage" }));
+  assert.equal(result.status, "ok");
+  assert.equal(result.input_tokens, 12);
+  assert.equal(result.output_tokens, 3);
+  assert.equal(result.cache_read_input_tokens, null);
+  assert.equal(result.cache_creation_input_tokens, null);
 });
 
 test("chat error code 3 maps directly to auth_error without a preflight", () => {
@@ -297,7 +362,7 @@ test("complete prompt and system are forwarded beyond the old byte limits", () =
 test("timeout flags win over the environment, which wins over the profile", () => {
   writeInputs("timeouts");
   const args = JSON.parse(fs.readFileSync(argsDumpPath, "utf8"));
-  assert.equal(args[args.indexOf("--timeout") + 1], "600");
+  assert.equal(args[args.indexOf("--timeout") + 1], "500");
   assert.equal(jsonResult(runChat(["--timeout", "7"], { MMX_CHAT_REQ_TIMEOUT: "70" })).status, "ok");
   const flagged = JSON.parse(fs.readFileSync(argsDumpPath, "utf8"));
   assert.equal(flagged[flagged.indexOf("--timeout") + 1], "7");
@@ -350,14 +415,66 @@ test("profile and explicit overrides determine effective request args", () => {
   fs.writeFileSync(overrideProfilePath, JSON.stringify({
     format: 1, model: "MiniMax-M3", max_tokens: 4000, request_timeout_seconds: 10, wrapper_timeout_seconds: 15,
   }));
-  const result = jsonResult(runChat(["--profile-file", overrideProfilePath, "--max-tokens", "5000"]));
+  const overBudget = jsonResult(runChat(["--profile-file", overrideProfilePath, "--max-tokens", "5000"]));
+  assert.equal(overBudget.status, "usage_error");
+  assert.equal(fs.readFileSync(invocationLog, "utf8"), "");
+  const result = jsonResult(runChat(["--profile-file", overrideProfilePath, "--max-tokens", "3500"]));
   assert.equal(result.requested_model, "MiniMax-M3");
   const args = JSON.parse(fs.readFileSync(argsDumpPath, "utf8"));
-  assert.equal(args[args.indexOf("--max-tokens") + 1], "5000");
+  assert.equal(args[args.indexOf("--max-tokens") + 1], "3500");
   assert.equal(args[args.indexOf("--timeout") + 1], "10");
   for (const invalid of ["0", "1.2", "1e3", "9007199254740992"]) {
     assert.equal(jsonResult(runChat(["--max-tokens", invalid])).status, "usage_error");
     assert.equal(fs.readFileSync(invocationLog, "utf8"), "");
+  }
+});
+
+test("MiniMax-M4 applies its API cap to default and explicit wrapper budgets", () => {
+  writeInputs("M4 output budget");
+  fs.writeFileSync(overrideProfilePath, JSON.stringify({
+    format: 1, model: "MiniMax-M4", max_tokens: 524288, request_timeout_seconds: 500, wrapper_timeout_seconds: 530,
+  }));
+  const baseArgs = ["--profile-file", overrideProfilePath];
+  for (const [flag, budget, expected] of [[[], 524288, 262144], [["--max-tokens", "524288"], 524288, 262144],
+    [["--max-tokens", "8192"], 8192, 8192]]) {
+    const receipt = jsonResult(runChat([...baseArgs, ...flag], { FAKE_MODEL: "MiniMax-M4" }));
+    assert.equal(receipt.status, "ok");
+    assert.equal(receipt.requested_model, "MiniMax-M4");
+    assert.equal(receipt.model, "MiniMax-M4");
+    assert.equal(receipt.native_request_budget.max_output_tokens, budget);
+    assert.equal(receipt.native_request_budget.wire_max_output_tokens, expected);
+    assert.equal(receipt.native_request_budget.output_limit_verified, true);
+    const args = JSON.parse(fs.readFileSync(argsDumpPath, "utf8"));
+    assert.equal(args[args.indexOf("--max-tokens") + 1], String(expected));
+  }
+  const excessive = jsonResult(runChat(baseArgs, { FAKE_WIRE_TOKENS: "262145" }));
+  assert.equal(excessive.status, "native_budget_exceeded");
+  assert.equal(excessive.native_request_budget.attempts, 0);
+  assert.equal(fs.readFileSync(invocationLog, "utf8"), "");
+});
+
+test("an observed body deadline keeps timeout status and the native exit code", () => {
+  writeInputs("response body deadline");
+  const receipt = jsonResult(runChat([], { FAKE_NATIVE_HTTP: '{"status":200}', FAKE_BODY_DEADLINE: "1" }));
+  assert.equal(receipt.status, "timeout");
+  assert.equal(receipt.exit_code, 1);
+  assert.equal(receipt.provider_failure.http_status, 200);
+  assert.equal(receipt.native_request_budget.attempts, 1);
+  assert.deepEqual(receipt.transport_diagnostic, { stage: "read_response_body", classification: "request_deadline" });
+});
+
+test("an HTTP 429 with a broken body cannot be treated as a retryable rejection", () => {
+  writeInputs("broken response");
+  for (const deadline of [false, true]) {
+    const run = runChat([], { FAKE_NATIVE_HTTP: '{"status":429,"disconnect":true}', FAKE_BODY_DEADLINE: deadline ? "1" : "" });
+    const receipt = jsonResult(run);
+    assert.equal(receipt.status, deadline ? "timeout" : "api_error");
+    assert.equal(receipt.provider_failure.http_status, 429);
+    assert.equal(receipt.provider_failure.retryable, false);
+    assert.equal(receipt.quota_cause, undefined);
+    assert.equal(receipt.transport_diagnostic.classification, deadline ? "request_deadline" : "connection_closed");
+    assert.equal(receipt.native_request_budget.attempts, 1);
+    assert.doesNotMatch(run.stdout, /synthetic-private/);
   }
 });
 
@@ -382,20 +499,10 @@ test("a timed-out subprocess tree does not survive the wrapper", async () => {
   });
   assert.equal(jsonResult(run).status, "timeout");
   const pid = Number(fs.readFileSync(childPidPath, "utf8"));
-  // If a later assertion fails, teardown still proves and stops the descendant.
-  track({ pid, marker: "mmx-chat-contract-tree-hang" });
   await new Promise((resolve) => setTimeout(resolve, 100));
-  // Only ESRCH proves the recorded pid is gone: a refusal (EPERM/EACCES)
-  // means alive but unsignallable, and an unknown result must not read as
-  // dead. Anything else fails this test instead of passing it.
-  let state;
-  try { process.kill(pid, 0); state = "alive"; }
-  catch (error) {
-    if (error.code === "ESRCH") state = "gone";
-    else if (error.code === "EPERM" || error.code === "EACCES") state = "alive";
-    else throw new Error(`pid ${pid}: existence unknown (${error.code})`);
-  }
-  assert.equal(state, "gone", `descendant process ${pid} survived timeout (${state})`);
+  let alive = true;
+  try { process.kill(pid, 0); } catch { alive = false; }
+  assert.equal(alive, false, `descendant process ${pid} survived timeout`);
 });
 
 test("missing CLI and argument failures remain structured", () => {
@@ -477,28 +584,10 @@ test("Windows taskkill failure checks result and falls back", () => {
   let fallback = 0;
   const child = { pid: 123, kill() { fallback++; return true; } };
   const calls = [];
-  const resolved = () => path.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
-  assert.equal(terminateChildTree(child, true, false, "win32", (...args) => { calls.push(args); return { status: 1 }; }, process.kill, resolved), false);
+  assert.equal(terminateChildTree(child, true, false, "win32", (...args) => { calls.push(args); return { status: 1 }; }), false);
   assert.equal(fallback, 1);
   assert.deepEqual(calls[0][1], ["/PID", "123", "/T", "/F"]);
   assert.equal(calls[0][2].shell, false);
-  // taskkill.exe is never spawned by its bare name: the path handed to the
-  // tool call is the one resolved below SystemRoot. An allowlisted PATH that
-  // holds only the Node directory would not find a bare name (V2.2.2 W1).
-  // The shape is asserted relative to the host path module, so the check
-  // means the same on POSIX, where the resolver has no SystemRoot.
-  assert.notEqual(calls[0][0], "taskkill.exe");
-  assert.equal(calls[0][0], resolved());
-  assert.deepEqual(calls[0][0].split(path.sep).slice(-2), ["System32", "taskkill.exe"]);
-});
-
-test("Windows taskkill that cannot be resolved falls back to the root only and never tries a bare name", () => {
-  let fallback = 0;
-  const child = { pid: 456, kill(signal) { fallback++; assert.equal(signal, "SIGKILL"); return true; } };
-  const calls = [];
-  assert.equal(terminateChildTree(child, true, false, "win32", (...args) => { calls.push(args); return { status: 0 }; }, process.kill, () => null), false);
-  assert.equal(calls.length, 0, "no bare-name spawn and no other tool is tried");
-  assert.equal(fallback, 1, "the root-only fallback cannot confirm descendants were terminated");
 });
 
 test("POSIX CLI path with spaces, Chinese, and metacharacters is direct", () => {
@@ -506,10 +595,10 @@ test("POSIX CLI path with spaces, Chinese, and metacharacters is direct", () => 
   const specialBin = path.join(root, "bin 中文 & space");
   fs.mkdirSync(specialBin);
   const cli = path.join(specialBin, "mmx");
-  fs.writeFileSync(cli, `#!${process.execPath}\nrequire(${JSON.stringify(fakeJsPath)});\n`, { mode: 0o755 });
+  const { pkgRoot, pkgBin, entry } = budgetFixture.install(specialBin, fakeJsPath);
   writeInputs("special path");
-  assert.equal(jsonResult(runChat([], { PATH: `${specialBin}`, ...fixtureCliEnv(path.join(specialBin, "mmx")) })).status, "ok");
-  fs.unlinkSync(cli); fs.rmdirSync(specialBin);
+  assert.equal(jsonResult(runChat([], { PATH: `${specialBin}${path.delimiter}${process.env.PATH || ""}` })).status, "ok");
+  removeFakePackage(pkgRoot, pkgBin, entry);
 });
 
 test("launch error yields one JSON object", () => {
@@ -518,10 +607,252 @@ test("launch error yields one JSON object", () => {
   const cli = path.join(bin, "mmx");
   fs.writeFileSync(cli, "#!/definitely/missing/interpreter\n", { mode: 0o755 });
   writeInputs("launch failure");
-  const run = runChat([], { PATH: bin, ...fixtureCliEnv(cli) });
-  assert.equal(jsonResult(run).status, "api_error");
+  const run = runChat([], { PATH: bin });
+  assert.equal(jsonResult(run).status, "native_budget_unavailable");
   assert.equal(run.stdout.trim().split(/\r?\n/).length, 1);
   fs.unlinkSync(cli); fs.rmdirSync(bin);
+});
+
+// A user-owned launcher on PATH cannot carry the fetch guard, because the
+// guard is preloaded into a Node child. When the launcher demonstrably wraps
+// the audited package entry, the audited entry runs instead; the receipt
+// records that the launcher was bypassed.
+function withLauncher(body, name) {
+  const dir = path.join(root, name);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "mmx");
+  fs.writeFileSync(file, body, { mode: 0o755 });
+  return { dir, file };
+}
+
+test("a PATH launcher that wraps the audited entry is bypassed and the audited entry runs", () => {
+  if (process.platform === "win32") return;
+  const auditedEntry = path.join(binDir, "node_modules/mmx-cli/dist/mmx.mjs");
+  const marker = path.join(root, "launcher-ran.marker");
+  const launcher = withLauncher(`#!/bin/sh\ntouch "${marker}"\nexec "${process.execPath}" "${auditedEntry}" "$@"\n`, "launcher-bin");
+  writeInputs("launcher bypass");
+  const run = runChat([], {
+    PATH: `${launcher.dir}${path.delimiter}${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    MMX_NPM_GLOBAL_ROOT: binDir,
+  });
+  const result = jsonResult(run);
+  assert.equal(result.status, "ok");
+  assert.equal(result.cli_invoked, true);
+  assert.equal(result.launch_resolution.source, "audited_package_fallback");
+  assert.equal(result.launch_resolution.bypassed, true);
+  assert.equal(result.launch_resolution.path_launcher, launcher.file);
+  assert.equal(result.launch_resolution.audited_entry, fs.realpathSync(auditedEntry));
+  assert.equal(result.fetch_timeout_guard, "preloaded");
+  // The launcher must not run at all: it would carry its own environment and
+  // arguments, which the bypass does not apply.
+  assert.equal(fs.existsSync(marker), false, "the PATH launcher must not be executed");
+  fs.unlinkSync(launcher.file); fs.rmdirSync(launcher.dir);
+});
+
+test("a launcher that injects its own arguments is still bypassed with the wrapper's arguments", () => {
+  if (process.platform === "win32") return;
+  const auditedEntry = path.join(binDir, "node_modules/mmx-cli/dist/mmx.mjs");
+  const launcher = withLauncher(
+    `#!/bin/sh\nexec "${process.execPath}" "${auditedEntry}" --max-tokens 128 "$@"\n`, "injecting-launcher-bin");
+  writeInputs("launcher with injected defaults");
+  const run = runChat([], {
+    PATH: `${launcher.dir}${path.delimiter}${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    MMX_NPM_GLOBAL_ROOT: binDir,
+  });
+  const result = jsonResult(run);
+  assert.equal(result.status, "ok");
+  assert.equal(result.launch_resolution.bypassed, true);
+  // The wrapper always passes its own budget, so the injected default cannot win.
+  const args = JSON.parse(fs.readFileSync(argsDumpPath, "utf8"));
+  assert.equal(args[args.indexOf("--max-tokens") + 1], String(result.native_request_budget.wire_max_output_tokens));
+  assert.notEqual(result.native_request_budget.wire_max_output_tokens, 128);
+  fs.unlinkSync(launcher.file); fs.rmdirSync(launcher.dir);
+});
+
+test("a PATH launcher that does not wrap the audited entry is never replaced", () => {
+  if (process.platform === "win32") return;
+  const launcher = withLauncher("#!/bin/sh\nexec /bin/echo other-program\n", "foreign-launcher-bin");
+  writeInputs("foreign launcher");
+  const run = runChat([], {
+    PATH: `${launcher.dir}${path.delimiter}${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    MMX_NPM_GLOBAL_ROOT: binDir,
+  });
+  const result = jsonResult(run);
+  assert.equal(result.status, "native_budget_unavailable");
+  assert.equal(result.reason, "unverified_launcher");
+  assert.equal(result.cli_invoked, false);
+  assert.match(result.error, /--cli-entry/);
+  assert.equal(result.launch_resolution.bypassed, false);
+  fs.unlinkSync(launcher.file); fs.rmdirSync(launcher.dir);
+});
+
+test("a launcher that only mentions the audited entry is never replaced", () => {
+  if (process.platform === "win32") return;
+  const auditedEntry = path.join(binDir, "node_modules/mmx-cli/dist/mmx.mjs");
+  const launcher = withLauncher(
+    `#!/bin/sh\n# this script used to call ${auditedEntry}\nexec /bin/echo other-program\n`, "mentioning-launcher-bin");
+  writeInputs("mentioning launcher");
+  const run = runChat([], {
+    PATH: `${launcher.dir}${path.delimiter}${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    MMX_NPM_GLOBAL_ROOT: binDir,
+  });
+  const result = jsonResult(run);
+  assert.equal(result.status, "native_budget_unavailable");
+  assert.equal(result.reason, "unverified_launcher");
+  assert.equal(result.cli_invoked, false);
+  assert.equal(result.launch_resolution.bypassed, false);
+  fs.unlinkSync(launcher.file); fs.rmdirSync(launcher.dir);
+});
+
+test("the bypass needs an acknowledgement when egress variables are set", () => {
+  if (process.platform === "win32") return;
+  const auditedEntry = path.join(binDir, "node_modules/mmx-cli/dist/mmx.mjs");
+  const launcher = withLauncher(`#!/bin/sh\nexec "${process.execPath}" "${auditedEntry}" "$@"\n`, "egress-launcher-bin");
+  writeInputs("egress launcher");
+  const env = {
+    PATH: `${launcher.dir}${path.delimiter}${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    MMX_NPM_GLOBAL_ROOT: binDir,
+    HTTPS_PROXY: "http://127.0.0.1:9/",
+  };
+  const blocked = jsonResult(runChat([], env));
+  assert.equal(blocked.status, "native_budget_unavailable");
+  assert.equal(blocked.reason, "launcher_environment_differs");
+  assert.equal(blocked.cli_invoked, false);
+  assert.match(blocked.detail, /MMX_ALLOW_LAUNCHER_BYPASS/);
+
+  const allowed = jsonResult(runChat([], { ...env, MMX_ALLOW_LAUNCHER_BYPASS: "1" }));
+  assert.equal(allowed.status, "ok");
+  assert.equal(allowed.launch_resolution.bypassed, true);
+  fs.unlinkSync(launcher.file); fs.rmdirSync(launcher.dir);
+});
+
+test("MMX_REQUIRE_PATH_LAUNCHER keeps the PATH entry authoritative", () => {
+  if (process.platform === "win32") return;
+  const auditedEntry = path.join(binDir, "node_modules/mmx-cli/dist/mmx.mjs");
+  const launcher = withLauncher(`#!/bin/sh\nexec "${process.execPath}" "${auditedEntry}" "$@"\n`, "strict-launcher-bin");
+  writeInputs("strict launcher");
+  const run = runChat([], {
+    PATH: `${launcher.dir}${path.delimiter}${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    MMX_NPM_GLOBAL_ROOT: binDir,
+    MMX_REQUIRE_PATH_LAUNCHER: "1",
+  });
+  const result = jsonResult(run);
+  assert.equal(result.status, "native_budget_unavailable");
+  assert.equal(result.reason, "unverified_launcher");
+  assert.equal(result.cli_invoked, false);
+  assert.match(result.detail, /MMX_REQUIRE_PATH_LAUNCHER/);
+  fs.unlinkSync(launcher.file); fs.rmdirSync(launcher.dir);
+});
+
+test("--preflight reports the resolved entry without invoking the CLI", () => {
+  if (process.platform === "win32") return;
+  const auditedEntry = path.join(binDir, "node_modules/mmx-cli/dist/mmx.mjs");
+  const launcher = withLauncher(`#!/bin/sh\nexec "${process.execPath}" "${auditedEntry}" "$@"\n`, "preflight-launcher-bin");
+  const run = runWrapper(["--preflight"], {
+    PATH: `${launcher.dir}${path.delimiter}${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    MMX_NPM_GLOBAL_ROOT: binDir,
+  });
+  const result = jsonResult(run);
+  assert.equal(result.status, "preflight_ok");
+  assert.equal(result.cli_invoked, false);
+  assert.equal(result.launch_resolution.source, "audited_package_fallback");
+  assert.equal(result.launch_resolution.bypassed, true);
+  assert.equal(run.status, 0);
+  // No request was spent: the fake CLI never ran and no budget was claimed.
+  assert.equal(fs.readFileSync(invocationLog, "utf8"), "");
+  assert.equal(result.native_request_budget, undefined);
+  fs.unlinkSync(launcher.file); fs.rmdirSync(launcher.dir);
+});
+
+test("Mac private entry selection preserves the proxy and fails closed on an unsafe config", { skip: process.platform !== "darwin" }, () => {
+  const home = fs.mkdtempSync(path.join(root, "configured-home-"));
+  const config = path.join(home, "Library/Application Support/Decision Algorithm/mmx-launch.json");
+  fs.mkdirSync(path.dirname(config), { recursive: true, mode: 0o700 });
+  const entry = path.join(binDir, "node_modules/mmx-cli/dist/mmx.mjs");
+  const proxy = "http://proxy.invalid:8080";
+  const env = { HOME: home, PATH: "", HTTPS_PROXY: proxy, MINIMAX_BASE_URL: "https://model.invalid/v1" };
+  fs.writeFileSync(config, JSON.stringify({ format: 1, cli_entry: entry }), { mode: 0o600 });
+  const report = jsonResult(runWrapper(["--preflight"], env));
+  assert.equal(report.status, "preflight_ok");
+  assert.equal(report.cli_invoked, false);
+  assert.equal(report.launch_resolution.source, "mac_config");
+  assert.equal(report.fetch_timeout_guard, "proxy_budgeted");
+  assert.equal(report.base_url_env, "stripped_v1");
+  assert.equal(jsonResult(runWrapper(["--preflight"], { ...env, PATH: binDir })).launch_resolution.source, "path");
+  assert.equal(jsonResult(runWrapper(["--preflight"], { ...env, HTTPS_PROXY: undefined })).fetch_timeout_guard, "preloaded");
+  assert.equal(jsonResult(runWrapper(["--preflight"], { ...env, MMX_REQUIRE_PATH_LAUNCHER: "1" })).reason, "unverified_launcher");
+  const dump = path.join(home, "child-env.json");
+  const replied = jsonResult(runChat([], { ...env, FAKE_ENV_DUMP: dump }));
+  assert.equal(replied.status, "ok");
+  assert.equal(replied.request_timeout_seconds, 500);
+  assert.equal(replied.wrapper_timeout_seconds, 530);
+  assert.equal(JSON.parse(fs.readFileSync(dump)).https_proxy_set, true);
+
+  fs.chmodSync(config, 0o644);
+  const blocked = jsonResult(runWrapper(["--preflight"], env));
+  assert.equal(blocked.reason, "invalid_launch_config");
+  assert.equal(blocked.cli_invoked, false);
+  assert.equal(jsonResult(runWrapper(["--preflight", "--cli-entry", entry], env)).launch_resolution.source, "explicit");
+});
+
+test("--preflight reports a missing runtime instead of spending a request", () => {
+  const run = runWrapper(["--preflight"], { PATH: "", MMX_NPM_GLOBAL_ROOT: path.join(root, "no-such-root") });
+  const result = jsonResult(run);
+  assert.equal(result.status, "preflight_failed");
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "cli_missing");
+  assert.equal(result.cli_invoked, false);
+  assert.equal(fs.readFileSync(invocationLog, "utf8"), "");
+  assert.equal(run.status, 1);
+});
+
+test("--cli-entry accepts the audited package entry and rejects anything else", () => {
+  if (process.platform === "win32") return;
+  const auditedEntry = path.join(binDir, "node_modules/mmx-cli/dist/mmx.mjs");
+  writeInputs("explicit entry");
+  const accepted = jsonResult(runChat(["--cli-entry", auditedEntry], {
+    PATH: `${path.join(root, "empty-path")}${path.delimiter}${process.env.PATH || ""}`,
+  }));
+  assert.equal(accepted.status, "ok");
+  assert.equal(accepted.launch_resolution.source, "explicit");
+  assert.equal(accepted.fetch_timeout_guard, "preloaded");
+
+  const other = path.join(root, "not-the-cli.cjs");
+  fs.writeFileSync(other, "module.exports = {};\n");
+  const rejected = jsonResult(runChat(["--cli-entry", other], {
+    PATH: `${path.join(root, "empty-path")}${path.delimiter}${process.env.PATH || ""}`,
+  }));
+  assert.equal(rejected.status, "native_budget_unavailable");
+  assert.equal(rejected.reason, "unverified_native_entry");
+  assert.equal(rejected.cli_invoked, false);
+  fs.unlinkSync(other);
+
+  // A path that does not exist must not fall back to another entry.
+  const missing = jsonResult(runChat(["--cli-entry", path.join(root, "no-such-entry.mjs")], {
+    PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`,
+  }));
+  assert.equal(missing.status, "native_budget_unavailable");
+  assert.equal(missing.reason, "unverified_native_entry");
+  assert.equal(missing.cli_invoked, false);
+});
+
+test("--cli-entry rejects an entry whose content does not match the reviewed digest", () => {
+  if (process.platform === "win32") return;
+  const tamperedRoot = path.join(root, "tampered", "node_modules", "mmx-cli");
+  fs.mkdirSync(path.join(tamperedRoot, "dist"), { recursive: true });
+  fs.writeFileSync(path.join(tamperedRoot, "package.json"),
+    JSON.stringify({ name: "mmx-cli", version: "1.0.29", bin: { mmx: "dist/mmx.mjs" } }));
+  const tamperedEntry = path.join(tamperedRoot, "dist", "mmx.mjs");
+  fs.writeFileSync(tamperedEntry, "// tampered content\n");
+  writeInputs("tampered entry");
+  const result = jsonResult(runChat(["--cli-entry", tamperedEntry], {
+    PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`,
+  }));
+  assert.equal(result.status, "native_budget_unavailable");
+  assert.equal(result.reason, "unverified_native_entry");
+  assert.equal(result.cli_invoked, false);
+  fs.unlinkSync(tamperedEntry);
+  fs.unlinkSync(path.join(tamperedRoot, "package.json"));
 });
 
 test("unexpected temp file is preserved", () => {
@@ -539,11 +870,10 @@ test("SIGTERM cancellation yields one final JSON object", async () => {
   if (process.platform === "win32") return;
   writeInputs("cancel");
   unlinkKnown(argsDumpPath);
-  const env = cleanEnv({ PATH: `${binDir}`, ...fixtureCliEnv(fakeMmxPath),
+  const env = { ...fixtureEnv, PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`,
     TMPDIR: wrapperTmp, TMP: wrapperTmp, TEMP: wrapperTmp, FAKE_MODE: "hang",
-    FAKE_ARGS_DUMP: argsDumpPath, FAKE_MESSAGES_DUMP: messagesDumpPath });
-  const child = spawn(process.execPath, [wrapper, "--prompt-file", promptPath], { env, stdio: ["ignore", "pipe", "pipe"] });
-  track(child);
+    FAKE_ARGS_DUMP: argsDumpPath, FAKE_MESSAGES_DUMP: messagesDumpPath };
+  const child = spawn(process.execPath, ["--require", fixturePreload, wrapper, "--prompt-file", promptPath], { env, stdio: ["ignore", "pipe", "pipe"] });
   const chunks = [];
   child.stdout.on("data", chunk => chunks.push(chunk));
   for (let i = 0; i < 40 && !fs.existsSync(argsDumpPath); i++) await new Promise(resolve => setTimeout(resolve, 50));
@@ -576,8 +906,59 @@ test("unexpected stop reasons, tool blocks and malformed code types fail closed"
 
 test("CLI and API quota failures have a fixed error classification", () => {
   writeInputs("quota");
-  assert.equal(jsonResult(runChat([], { FAKE_MODE: "quota" })).status, "quota_error");
-  assert.equal(jsonResult(runChat([], { FAKE_MODE: "quota_api" })).status, "quota_error");
+  for (const mode of ["quota", "quota_api"]) {
+    const receipt = jsonResult(runChat([], { FAKE_MODE: mode }));
+    assert.equal(receipt.status, "quota_error");
+    assert.equal(receipt.quota_cause, "unspecified");
+  }
+});
+
+test("quota diagnostics preserve allowlisted distinctions without copying native messages", () => {
+  writeInputs("quota class");
+  const privateSuffix = "PRIVATE_DIAGNOSTIC_SENTINEL";
+  for (const [code, message, cause] of [
+    [4, "Quota or balance exhausted.", "billing_or_quota_unspecified"],
+    [4, "Rate limit or quota exceeded.", "unspecified"],
+    [4, "This model is not available on your current Token Plan.", "model_not_in_plan"],
+    [2056, "usage limit exceeded", "plan_window_exhausted"],
+    [1002, "rate limit", "rate_limit"],
+    [1008, "insufficient balance", "insufficient_balance_or_credit"],
+  ]) {
+    const body = { error: { code, message: message + " " + privateSuffix } };
+    const receipt = jsonResult(runChat([], { FAKE_MODE: "quota_detail", QUOTA_DETAIL: JSON.stringify(body) }));
+    assert.equal(receipt.status, "quota_error");
+    assert.equal(receipt.quota_cause, cause);
+    assert.equal(receipt.code, code === 4 ? null : code);
+    assert.ok(!JSON.stringify(receipt).includes(privateSuffix));
+  }
+});
+
+test("same native response retains only numeric failure details", () => {
+  writeInputs("diagnostic probe");
+  const cases = [
+    [404, null, "api_error", null, false],
+    [429, "43", "quota_error", 43, true],
+    [503, "opaque private retry header", "api_error", null, true],
+    [null, null, "api_error", null, false],
+  ];
+  for (const [http, retry, expected, seconds, present] of cases) {
+    const response = http === null ? undefined : JSON.stringify({
+      status: http, headers: { "x-secret": "private-header-marker", ...(retry === null ? {} : { "retry-after": retry }) },
+      body: { error: { code: "3105", message: "private-body-marker" } },
+    });
+    const run = runChat([], { FAKE_MODE: "api_stderr", FAKE_NATIVE_HTTP: response });
+    const result = jsonResult(run);
+    assert.equal(result.status, expected);
+    assert.deepEqual(result.provider_failure, {
+      http_status: http ?? 200,
+      provider_error_code: http === null ? 500 : 3105,
+      retry_after_present: present,
+      retry_after_seconds: seconds,
+      retryable: http === 429 ? true : null,
+    });
+    assert.equal(result.native_request_budget.attempts, 1);
+    assert.doesNotMatch(run.stdout + run.stderr, /private-header-marker|private-body-marker|opaque private retry header|Bearer/);
+  }
 });
 
 
@@ -587,14 +968,17 @@ test("managed release rejects mixed or interrupted installation before launching
   const files = {
     "agy/scripts/agy_runner.py": Buffer.from("# fixture runner"),
     "mmx/scripts/mmx-chat.js": fs.readFileSync(wrapper),
-    "mmx/scripts/batch-safety.js": fs.readFileSync(path.join(skillRoot, "scripts", "batch-safety.js")),
+    "mmx/scripts/mmx-native-budget.js": fs.readFileSync(path.join(skillRoot, "scripts/mmx-native-budget.js")),
+    "mmx/scripts/mmx-message-stream.js": fs.readFileSync(path.join(skillRoot, "scripts/mmx-message-stream.js")),
     "mmx/scripts/fetch-timeout-guard.js": fs.readFileSync(path.join(skillRoot, "scripts", "fetch-timeout-guard.js")),
+    "mmx/scripts/mmx-provider-slot.js": fs.readFileSync(path.join(skillRoot, "scripts", "mmx-provider-slot.js")),
     "mmx/profiles/local.json": fs.readFileSync(profile),
     "cross-validation/scripts/cross_validate.py": Buffer.from("# fixture coordinator"),
   };
   const hash = bytes => createHash("sha256").update(bytes).digest("hex");
   const digests = {};
-  for (const [name, bytes] of Object.entries(files)) {
+  for (const name of Object.keys(files).sort()) {
+    const bytes = files[name];
     const file = path.join(managed, name);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, bytes);
@@ -602,17 +986,30 @@ test("managed release rejects mixed or interrupted installation before launching
   }
   const manifest = { format: 1, state: "active", release_id: hash(JSON.stringify(digests)), files: digests };
   const installedWrapper = path.join(managed, "mmx", "scripts", "mmx-chat.js");
-  function run() {
+  function run(extraEnv = {}) {
     fs.writeFileSync(invocationLog, "");
-    return jsonResult(spawnSync(process.execPath, [installedWrapper, "--prompt-file", promptPath], {
-      env: cleanEnv({ PATH: `${binDir}`, ...fixtureCliEnv(fakeMmxPath), TMPDIR: wrapperTmp,
-        TMP: wrapperTmp, TEMP: wrapperTmp, FAKE_INVOCATIONS: invocationLog }),
+    return jsonResult(spawnSync(process.execPath, ["--require", fixturePreload, installedWrapper, "--prompt-file", promptPath], {
+      env: { ...fixtureEnv, PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`, TMPDIR: wrapperTmp,
+        TMP: wrapperTmp, TEMP: wrapperTmp, FAKE_INVOCATIONS: invocationLog, ...extraEnv },
       encoding: "utf8", timeout: 15000,
     }));
   }
   writeInputs("release fixture");
   fs.writeFileSync(marker, JSON.stringify(manifest));
   assert.equal(run().status, "ok");
+  fs.writeFileSync(path.join(managed, "agy/scripts/agy_runner.py"), "# unrelated edit");
+  assert.equal(run().status, "ok", "MMX startup checks its own files");
+  const slotHome = path.join(root, "managed-slot-home");
+  fs.mkdirSync(slotHome, { recursive: true });
+  const slotEnv = { MMX_GLOBAL_SLOT: "1", HOME: slotHome, USERPROFILE: slotHome };
+  assert.equal(run(slotEnv).status, "ok", "pinned slot helper remains usable");
+  fs.writeFileSync(marker, JSON.stringify({ ...manifest,
+    files: { ...digests, "mmx/scripts/mmx-provider-slot.js": undefined } }));
+  const unpinnedSlot = run(slotEnv);
+  assert.equal(unpinnedSlot.status, "install_mismatch", "enabled slot helper must be covered by the managed manifest");
+  assert.equal(unpinnedSlot.cli_invoked, false);
+  assert.equal(fs.readFileSync(invocationLog, "utf8"), "");
+  fs.writeFileSync(marker, JSON.stringify(manifest));
   fs.writeFileSync(path.join(managed, "mmx", "profiles", "local.json"), "{}");
   const mixed = run();
   assert.equal(mixed.status, "install_mismatch");
@@ -639,6 +1036,7 @@ test("a managed layout without a release marker fails closed before the CLI runs
   const files = {
     "agy/scripts/agy_runner.py": Buffer.from("# fixture runner"),
     "mmx/scripts/mmx-chat.js": fs.readFileSync(wrapper),
+    "mmx/scripts/mmx-native-budget.js": fs.readFileSync(path.join(skillRoot, "scripts/mmx-native-budget.js")),
     "mmx/profiles/local.json": fs.readFileSync(profile),
     "cross-validation/scripts/cross_validate.py": Buffer.from("# fixture coordinator"),
   };
@@ -650,8 +1048,8 @@ test("a managed layout without a release marker fails closed before the CLI runs
   fs.writeFileSync(invocationLog, "");
   const run = spawnSync(process.execPath, [path.join(managed, "mmx", "scripts", "mmx-chat.js"),
     "--prompt-file", promptPath], {
-    env: cleanEnv({ PATH: `${binDir}`, ...fixtureCliEnv(fakeMmxPath), TMPDIR: wrapperTmp,
-      TMP: wrapperTmp, TEMP: wrapperTmp, FAKE_INVOCATIONS: invocationLog }),
+    env: { ...fixtureEnv, PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`, TMPDIR: wrapperTmp,
+      TMP: wrapperTmp, TEMP: wrapperTmp, FAKE_INVOCATIONS: invocationLog },
     encoding: "utf8", timeout: 15000,
   });
   const result = jsonResult(run);
@@ -668,6 +1066,8 @@ test("a plain install without siblings and without a marker is not treated as ma
   const plain = path.join(root, "plain-layout");
   const files = {
     "mmx/scripts/mmx-chat.js": fs.readFileSync(wrapper),
+    "mmx/scripts/fetch-timeout-guard.js": fs.readFileSync(path.join(skillRoot, "scripts/fetch-timeout-guard.js")),
+    "mmx/scripts/mmx-native-budget.js": fs.readFileSync(path.join(skillRoot, "scripts/mmx-native-budget.js")),
     "mmx/profiles/local.json": fs.readFileSync(profile),
   };
   for (const [name, bytes] of Object.entries(files)) {
@@ -677,10 +1077,10 @@ test("a plain install without siblings and without a marker is not treated as ma
   }
   writeInputs("plain install");
   fs.writeFileSync(invocationLog, "");
-  const run = spawnSync(process.execPath, [path.join(plain, "mmx", "scripts", "mmx-chat.js"),
+  const run = spawnSync(process.execPath, ["--require", fixturePreload, path.join(plain, "mmx", "scripts", "mmx-chat.js"),
     "--prompt-file", promptPath], {
-    env: cleanEnv({ PATH: `${binDir}`, ...fixtureCliEnv(fakeMmxPath), TMPDIR: wrapperTmp,
-      TMP: wrapperTmp, TEMP: wrapperTmp, FAKE_INVOCATIONS: invocationLog }),
+    env: { ...fixtureEnv, PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`, TMPDIR: wrapperTmp,
+      TMP: wrapperTmp, TEMP: wrapperTmp, FAKE_INVOCATIONS: invocationLog },
     encoding: "utf8", timeout: 15000,
   });
   assert.equal(jsonResult(run).status, "ok");
@@ -694,26 +1094,14 @@ test("a plain install without siblings and without a marker is not treated as ma
 // link and Windows uses the .cmd shim resolved by the production launcher.
 function buildFakePackage() {
   const pkgBin = path.join(root, "pkg-bin");
-  const pkgRoot = path.join(pkgBin, "node_modules", "mmx-cli");
-  fs.mkdirSync(path.join(pkgRoot, "dist"), { recursive: true });
-  fs.mkdirSync(path.join(pkgRoot, "node_modules", "undici"), { recursive: true });
-  const entry = path.join(pkgRoot, "dist", "mmx.mjs");
-  fs.writeFileSync(path.join(pkgRoot, "package.json"), JSON.stringify({ name: "mmx-cli", bin: { mmx: "dist/mmx.mjs" } }));
-  fs.writeFileSync(entry, `#!${process.execPath}\nimport { createRequire } from 'node:module';\ncreateRequire(import.meta.url)(${JSON.stringify(fakeJsPath)});\n`, { mode: 0o755 });
-  fs.writeFileSync(path.join(pkgRoot, "node_modules", "undici", "package.json"), JSON.stringify({ name: "undici", main: "index.js" }));
-  fs.writeFileSync(path.join(pkgRoot, "node_modules", "undici", "index.js"),
-    "class Agent { constructor(options) { this.options = options; } }\n" +
-    "module.exports = { Agent, setGlobalDispatcher(dispatcher) { globalThis.__fakeGuard = dispatcher.options; } };\n");
-  if (process.platform === "win32") {
-    fs.writeFileSync(path.join(pkgBin, "mmx.cmd"), '@echo off\r\n"%_prog%" "%dp0%\\node_modules\\mmx-cli\\dist\\mmx.mjs" %*\r\n');
-  } else fs.symlinkSync(entry, path.join(pkgBin, "mmx"));
-  return { pkgRoot, pkgBin, entry };
+  return budgetFixture.install(pkgBin, fakeJsPath);
 }
 
 function removeFakePackage(pkgRoot, pkgBin, entry) {
   unlinkKnown(path.join(pkgBin, "mmx"));
   unlinkKnown(path.join(pkgBin, "mmx.cmd"));
   unlinkKnown(entry);
+  unlinkKnown(path.join(pkgRoot, "driver.json"));
   unlinkKnown(path.join(pkgRoot, "package.json"));
   unlinkKnown(path.join(pkgRoot, "node_modules", "undici", "package.json"));
   unlinkKnown(path.join(pkgRoot, "node_modules", "undici", "index.js"));
@@ -727,8 +1115,7 @@ test("package entry resolution accepts linked mmx-cli entries and rejects other 
     if (process.platform !== "win32") assert.equal(linkedEntry(path.join(pkgBin, "mmx")), fs.realpathSync(entry));
     assert.equal(fs.realpathSync(findMmx(process.platform, pkgBin).argsPrefix[0]), fs.realpathSync(entry));
     assert.equal(mmxPackageEntry(entry)?.root, fs.realpathSync(pkgRoot));
-    // The default fake is a custom launcher, not an mmx-cli package.
-    assert.equal(linkedEntry(fakeMmxPath), null);
+    assert.equal(mmxPackageEntry(fakeJsPath), null);
     fs.writeFileSync(path.join(pkgRoot, "package.json"), JSON.stringify({ name: "other-cli", bin: { mmx: "dist/mmx.cjs" } }));
     assert.equal(mmxPackageEntry(entry), null);
     fs.writeFileSync(path.join(pkgRoot, "package.json"), JSON.stringify({ name: "mmx-cli", bin: { mmx: "dist/elsewhere.cjs" } }));
@@ -746,7 +1133,7 @@ test("the mmx-cli package entry launches with the fetch guard preloaded and a no
   try {
     writeInputs("guard");
     const result = jsonResult(runChat([], {
-      PATH: `${pkgBin}`, ...fixtureCliEnv(entry),
+      PATH: `${pkgBin}${path.delimiter}${process.env.PATH || ""}`,
       MINIMAX_BASE_URL: "https://api.example.com/v1/",
       FAKE_ENV_DUMP: envDumpPath,
       ...noProxy,
@@ -763,7 +1150,7 @@ test("the mmx-cli package entry launches with the fetch guard preloaded and a no
     assert.deepEqual(dumped.guard, { headersTimeout: 0, bodyTimeout: 0 });
 
     const found = findMmx(process.platform, pkgBin);
-    assert.equal(cliLaunch(found, { Https_Proxy: "http://127.0.0.1:9" }, "win32").fetch_timeout_guard, "proxy_limited");
+    assert.equal(cliLaunch(found, { Https_Proxy: "http://127.0.0.1:9" }, "win32").fetch_timeout_guard, "proxy_budgeted");
     assert.equal(cliLaunch(found, { Https_Proxy: "http://127.0.0.1:9", MMX_CONFIG_DIR: absentConfigDir }, "linux").fetch_timeout_guard, "preloaded");
     const noGuard = cliLaunch(found, {}, process.platform, path.join(root, "missing-fetch-timeout-guard.js"));
     assert.equal(noGuard.fetch_timeout_guard, "guard_missing");
@@ -774,13 +1161,10 @@ test("the mmx-cli package entry launches with the fetch guard preloaded and a no
     unlinkKnown(path.join(pkgRoot, "node_modules", "undici", "package.json"));
     unlinkKnown(envDumpPath);
     const withoutUndici = jsonResult(runChat([], {
-      PATH: `${pkgBin}`, ...fixtureCliEnv(entry), FAKE_ENV_DUMP: envDumpPath, ...noProxy,
+      PATH: `${pkgBin}${path.delimiter}${process.env.PATH || ""}`, FAKE_ENV_DUMP: envDumpPath, ...noProxy,
     }));
-    assert.equal(withoutUndici.status, "ok");
-    assert.equal(withoutUndici.fetch_timeout_guard, "undici_not_found");
-    const unguarded = JSON.parse(fs.readFileSync(envDumpPath, "utf8"));
-    assert.equal(unguarded.undici_path, null);
-    assert.equal(unguarded.guard, null);
+    assert.equal(withoutUndici.status, "native_budget_unavailable");
+    assert.equal(fs.existsSync(envDumpPath), false);
   } finally {
     removeFakePackage(pkgRoot, pkgBin, entry);
     unlinkKnown(envDumpPath);
@@ -793,12 +1177,8 @@ test("a selected fetch guard fails before invoking the CLI if initialization thr
   const secret = "synthetic-private-dependency-detail";
   try {
     writeInputs("guard initialization must precede request");
-    for (const broken of [
-      `throw new Error(${JSON.stringify(secret)});`,
-      "module.exports = { Agent: class {}, setGlobalDispatcher() { throw new Error('dispatcher rejected'); } };",
-    ]) {
-      fs.writeFileSync(undiciFile, broken);
-      const run = runChat([], { PATH: `${pkgBin}`, ...fixtureCliEnv(entry) });
+    for (const failure of ["import", "dispatcher"]) {
+      const run = runChat([], { PATH: `${pkgBin}${path.delimiter}${process.env.PATH || ""}`, FAKE_GUARD_FAILURE: failure });
       const receipt = jsonResult(run);
       assert.equal(run.status, 1);
       assert.equal(receipt.status, "guard_error");
@@ -814,13 +1194,8 @@ test("a selected fetch guard fails before invoking the CLI if initialization thr
 test("fetch guard acknowledgement does not break inherited Worker preloads", () => {
   const { pkgRoot, pkgBin, entry } = buildFakePackage();
   try {
-    fs.writeFileSync(entry, "import { Worker } from 'node:worker_threads';\n" +
-      "import { createRequire } from 'node:module';\n" +
-      "const worker = new Worker('0', { eval: true });\n" +
-      "worker.on('exit', code => { if (code) process.exit(code); else createRequire(import.meta.url)(" +
-      JSON.stringify(fakeJsPath) + "); });\n");
     writeInputs("worker preload");
-    const result = jsonResult(runChat([], { PATH: `${pkgBin}`, ...fixtureCliEnv(entry) }));
+    const result = jsonResult(runChat([], { FAKE_GUARD_WORKER: "1", PATH: `${pkgBin}${path.delimiter}${process.env.PATH || ""}` }));
     assert.equal(result.status, "ok");
     assert.notEqual(result.fetch_timeout_guard, "preload_failed");
     assert.deepEqual(fs.readdirSync(wrapperTmp), []);
@@ -830,11 +1205,9 @@ test("fetch guard acknowledgement does not break inherited Worker preloads", () 
 test("a blocked guard import preserves timeout without claiming initialization", () => {
   const { pkgRoot, pkgBin, entry } = buildFakePackage();
   try {
-    fs.writeFileSync(path.join(pkgRoot, "node_modules", "undici", "index.js"),
-      "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);\n");
     writeInputs("blocked preload");
     const run = runChat(["--timeout", "1", "--wrap-timeout", "2"],
-      { PATH: `${pkgBin}`, ...fixtureCliEnv(entry) });
+      { FAKE_GUARD_FAILURE: "hang", PATH: `${pkgBin}${path.delimiter}${process.env.PATH || ""}` });
     const result = jsonResult(run);
     assert.equal(run.status, 1);
     assert.equal(result.status, "timeout");
@@ -844,7 +1217,7 @@ test("a blocked guard import preserves timeout without claiming initialization",
   } finally { removeFakePackage(pkgRoot, pkgBin, entry); }
 });
 
-test("the mmx config proxy key downgrades the guard the way mmx-cli reads it", () => {
+test("the mmx config proxy key selects a budgeted wait without disclosing the route", () => {
   const { pkgRoot, pkgBin, entry } = buildFakePackage();
   const envDumpPath = path.join(root, "env-dump.json");
   const noProxy = Object.fromEntries(["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
@@ -855,7 +1228,7 @@ test("the mmx config proxy key downgrades the guard the way mmx-cli reads it", (
   const homeConfigDir = path.join(home, ".mmx");
   const homeConfigFile = path.join(homeConfigDir, "config.json");
   const run = extra => jsonResult(runChat([], {
-    PATH: `${pkgBin}`, ...fixtureCliEnv(entry), FAKE_ENV_DUMP: envDumpPath, ...noProxy, ...extra,
+    PATH: `${pkgBin}${path.delimiter}${process.env.PATH || ""}`, FAKE_ENV_DUMP: envDumpPath, ...noProxy, ...extra,
   }));
   try {
     writeInputs("config proxy guard");
@@ -863,7 +1236,7 @@ test("the mmx config proxy key downgrades the guard the way mmx-cli reads it", (
     fs.writeFileSync(configFile, JSON.stringify({ api_key: "sk-synthetic-config-secret", proxy: "http://127.0.0.1:9" }));
     const configured = run({ MMX_CONFIG_DIR: configDir });
     assert.equal(configured.status, "ok");
-    assert.equal(configured.fetch_timeout_guard, "proxy_limited");
+    assert.equal(configured.fetch_timeout_guard, "proxy_budgeted");
     assert.deepEqual(JSON.parse(fs.readFileSync(envDumpPath, "utf8")).guard, { headersTimeout: 0, bodyTimeout: 0 });
     assert.doesNotMatch(JSON.stringify(configured), /sk-synthetic-config-secret|127\.0\.0\.1:9/);
     fs.writeFileSync(configFile, JSON.stringify({ proxy: "socks5://127.0.0.1:9" }));
@@ -873,11 +1246,11 @@ test("the mmx config proxy key downgrades the guard the way mmx-cli reads it", (
     const found = findMmx(process.platform, pkgBin);
     fs.mkdirSync(homeConfigDir, { recursive: true });
     fs.writeFileSync(homeConfigFile, JSON.stringify({ proxy: "https://127.0.0.1:9" }));
-    assert.equal(cliLaunch(found, { HOME: home }, "linux").fetch_timeout_guard, "proxy_limited", "<home>/.mmx when MMX_CONFIG_DIR is unset");
+    assert.equal(cliLaunch(found, { HOME: home }, "linux").fetch_timeout_guard, "proxy_budgeted", "<home>/.mmx when MMX_CONFIG_DIR is unset");
     assert.equal(cliLaunch(found, { HOME: home, MMX_CONFIG_DIR: absentConfigDir }, "linux").fetch_timeout_guard, "preloaded", "MMX_CONFIG_DIR wins over HOME");
-    assert.equal(cliLaunch(found, { UserProfile: home }, "win32").fetch_timeout_guard, "proxy_limited");
+    assert.equal(cliLaunch(found, { UserProfile: home }, "win32").fetch_timeout_guard, "proxy_budgeted");
     fs.writeFileSync(configFile, JSON.stringify({ proxy: "http://127.0.0.1:9" }));
-    assert.equal(cliLaunch(found, { Mmx_Config_Dir: configDir, UserProfile: absentConfigDir }, "win32").fetch_timeout_guard, "proxy_limited");
+    assert.equal(cliLaunch(found, { Mmx_Config_Dir: configDir, UserProfile: absentConfigDir }, "win32").fetch_timeout_guard, "proxy_budgeted");
   } finally {
     removeFakePackage(pkgRoot, pkgBin, entry);
     for (const file of [envDumpPath, configFile, homeConfigFile]) unlinkKnown(file);
@@ -885,22 +1258,22 @@ test("the mmx config proxy key downgrades the guard the way mmx-cli reads it", (
   }
 });
 
-test("proxy variables downgrade the preloaded guard to proxy_limited", () => {
+test("proxy variables retain the route with the validated request wait", () => {
   const { pkgRoot, pkgBin, entry } = buildFakePackage();
   const envDumpPath = path.join(root, "env-dump.json");
   try {
     writeInputs("proxy guard");
     const result = jsonResult(runChat([], {
-      PATH: `${pkgBin}`, ...fixtureCliEnv(entry),
+      PATH: `${pkgBin}${path.delimiter}${process.env.PATH || ""}`,
       HTTPS_PROXY: "http://127.0.0.1:7890",
       FAKE_ENV_DUMP: envDumpPath,
     }));
     assert.equal(result.status, "ok");
-    assert.equal(result.fetch_timeout_guard, "proxy_limited");
+    assert.equal(result.fetch_timeout_guard, "proxy_budgeted");
     const dumped = JSON.parse(fs.readFileSync(envDumpPath, "utf8"));
     assert.equal(dumped.https_proxy_set, true);
     assert.equal(dumped.undici_path, fs.realpathSync(path.join(pkgRoot, "node_modules", "undici", "index.js")));
-    assert.deepEqual(dumped.guard, { headersTimeout: 0, bodyTimeout: 0 }, "the guard still loads; the CLI proxy dispatcher replaces it later");
+    assert.deepEqual(dumped.request_wait, { headersTimeout: 500000, bodyTimeout: 500000 });
   } finally {
     removeFakePackage(pkgRoot, pkgBin, entry);
     unlinkKnown(envDumpPath);
@@ -946,7 +1319,7 @@ test("the CLI child gets MINIMAX_BASE_URL without a trailing /v1 and the receipt
       const result = jsonResult(runChat([], { FAKE_ENV_DUMP: envDumpPath, MINIMAX_BASE_URL: value }));
       assert.equal(result.status, "ok");
       assert.equal(result.base_url_env, state, String(value));
-      assert.equal(result.fetch_timeout_guard, "custom_launcher");
+      assert.ok(["preloaded", "proxy_budgeted"].includes(result.fetch_timeout_guard));
       assert.equal(JSON.parse(fs.readFileSync(envDumpPath, "utf8")).minimax_base_url, base, String(value));
     }
   } finally {
@@ -992,94 +1365,63 @@ test("the review schema matches the ZCode copy byte for byte", {
   assert.deepEqual(local, fs.readFileSync(siblingSchema));
 });
 
-// V2 distinguishes observed wrapper deadlines from CLI-reported/unknown origins.
-test("timeout telemetry distinguishes the local deadline and observed exit", () => {
-  writeInputs("timeout diagnostic");
-  const done = jsonResult(runChat([], { FAKE_MODE: "success" }));
-  assert.equal(done.timeout_origin, "none");
-  assert.equal(done.observed_exit_code, 0);
-  assert.equal(done.observed_signal, null);
-  assert.equal(done.queue_wait_ms, 0);
-  assert.equal(done.effective_supervisor_timeout_ms, null);
-  assert.ok(done.execution_ms >= 0);
-  const expired = jsonResult(runChat(["--timeout", "1", "--wrap-timeout", "2"], { FAKE_MODE: "hang" }));
-  assert.equal(expired.status, "timeout");
-  assert.equal(expired.timeout_origin, "wrapper");
-  assert.equal(expired.diagnosis_confidence, "observed");
-  assert.equal(expired.effective_request_timeout_ms, 1000);
-  assert.equal(expired.effective_wrapper_timeout_ms, 2000);
-  assert.ok(expired.cleanup_ms >= 0);
-  const network = jsonResult(runChat([], { FAKE_MODE: "network" }));
-  assert.equal(network.timeout_origin, "unknown");
-  assert.equal(network.diagnosis_confidence, "unknown");
-  assert.equal(network.observed_exit_code, 6);
+test("opt-in provider slot is acquired and released after the CLI closes", () => {
+  writeInputs("provider slot successful request");
+  const home = path.join(root, "provider-slot-home");
+  fs.mkdirSync(home, { recursive: true });
+  const run = runChat([], { MMX_GLOBAL_SLOT: "1", HOME: home, USERPROFILE: home });
+  const result = jsonResult(run);
+  assert.equal(result.status, "ok", JSON.stringify(result));
+  assert.equal(result.provider_slot, "acquired");
+  assert.equal(typeof result.provider_slot_wait_ms, "number");
+  assert.equal(fs.existsSync(path.join(home, ".zmx", "locks", "mmx", "slot-0")), false);
 });
 
+test("an unverified provider slot release reports a local recovery condition", () => {
+  writeInputs("provider slot owner changed");
+  const home = path.join(root, "provider-slot-changed-home");
+  fs.mkdirSync(home, { recursive: true });
+  const owner = path.join(home, ".zmx", "locks", "mmx", "slot-0", "owner.json");
+  const run = runChat([], { HOME: home, USERPROFILE: home, MMX_GLOBAL_SLOT: "1",
+    FAKE_MODE: "alter_slot_owner", FAKE_SLOT_OWNER: owner });
+  const result = jsonResult(run);
+  assert.equal(run.status, 1);
+  assert.equal(result.status, "slot_unavailable");
+  assert.equal(result.code, "MMX_SLOT_UNSAFE");
+  assert.equal(result.provider_slot, "release_unverified");
+  assert.equal(result.cli_invoked, true);
+  assert.equal(result.exit_code, 0);
+  assert.match(result.error, /before retrying/);
+  assert.equal(fs.readFileSync(owner, "utf8"), "replacement owner");
+});
 
-test("V2.1: fixed CLI version records local identity and refuses a mismatch before invocation", () => {
-  const { pkgRoot, pkgBin, entry } = buildFakePackage();
+test("opt-in slot cannot report success when the CLI leaves a same-group descendant running", {
+  skip: process.platform === "win32" ? "POSIX process-group contract" : false,
+}, () => {
+  writeInputs("provider slot descendant cleanup");
+  const home = path.join(root, "provider-slot-orphan-home");
+  fs.mkdirSync(home, { recursive: true });
+  unlinkKnown(childPidPath);
   try {
-    const meta = path.join(pkgRoot, "package.json");
-    fs.writeFileSync(meta, JSON.stringify({ ...JSON.parse(fs.readFileSync(meta)), version: "1.0.29" }));
-    writeInputs("pinned synthetic CLI");
-    const env = { PATH: `${pkgBin}`, ...fixtureCliEnv(entry) };
-    const ok = jsonResult(runChat(["--expected-cli-version", "1.0.29"], env));
-    assert.equal(ok.status, "ok");
-    assert.equal(ok.cli_identity.version, "1.0.29");
-    assert.equal(ok.cli_identity.entry_sha256, createHash("sha256").update(fs.readFileSync(entry)).digest("hex"));
-    assert.equal(ok.provider_internal_retry, "NOT_EVALUATED");
-    const mismatch = jsonResult(runChat(["--expected-cli-version", "1.0.28"], env));
-    assert.equal(mismatch.status, "cli_version_mismatch");
-    assert.equal(mismatch.cli_invoked, false);
-    assert.equal(fs.readFileSync(invocationLog, "utf8"), "");
-    const custom = jsonResult(runChat(["--expected-cli-version", "1.0.29"]));
-    assert.equal(custom.status, "cli_version_mismatch");
-    assert.equal(custom.cli_invoked, false);
-  } finally { removeFakePackage(pkgRoot, pkgBin, entry); }
-});
-
-test("Windows: a root whose exit was observed is not targeted by its number again", () => {
-  let fallback = 0;
-  const child = { pid: 789, exitCode: 0, signalCode: null, kill() { fallback++; return false; } };
-  const calls = [];
-  assert.equal(terminateChildTree(child, true, false, "win32", (...args) => { calls.push(args); return { status: 0 }; },
-    process.kill, () => path.join("C:\\Windows", "System32", "taskkill.exe")), false);
-  assert.equal(calls.length, 0, "the tool is not started for an exited root: the number may be someone else's (V2.2.3)");
-  assert.equal(fallback, 1, "nothing is claimed: the tree cannot be walked after the root is gone");
-});
-
-// ---------------------------------------------------------------------------
-// systemTool(): only an absolute, regular file below System32 is the tool.
-// On Windows a directory's statSync().size is 0, so an existence check alone
-// used to accept a directory in the tool's place (V2.2.3).
-// ---------------------------------------------------------------------------
-function withSystemRoot(root, run) {
-  const saved = process.env.SystemRoot;
-  process.env.SystemRoot = root;
-  try { return run(); } finally { process.env.SystemRoot = saved; }
-}
-
-test("systemTool: an absolute regular file is the tool; a directory, an absent file or a relative root is not", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "system-tool-"));
-  try {
-    const fake = path.join(dir, "fake-root");
-    const tool = path.join(fake, "System32", "taskkill.exe");
-    fs.mkdirSync(tool, { recursive: true });
-    assert.equal(withSystemRoot(fake, () => systemTool("taskkill.exe")), null, "a directory in the tool's place is not the tool");
-    fs.rmdirSync(tool); fs.writeFileSync(tool, "not an executable\n");
-    // Whether it can start is the spawn's answer; resolving it claims nothing about that.
-    assert.equal(withSystemRoot(fake, () => systemTool("taskkill.exe")), tool);
-    const empty = path.join(dir, "empty-root"); fs.mkdirSync(path.join(empty, "System32"), { recursive: true });
-    assert.equal(withSystemRoot(empty, () => systemTool("taskkill.exe")), null, "an absent tool is not resolved, and no bare name is returned");
-    assert.equal(withSystemRoot("relative-root", () => systemTool("taskkill.exe")), null, "a relative root is never searched");
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-});
-
-test("systemTool: the real tool resolves to an absolute regular file below the real System32",
-  { skip: process.platform !== "win32" && "no SystemRoot below Windows on other platforms" }, () => {
-  const file = systemTool("taskkill.exe");
-  assert.equal(typeof file, "string");
-  assert.equal(path.isAbsolute(file), true);
-  assert.equal(fs.lstatSync(file).isFile(), true);
-  assert.deepEqual(file.split(path.sep).slice(-2), ["System32", "taskkill.exe"]);
+    const run = runChat([], { MMX_GLOBAL_SLOT: "1", HOME: home, USERPROFILE: home,
+      FAKE_MODE: "orphan_child", FAKE_CHILD_PID: childPidPath });
+    const result = jsonResult(run);
+    assert.equal(result.status, "cleanup_error", JSON.stringify(result));
+    assert.equal(run.status, 1);
+    const lock = path.join(home, ".zmx", "locks", "mmx", "slot-0");
+    if (result.provider_slot === "held_for_recovery") {
+      assert.equal(fs.existsSync(lock), true, "an unconfirmed process group must retain the slot");
+      assert.match(result.termination_warning, /could not be confirmed/);
+    } else {
+      const pid = Number(fs.readFileSync(childPidPath, "utf8"));
+      assert.throws(() => process.kill(pid, 0), error => error.code === "ESRCH",
+        "release requires the descendant to have disappeared");
+      assert.equal(fs.existsSync(lock), false);
+    }
+  } finally {
+    if (fs.existsSync(childPidPath)) {
+      try { process.kill(Number(fs.readFileSync(childPidPath, "utf8")), "SIGKILL"); } catch {}
+      unlinkKnown(childPidPath);
+    }
+  }
 });

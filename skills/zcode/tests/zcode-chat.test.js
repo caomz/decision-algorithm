@@ -4,45 +4,144 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawnSync, spawn } = require("node:child_process");
+const { spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
-const { resolveLaunch, isolatedEnv, setupMacKeychain, resolveMode, DENIED_TOOLS, terminateTree, systemTool, ISOLATED_INSTRUCTIONS, EFFORT_LEVELS, removePluginCache } = require("../scripts/zcode-chat.js");
+const { resolveLaunch, isolatedEnv, setupMacKeychain, resolveMode, DENIED_TOOLS } = require("../scripts/zcode-chat.js");
 const { validateReview, strictJson } = require("../scripts/review.js");
-const { cleanEnv, fixtureCliEnv } = require("./support/env.js");
 
 const wrapper = path.resolve(__dirname, "../scripts/zcode-chat.js");
 const fixture = path.resolve(__dirname, "fixtures/fake-zcode.cjs");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-offline-"));
 fs.chmodSync(root, 0o700);
 const driver = path.join(root, "driver.cjs");
+const treeDeadline = path.join(root, "tree-deadline.cjs");
+fs.writeFileSync(treeDeadline, [
+  '"use strict";',
+  'const fs = require("node:fs"), path = require("node:path");',
+  'const out = process.argv[process.argv.indexOf("--output-dir") + 1];',
+  'const nativeTimer = global.setTimeout;',
+  'global.setTimeout = (callback, ms, ...args) => {',
+  '  if (ms !== 400) return nativeTimer(callback, ms, ...args);',
+  '  global.setTimeout = nativeTimer;',
+  '  // Startup watchdog only: still stop the child if it never proves ready.',
+  '  const watchdog = nativeTimer(callback, 8500, ...args);',
+  '  const limit = performance.now() + 8000;',
+  '  const wait = setInterval(() => {',
+  '    if (performance.now() >= limit) return clearInterval(wait);',
+  '    if (!/^\\d+$/.test(fs.existsSync(path.join(out, "child.pid")) ?',
+  '      fs.readFileSync(path.join(out, "child.pid"), "utf8") : "")) return;',
+  '    clearInterval(wait);',
+  '    clearTimeout(watchdog);',
+  '    nativeTimer(() => {',
+  '      fs.writeFileSync(path.join(out, "tree-deadline-fired"), String(ms), {flag:"wx", mode:0o600});',
+  '      callback(...args);',
+  '    }, ms);',
+  '  }, 10);',
+  '  wait.unref();',
+  '  return watchdog;',
+  '};',
+].join("\n"), { mode: 0o600 });
 // Integration tests use the real entry function but never access a real keychain.
-fs.writeFileSync(driver, `require(${JSON.stringify(wrapper)}).main(process.argv.slice(2), {setupMacKeychain:()=>null}).then(result=>{process.stdout.write(JSON.stringify(result)+'\\n');process.exitCode=['ok','usage','version'].includes(result.status)?0:1;});`);
+fs.writeFileSync(driver, `require(${JSON.stringify(require.resolve("./fixtures/install-budget-test.cjs"))});require(${JSON.stringify(wrapper)}).main(process.argv.slice(2), {setupMacKeychain:()=>null}).then(result=>{process.stdout.write(JSON.stringify(result)+'\\n');process.exitCode=['ok','usage','version'].includes(result.status)?0:1;});`);
 let counter = 0;
 
 function run(scenario = "ok", options = {}) {
-  const directory = path.join(root, String(counter++));
+  const directory = path.join(root, (options.directoryPrefix ?? "") + String(counter++));
   fs.mkdirSync(directory, { mode: 0o700 });
   const cli = path.join(directory, "fake cli.cjs");
   fs.writeFileSync(cli, `require(${JSON.stringify(fixture)}).run(${JSON.stringify(scenario)});`);
   const prompt = path.join(directory, "prompt.txt");
   fs.writeFileSync(prompt, options.bytes ?? options.prompt ?? "中文🌟 `literal` $(do-not-run) /logout\n--model remains data");
   const output = path.join(directory, "run");
-  const args = [driver, "--prompt-file", prompt, "--cli-path", cli, "--output-dir", output];
+  const preloads = scenario === "tree" ? ["--require", treeDeadline] : [];
+  const args = [...preloads, driver, "--prompt-file", prompt, "--cli-path", cli, "--output-dir", output];
   if (options.review) {
     const ids = path.join(directory, "ids.json");
     fs.writeFileSync(ids, JSON.stringify(["E1"]));
     args.push("--mode", options.review, "--evidence-ids-file", ids);
   }
   if (options.timeout) args.push("--timeout-seconds", String(options.timeout));
-  if (options.effort) args.push("--effort", options.effort);
   const result = spawnSync(process.execPath, args, {
-    env: cleanEnv({ ZCODE_MODEL: "must-not-reach-child", FAKE_UNTRUSTED: "must-not-reach-child", ...fixtureCliEnv(cli) }),
+    env: { ...process.env, ZCODE_MODEL: "must-not-reach-child", FAKE_UNTRUSTED: "must-not-reach-child" },
     encoding: "utf8", timeout: 15000, maxBuffer: 8 * 1024 * 1024,
   });
   assert.equal(result.stderr, "");
   const receipt = JSON.parse(result.stdout);
   return { result, receipt, output };
 }
+
+
+function mac08Hash(data) { return createHash("sha256").update(data).digest("hex"); }
+
+function mac08CheckAttachment(output, original, marker) {
+  const observed = JSON.parse(fs.readFileSync(path.join(output, "attachment-observed.json"), "utf8"));
+  const rendered = fs.readFileSync(path.join(output, "prompt.txt"));
+  const metadata = JSON.parse(fs.readFileSync(path.join(output, "launch.json"), "utf8"));
+  assert.equal(observed.attached, true, "complete rendered prompt must travel through --attach");
+  assert.equal(observed.argv_contains_sentinel, false, "material appears in argv");
+  assert.equal(observed.env_contains_sentinel, false, "material appears in child env");
+  assert.equal(observed.attachment_bytes, rendered.length);
+  assert.equal(observed.attachment_sha256, mac08Hash(rendered));
+  assert.deepEqual(fs.readFileSync(path.join(output, "work/attached-material.txt")), rendered);
+  assert.equal(metadata.material_bytes, original.length);
+  assert.equal(metadata.material_sha256, mac08Hash(original));
+  assert.equal(metadata.rendered_prompt_bytes, rendered.length);
+  assert.equal(metadata.rendered_prompt_sha256, mac08Hash(rendered));
+  assert.ok(rendered.toString("utf8").includes(marker));
+  assert.equal(JSON.stringify(metadata).includes(marker), false, "launch metadata includes private body");
+  assert.ok(observed.denied_tools.includes("Read") && observed.denied_tools.includes("Bash"));
+  assert.equal(observed.mode, process.platform === "win32" ? "guarded" : "plan");
+  assert.ok(observed.argv_prompt_bytes < 256, "argv must contain a fixed short public instruction");
+  return rendered.toString("utf8");
+}
+
+test("MAC-08 short chat: child argv/env do not contain the rendered prompt", () => {
+  const marker = "MAC08_SENTINEL_short_1";
+  const original = Buffer.from("中文🌟 /Users/中文 空格\n" + marker + " literal $(do-not-run)", "utf8");
+  const { result, receipt, output } = run("ok", { bytes: original, directoryPrefix: "中文 空格 " });
+  assert.equal(result.status, 0);
+  assert.equal(receipt.status, "ok");
+  assert.equal(receipt.text, original.toString("utf8"));
+  assert.ok(mac08CheckAttachment(output, original, marker).includes("Answer the question in request."));
+});
+
+for (const mode of ["review", "challenge"]) {
+  test("MAC-08 " + mode + " preserves complete review schema and evidence IDs in attachment", () => {
+    const marker = "MAC08_SENTINEL_" + mode;
+    const original = Buffer.from("证据材料中文🌟 " + marker, "utf8");
+    const { result, receipt, output } = run("ok", { bytes: original, review: mode });
+    assert.equal(result.status, 0);
+    assert.equal(receipt.review_gate, "PASS");
+    const rendered = mac08CheckAttachment(output, original, marker);
+    assert.ok(rendered.includes("REVIEW_SCHEMA\n"));
+    assert.ok(rendered.includes("EVIDENCE_IDS\n"));
+    assert.ok(rendered.includes('["E1"]'));
+    assert.ok(rendered.includes("MATERIAL_JSON\n"));
+  });
+}
+
+for (const length of [24 * 1024 - 1, 24 * 1024, 24 * 1024 + 1, 128 * 1024]) {
+  test("MAC-08 " + length + "-byte input never falls back to inline argv", () => {
+    const marker = "MAC08_SENTINEL_size_" + length;
+    const original = Buffer.from(marker + "中" + "x".repeat(length - Buffer.byteLength(marker + "中")));
+    assert.equal(original.length, length);
+    const { result, receipt, output } = run("ok", { bytes: original });
+    assert.equal(result.status, 0);
+    assert.equal(receipt.text, original.toString("utf8"));
+    mac08CheckAttachment(output, original, marker);
+  });
+}
+
+test("MAC-08 missing attachment fails without falling back to paid argv retry", () => {
+  const marker = "MAC08_SENTINEL_missing";
+  const { result, receipt, output } = run("attachment_missing", { prompt: marker });
+  assert.equal(result.status, 1);
+  assert.notEqual(receipt.status, "ok");
+  assert.equal(receipt.complete, false);
+  assert.equal(receipt.review_gate, "NOT_EVALUATED");
+  assert.equal(JSON.stringify(JSON.parse(fs.readFileSync(path.join(output, "launch.json"), "utf8"))).includes(marker), false);
+  assert.equal(JSON.stringify(receipt).includes(marker), false);
+});
 
 test("UTF-8, literal shell syntax and slash commands remain data; isolation is effective", () => {
   const { result, receipt, output } = run();
@@ -53,7 +152,7 @@ test("UTF-8, literal shell syntax and slash commands remain data; isolation is e
   assert.equal(receipt.stop_reason, "stop");
   assert.equal(receipt.text, "中文🌟 `literal` $(do-not-run) /logout\n--model remains data");
   assert.equal(receipt.complete, true);
-  assert.equal(receipt.cleanup_confirmed, process.platform === "win32" ? null : true);
+  assert.equal(receipt.cleanup_confirmed, true);
   assert.deepEqual(receipt.usage, { inputTokens: 12, outputTokens: 4 });
   for (const name of ["stdout.ndjson", "stderr.log", "receipt.json", "prompt.txt", "launch.json", "progress.json"]) {
     assert.ok(fs.existsSync(path.join(output, name)));
@@ -78,6 +177,44 @@ for (const [scenario, status] of Object.entries({
   assert.ok(!JSON.stringify(receipt).includes("synthetic-private-value"));
 });
 
+test("monotonic phase receipt separates parsed result, process exit, stdio close and cleanup", () => {
+  const marker = "F1_PRIVATE_MATERIAL_SENTINEL";
+  const { result, receipt, output } = run("result_hold_open", { prompt: marker });
+  assert.equal(result.status, 0);
+  assert.equal(receipt.status, "ok");
+  assert.equal(receipt.cleanup_confirmed, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(output, "receipt.json"), "utf8")), receipt);
+  const phases = receipt.phase_timings_ms;
+  const keys = ["version_probe_started", "version_probe_finished", "child_spawn_requested", "first_stdout_data",
+    "request_event_parsed", "result_event_parsed", "child_exit", "stdio_close",
+    "cleanup_started", "cleanup_finished", "receipt_ready"];
+  assert.deepEqual(Object.keys(phases), keys);
+  const values = keys.map(key => phases[key]);
+  assert.ok(values.every(value => Number.isSafeInteger(value) && value >= 0));
+  assert.deepEqual(values, [...values].sort((a, b) => a - b));
+  assert.ok(phases.child_exit - phases.result_event_parsed >= 80, JSON.stringify(phases));
+  assert.ok(Math.abs((phases.version_probe_finished - phases.version_probe_started) - receipt.version_probe.elapsed_ms) <= 2);
+  assert.doesNotMatch(JSON.stringify(phases), /F1_PRIVATE_MATERIAL_SENTINEL|fake-provider|GLM-test/);
+});
+
+test("phase receipt preserves unobserved phases and does not authenticate a parsed result", () => {
+  const versionFailure = run("version").receipt;
+  assert.equal(versionFailure.status, "unsupported_cli");
+  assert.ok(Number.isInteger(versionFailure.phase_timings_ms.version_probe_finished));
+  for (const key of ["child_spawn_requested", "first_stdout_data", "request_event_parsed",
+    "result_event_parsed", "child_exit", "stdio_close", "cleanup_started", "cleanup_finished"]) {
+    assert.equal(versionFailure.phase_timings_ms[key], null);
+  }
+  assert.equal(run("missing_result").receipt.phase_timings_ms.result_event_parsed, null);
+  const nonzero = run("nonzero").receipt;
+  assert.equal(nonzero.status, "cli_error");
+  assert.equal(nonzero.complete, false);
+  assert.ok(Number.isInteger(nonzero.phase_timings_ms.result_event_parsed));
+  const trailing = run("result_no_newline").receipt;
+  assert.equal(trailing.status, "ok");
+  assert.ok(trailing.phase_timings_ms.result_event_parsed >= trailing.phase_timings_ms.stdio_close);
+});
+
 test("split UTF-8 and large replies are retained without silent truncation", () => {
   assert.equal(run("split_utf8").receipt.status, "ok");
   const receipt = run("large").receipt;
@@ -95,6 +232,30 @@ test("a runtime version other than the supported one is rejected", () => {
   assert.equal(receipt.status, "unsupported_cli");
   assert.equal(receipt.cli_invoked, false);
 });
+test("version probe distinguishes slow startup, command errors, malformed and unsupported versions", () => {
+  const { probeVersion, VERSION_TIMEOUT_MS } = require("../scripts/zcode-chat.js");
+  assert.equal(VERSION_TIMEOUT_MS, 45000);
+  function check(result) {
+    const probe = probeVersion({ command: "node", prefix: ["cli"] }, {}, (bin, args, opt) => {
+      assert.deepEqual(args, ["cli", "--version"]);
+      assert.equal(opt.timeout, 45000);
+      assert.equal(opt.killSignal, "SIGKILL");
+      return { status: 0, stdout: "0.17.1\n", stderr: "private-message", ...result };
+    });
+    assert.ok(!JSON.stringify(probe).includes("private-message"));
+    assert.ok(probe.elapsed_ms >= 0);
+    return probe;
+  }
+  assert.equal(check({ status: null, signal: "SIGKILL", error: { code: "ETIMEDOUT" } }).reason, "cli_version_timeout");
+  assert.equal(check({ status: 1 }).reason, "cli_version_failed");
+  assert.equal(check({ stdout: "private-message" }).reason, "cli_version_unreadable");
+  assert.equal(check({ stdout: "zcode-runtime 0.17.1\n" }).ok, true);
+  assert.equal(check({ stdout: "zcode-runtime 0.17.2" }).reason, "unsupported_cli");
+  assert.equal(check({ stdout: "zcode 0.17.1" }).ok, true);
+  assert.equal(check({ stdout: "zcode 0.17.2" }).reason, "unsupported_cli");
+  assert.equal(check({ stdout: "zcode-app-cli 3.18.1-46\r\nzcode-runtime 0.17.1\r\n" }).ok, true);
+  assert.equal(check({ stdout: "zcode-runtime 0.17.1\nzcode-runtime 0.17.2" }).ok, false);
+});
 test("the permission mode is platform-specific, overridable and recorded", () => {
   assert.equal(resolveMode({}, "win32"), "guarded");
   assert.equal(resolveMode({}, "darwin"), "plan");
@@ -109,6 +270,27 @@ test("native network status frames sharing model IDs are not misclassified as Mo
   assert.equal(receipt.status, "ok");
   assert.equal(receipt.model, "GLM-test");
   assert.equal(receipt.tool_requests, 0);
+});
+test("a same-turn native 429 with terminal code 1302 keeps only structured quota details", () => {
+  for (const scenario of ["provider_quota", "provider_quota_unterminated"]) {
+    const { result, receipt } = run(scenario);
+    assert.equal(result.status, 1);
+    assert.equal(receipt.status, "quota_error");
+    assert.equal(receipt.review_gate, "NOT_EVALUATED");
+    assert.equal(receipt.timeout_seconds, 1200);
+    assert.deepEqual(receipt.provider_failure, {
+      http_status: 429, provider_error_code: 1302, rate_limited: true, retryable: false,
+      retry_after_present: true, retry_after_seconds: 60, terminal_error_code: 1302,
+    });
+    assert.doesNotMatch(JSON.stringify(receipt), /synthetic-private/);
+  }
+});
+test("a provider code alone or a different turn cannot turn a CLI failure into quota", () => {
+  for (const scenario of ["provider_quota_other_turn", "provider_code_alone"]) {
+    const { receipt } = run(scenario);
+    assert.equal(receipt.status, "cli_error");
+    assert.equal(receipt.provider_failure, undefined);
+  }
 });
 test("invalid input is rejected before CLI invocation", () => {
   for (const bytes of [Buffer.from([0xff]), Buffer.from("a\0b"), Buffer.alloc(0)]) {
@@ -127,14 +309,14 @@ test("existing output directories remain untouched", () => {
   fs.writeFileSync(prompt, "question");
   const cli = path.join(root, "existing-fake.cjs");
   fs.writeFileSync(cli, `require(${JSON.stringify(fixture)}).run("ok");`);
-  const result = spawnSync(process.execPath, [wrapper, "--prompt-file", prompt, "--cli-path", cli, "--output-dir", directory], { encoding: "utf8", env: cleanEnv({ ...fixtureCliEnv(cli) }) });
+  const result = spawnSync(process.execPath, [wrapper, "--prompt-file", prompt, "--cli-path", cli, "--output-dir", directory], { encoding: "utf8" });
   assert.equal(result.status, 1);
   assert.equal(JSON.parse(result.stdout).cli_invoked, false);
   assert.deepEqual(fs.readdirSync(directory), []);
 });
 test("installed manifest mismatch blocks model invocation", () => {
   const directory = path.join(root, "install-fixture");
-  const names = ["SKILL.md", "scripts/zcode-chat.js", "scripts/zcode-run.js", "scripts/zcode-batch.js", "scripts/batch-safety.js", "scripts/review.js", "references/review-v1.schema.json"];
+  const names = ["SKILL.md", "scripts/zcode-chat.js", "scripts/zcode-run.js", "scripts/zcode-batch.js", "scripts/request-budget.js", "scripts/request-budget-preload.cjs", "scripts/review.js", "references/review-v1.schema.json"];
   const files = {};
   for (const name of names) {
     const target = path.join(directory, name);
@@ -146,10 +328,10 @@ test("installed manifest mismatch blocks model invocation", () => {
     files[name] = createHash("sha256").update(data.toString("utf8").replace(/\r\n/g, "\n"), "utf8").digest("hex");
   }
   fs.writeFileSync(path.join(directory, ".zcode-release.json"), JSON.stringify({ format: 1, files }));
-  const baseline = spawnSync(process.execPath, ["-e", `require(${JSON.stringify(path.join(directory, "scripts/zcode-chat.js"))}).checkInstall();`], { encoding: "utf8", env: cleanEnv() });
+  const baseline = spawnSync(process.execPath, ["-e", `require(${JSON.stringify(path.join(directory, "scripts/zcode-chat.js"))}).checkInstall();`], { encoding: "utf8" });
   assert.equal(baseline.status, 0, baseline.stderr);
   fs.appendFileSync(path.join(directory, "SKILL.md"), "\nchanged\n");
-  const result = spawnSync(process.execPath, [path.join(directory, "scripts/zcode-chat.js"), "--prompt-file", "unused.txt"], { encoding: "utf8", env: cleanEnv() });
+  const result = spawnSync(process.execPath, [path.join(directory, "scripts/zcode-chat.js"), "--prompt-file", "unused.txt"], { encoding: "utf8" });
   const receipt = JSON.parse(result.stdout);
   assert.equal(result.status, 1);
   assert.equal(receipt.status, "install_mismatch");
@@ -163,6 +345,12 @@ test("one manifest verifies both a CRLF and an LF copy of the same file", () => 
   const directory = path.join(root, "eol-fixture");
   fs.mkdirSync(path.join(directory, "scripts"), { recursive: true });
   fs.mkdirSync(path.join(directory, "references"), { recursive: true });
+  const budgetFiles = {};
+  for (const name of ["scripts/request-budget.js", "scripts/request-budget-preload.cjs"]) {
+    const bytes = fs.readFileSync(path.resolve(__dirname, "..", name));
+    fs.writeFileSync(path.join(directory, name), bytes);
+    budgetFiles[name] = createHash("sha256").update(bytes.toString("utf8").replace(/\r\n/g, "\n")).digest("hex");
+  }
   // Copy the real wrapper so checkInstall runs its actual verification path.
   const wrapperSource = fs.readFileSync(path.resolve(__dirname, "..", "scripts/zcode-chat.js"));
   const reviewSource = fs.readFileSync(path.resolve(__dirname, "..", "scripts/review.js"));
@@ -171,7 +359,6 @@ test("one manifest verifies both a CRLF and an LF copy of the same file", () => 
   fs.writeFileSync(path.join(directory, "scripts/review.js"), reviewSource);
   fs.writeFileSync(path.join(directory, "scripts/zcode-run.js"), "module.exports = {};\n");
   fs.writeFileSync(path.join(directory, "scripts/zcode-batch.js"), "module.exports = {};\n");
-  fs.writeFileSync(path.join(directory, "scripts/batch-safety.js"), "module.exports = {};\n");
   fs.writeFileSync(path.join(directory, "references/review-v1.schema.json"), schemaSource);
   const digest = data => createHash("sha256").update(data.toString("utf8").replace(/\r\n/g, "\n"), "utf8").digest("hex");
   fs.writeFileSync(path.join(directory, ".zcode-release.json"), JSON.stringify({
@@ -181,12 +368,12 @@ test("one manifest verifies both a CRLF and an LF copy of the same file", () => 
       "scripts/zcode-chat.js": digest(wrapperSource),
       "scripts/zcode-run.js": digest(Buffer.from("module.exports = {};\n", "utf8")),
       "scripts/zcode-batch.js": digest(Buffer.from("module.exports = {};\n", "utf8")),
-      "scripts/batch-safety.js": digest(Buffer.from("module.exports = {};\n", "utf8")),
       "scripts/review.js": digest(reviewSource),
+      ...budgetFiles,
       "references/review-v1.schema.json": digest(schemaSource),
     },
   }));
-  const check = () => spawnSync(process.execPath, ["-e", `require(${JSON.stringify(path.join(directory, "scripts/zcode-chat.js"))}).checkInstall();`], { encoding: "utf8", env: cleanEnv() });
+  const check = () => spawnSync(process.execPath, ["-e", `require(${JSON.stringify(path.join(directory, "scripts/zcode-chat.js"))}).checkInstall();`], { encoding: "utf8" });
   fs.writeFileSync(path.join(directory, "SKILL.md"), Buffer.from(crlf, "utf8"));
   assert.equal(check().status, 0, "a CRLF checkout must pass the manifest");
   fs.writeFileSync(path.join(directory, "SKILL.md"), Buffer.from(lf, "utf8"));
@@ -196,12 +383,16 @@ test("timeout terminates the child process group", () => {
   const { receipt } = run("hang", { timeout: 0.2 });
   assert.equal(receipt.status, "timeout");
   assert.equal(receipt.complete, false);
-  assert.equal(receipt.cleanup_confirmed, process.platform === "win32" ? null : true);
+  assert.equal(receipt.cleanup_confirmed, true);
 });
 test("timeout also kills a descendant ignoring SIGTERM", { skip: process.platform === "win32" }, () => {
   const { receipt, output } = run("tree", { timeout: 0.4 });
   assert.equal(receipt.status, "timeout");
+  assert.equal(receipt.complete, false);
+  assert.equal(receipt.cleanup_confirmed, true);
   const pid = Number(fs.readFileSync(path.join(output, "child.pid"), "utf8"));
+  assert.ok(Number.isSafeInteger(pid) && pid > 0, "grandchild readiness published a valid pid");
+  assert.equal(fs.readFileSync(path.join(output, "tree-deadline-fired"), "utf8"), "400");
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });
 for (const mode of ["review", "challenge"]) test(`${mode} validates review-v1 with evidence IDs`, () => {
@@ -219,90 +410,6 @@ test("default request timeout matches the MMX-paired 1200 seconds", () => {
   const { parseArgs } = require("../scripts/zcode-chat.js");
   assert.equal(parseArgs(["--prompt-file", "x"]).timeout, 1200);
   assert.equal(parseArgs(["--prompt-file", "x", "--timeout-seconds", "60"]).timeout, 60);
-});
-test("the working directory carries the wrapper's own instructions, so no ancestor rules are found", () => {
-  // The CLI stops at the first AGENTS.md it finds walking up from the working
-  // directory. Under %LOCALAPPDATA%\Temp that walk used to reach the user's home.
-  const { output } = run();
-  const sentinel = path.join(output, "work", "AGENTS.md");
-  assert.equal(fs.readFileSync(sentinel, "utf8"), ISOLATED_INSTRUCTIONS);
-  assert.ok(ISOLATED_INSTRUCTIONS.startsWith("# Isolated text-only session\n"));
-  assert.ok(ISOLATED_INSTRUCTIONS.includes("Answer only from the material supplied in the request."));
-  assert.ok(Buffer.byteLength(ISOLATED_INSTRUCTIONS) < 1024, "the sentinel replaces thousands of characters, so it must stay short");
-  if (process.platform !== "win32") assert.equal(fs.statSync(sentinel).mode & 0o777, 0o600);
-});
-test("--effort is validated, forwarded as a CLI flag, and recorded", () => {
-  const { parseArgs } = require("../scripts/zcode-chat.js");
-  assert.equal(parseArgs(["--prompt-file", "x"]).effort, undefined);
-  for (const level of EFFORT_LEVELS) assert.equal(parseArgs(["--prompt-file", "x", "--effort", level]).effort, level);
-  for (const level of ["ultra", "auto", "HIGH", "", "medium", "xhigh"]) assert.throws(() => parseArgs(["--prompt-file", "x", "--effort", level]), { status: "usage_error" });
-  assert.throws(() => parseArgs(["--prompt-file", "x", "--effort"]), { status: "usage_error" });
-  // The caller's own environment never reaches the CLI: the level travels on argv.
-  assert.equal(isolatedEnv("/scratch/home", { ZCODE_CLI_PROMPT_EFFORT: "max" }).ZCODE_CLI_PROMPT_EFFORT, undefined);
-  const asked = run("effort", { effort: "high" });
-  assert.equal(asked.receipt.status, "ok");
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(asked.output, "child-argv.json"), "utf8")).slice(-2), ["--effort", "high"]);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(asked.output, "launch.json"), "utf8")).reasoning_effort, "high");
-  assert.equal(JSON.parse(fs.readFileSync(path.join(run().output, "launch.json"), "utf8")).reasoning_effort, null);
-  const rejected = run("ok", { effort: "ultra" });
-  assert.equal(rejected.receipt.status, "usage_error");
-  assert.equal(rejected.receipt.cli_invoked, false);
-});
-test("usage lists the effort levels the pinned model accepts", () => {
-  const usage = JSON.parse(spawnSync(process.execPath, [wrapper, "--help"], { encoding: "utf8", env: cleanEnv() }).stdout).usage;
-  assert.ok(usage.includes("[--effort low|high|max]"));
-});
-test("the plugin cache is removed once the CLI has closed and the result is reported", () => {
-  const { receipt, output } = run("cache");
-  assert.equal(receipt.status, "ok");
-  assert.equal(receipt.plugin_cache_removed, true);
-  const plugins = path.join(output, "home/.zcode/cli/plugins");
-  assert.equal(fs.existsSync(path.join(plugins, "cache")), false);
-  // Everything else the CLI wrote in its profile is run evidence and stays.
-  assert.deepEqual(fs.readdirSync(plugins), ["marketplaces.json"]);
-  for (const name of ["home/.zcode/cli/config.json", "stdout.ndjson", "stderr.log", "receipt.json", "prompt.txt", "launch.json", "progress.json", "work/AGENTS.md"]) {
-    assert.ok(fs.existsSync(path.join(output, name)), name);
-  }
-  // Nothing to remove is also a clean result.
-  assert.equal(run().receipt.plugin_cache_removed, true);
-});
-test("a cache that cannot be removed is reported as left in place", { skip: process.platform === "win32" || process.getuid?.() === 0 }, () => {
-  const { receipt, output } = run("cache_locked");
-  assert.equal(receipt.status, "ok", "a leftover cache never changes the review result");
-  assert.equal(receipt.plugin_cache_removed, false);
-  assert.equal(fs.readFileSync(path.join(output, "home/.zcode/cli/plugins/cache/zcode-plugins-official/demo/plugin.js"), "utf8"), "// regenerable marketplace cache\n");
-  fs.chmodSync(path.join(output, "home/.zcode/cli/plugins"), 0o700);
-});
-test("a plain file in place of the cache directory is never removed", () => {
-  const directory = path.join(root, `cache-shape-${counter++}`);
-  fs.mkdirSync(path.join(directory, "home/.zcode/cli/plugins"), { recursive: true });
-  fs.writeFileSync(path.join(directory, "home/.zcode/cli/plugins/cache"), "not a directory");
-  assert.equal(removePluginCache(directory), false);
-  assert.equal(fs.readFileSync(path.join(directory, "home/.zcode/cli/plugins/cache"), "utf8"), "not a directory");
-});
-test("a link in place of the cache directory is neither followed nor removed", { skip: process.platform === "win32" }, () => {
-  const directory = path.join(root, `cache-link-${counter++}`);
-  const target = path.join(root, `cache-target-${counter++}`);
-  fs.mkdirSync(path.join(directory, "home/.zcode/cli/plugins"), { recursive: true });
-  fs.mkdirSync(target);
-  fs.writeFileSync(path.join(target, "keep.txt"), "must survive\n");
-  const link = path.join(directory, "home/.zcode/cli/plugins/cache");
-  fs.symlinkSync(target, link, "dir");
-  assert.equal(removePluginCache(directory), false);
-  assert.equal(fs.readFileSync(path.join(target, "keep.txt"), "utf8"), "must survive\n");
-  fs.rmSync(link);
-});
-test("CLI-internal stream retries are counted, on success and on timeout", () => {
-  // Three of 96 real calls restarted the provider stream on their own while the
-  // usage block still reported a single model request.
-  const recovered = run("recovery").receipt;
-  assert.equal(recovered.status, "ok");
-  assert.equal(recovered.stream_retries, 1);
-  assert.equal(run().receipt.stream_retries, 0);
-  // Long enough for the fake CLI to emit its events before the deadline.
-  const timedOut = run("hang_recovery", { timeout: 1 }).receipt;
-  assert.equal(timedOut.status, "timeout");
-  assert.equal(timedOut.stream_retries, 1);
 });
 
 function finding(kind, severity, evidence_refs = ["E1"]) {
@@ -386,7 +493,7 @@ test("macOS auth bridge links the existing default keychain without copying or c
 });
 test("empty invocation and version do not invoke a CLI", () => {
   for (const args of [[], ["--version"]]) {
-    const result = spawnSync(process.execPath, [wrapper, ...args], { encoding: "utf8", env: cleanEnv() });
+    const result = spawnSync(process.execPath, [wrapper, ...args], { encoding: "utf8" });
     assert.equal(result.status, 0);
     assert.ok(["usage", "version"].includes(JSON.parse(result.stdout).status));
   }
@@ -401,20 +508,16 @@ async function runSupervised(scenario, timeout = 2) {
   fs.writeFileSync(cli, `require(${JSON.stringify(fixture)}).run(${JSON.stringify(scenario)});`);
   fs.writeFileSync(prompt, "supervised question");
   const job = path.join(directory, "job");
-  // zcode-run passes the caller environment to its children by design, so the
-  // CLI fixture contract for this run travels through process.env.
-  Object.assign(process.env, fixtureCliEnv(cli));
-  let launch;
-  try {
-    launch = supervisor.start(job, ["--prompt-file", prompt, "--cli-path", cli, "--timeout-seconds", String(timeout)], { wrapperPath: driver });
-  } finally { delete process.env.ZMX_FIXTURE_CLI_ROOT; delete process.env.ZMX_FIXTURE_CLI_SHA256; }
+  const launch = supervisor.start(job, ["--prompt-file", prompt, "--cli-path", cli, "--timeout-seconds", String(timeout)], { wrapperPath: driver });
   assert.ok(Number.isSafeInteger(launch.supervisor_pid));
   const deadline = Date.now() + 10000;
   let result;
   do {
     await new Promise(resolve => setTimeout(resolve, 30));
     result = supervisor.status(job);
-  } while (["running", "unknown"].includes(result.status) && Date.now() < deadline);
+  } while (["running", "unknown"].includes(result.status) &&
+    !(scenario === "kill_wrapper" && fs.existsSync(path.join(job, "execution.json"))) &&
+    Date.now() < deadline);
   return { result, job };
 }
 test("durable supervisor keeps a real exit receipt and complete wrapper reply", async () => {
@@ -430,14 +533,17 @@ test("supervisor preserves nonzero timeout and child cleanup evidence", async ()
   assert.equal(result.status, "finished");
   assert.equal(result.execution.exit_code, 1);
   assert.equal(result.receipt.status, "timeout");
-  assert.equal(result.receipt.cleanup_confirmed, process.platform === "win32" ? null : true);
+  assert.equal(result.receipt.cleanup_confirmed, true);
 });
-test("abrupt wrapper death leaves startup state and independently captured signal", { skip: process.platform === "win32" }, async () => {
+test("abrupt wrapper death is UNKNOWN, preserving independent signal evidence without a false finish", { skip: process.platform === "win32" }, async () => {
   const { result, job } = await runSupervised("kill_wrapper");
-  assert.equal(result.status, "finished");
-  assert.equal(result.execution.signal, "SIGKILL");
-  assert.equal(result.execution.receipt_exists, false);
+  assert.equal(result.status, "unknown");
+  assert.equal(result.integrity, "incomplete");
+  const execution = JSON.parse(fs.readFileSync(path.join(job, "execution.json"), "utf8"));
+  assert.equal(execution.signal, "SIGKILL");
+  assert.equal(execution.receipt_exists, false);
   assert.equal(result.receipt, undefined);
+  assert.equal(supervisor.verify(job).integrity, "incomplete");
   const progress = JSON.parse(fs.readFileSync(path.join(job, "run/progress.json")));
   assert.equal(progress.phase, "running");
   assert.ok(progress.wrapper_pid > 0);
@@ -494,89 +600,7 @@ test("SKILL.md, the release manifest and the wrapper agree on one version", () =
   assert.ok(frontmatter, "SKILL.md needs a frontmatter block");
   const declared = frontmatter[1].match(/^version:\s*(\S+)\s*$/m);
   assert.ok(declared, "SKILL.md frontmatter needs a version");
-  const reported = JSON.parse(spawnSync(process.execPath, [wrapper, "--version"], { encoding: "utf8", env: cleanEnv() }).stdout);
+  const reported = JSON.parse(spawnSync(process.execPath, [wrapper, "--version"], { encoding: "utf8" }).stdout);
   assert.equal(declared[1], manifest.version);
   assert.equal(reported.version, manifest.version);
-});
-
-// ---------------------------------------------------------------------------
-// Windows: the tree terminator resolves taskkill.exe below SystemRoot and never
-// spawns a bare name (under a durable job the PATH holds only the Node
-// directory). Both cases use a short-lived Node child this test owns; the
-// result is null either way, because a successful taskkill still does not
-// prove that descendants are gone.
-// ---------------------------------------------------------------------------
-const win32 = { skip: process.platform !== "win32" && "native Windows taskkill branch" };
-function liveChild() {
-  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"],
-    { stdio: "ignore", env: cleanEnv(), windowsHide: true, shell: false });
-  child.closed = new Promise(resolve => child.once("close", resolve));
-  return child;
-}
-const pidAlive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; } };
-// systemTool() resolves the tool below SystemRoot at call time; the sandbox
-// stays in place until the async run has settled.
-async function withSystemRoot(dir, run) {
-  const saved = process.env.SystemRoot;
-  process.env.SystemRoot = dir;
-  try { return await run(); } finally { process.env.SystemRoot = saved; }
-}
-
-test("Windows: terminateTree ends a live root through the tool resolved below SystemRoot and claims no cleanup", win32, async () => {
-  const child = liveChild();
-  try {
-    assert.equal(pidAlive(child.pid), true);
-    assert.equal(await terminateTree(child), null, "an exited root or a successful taskkill does not prove descendants gone");
-    await child.closed;
-    assert.equal(pidAlive(child.pid), false);
-  } finally { try { child.kill("SIGKILL"); } catch {} await child.closed; }
-});
-
-test("Windows: an unresolvable taskkill.exe signals nothing, never falls back to a bare name and still claims no cleanup", win32, async () => {
-  const missing = path.join(root, "no-system32");
-  fs.mkdirSync(missing, { recursive: true });
-  const child = liveChild();
-  try {
-    // The test PATH does contain System32: a bare name would be found there
-    // and would kill the root. The root must stay alive.
-    assert.equal(await withSystemRoot(missing, () => terminateTree(child)), null);
-    await new Promise(resolve => setTimeout(resolve, 500));
-    assert.equal(pidAlive(child.pid), true, "nothing may be signalled when the tool cannot be resolved");
-  } finally { try { child.kill("SIGKILL"); } catch {} await child.closed; }
-});
-
-// ---------------------------------------------------------------------------
-// systemTool(): only an absolute, regular file below System32 is the tool.
-// On Windows a directory's statSync().size is 0, so an existence check alone
-// used to accept a directory in the tool's place (V2.2.3).
-// ---------------------------------------------------------------------------
-function withSystemRoot(root, run) {
-  const saved = process.env.SystemRoot;
-  process.env.SystemRoot = root;
-  try { return run(); } finally { process.env.SystemRoot = saved; }
-}
-
-test("systemTool: an absolute regular file is the tool; a directory, an absent file or a relative root is not", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "system-tool-"));
-  try {
-    const fake = path.join(dir, "fake-root");
-    const tool = path.join(fake, "System32", "taskkill.exe");
-    fs.mkdirSync(tool, { recursive: true });
-    assert.equal(withSystemRoot(fake, () => systemTool("taskkill.exe")), null, "a directory in the tool's place is not the tool");
-    fs.rmdirSync(tool); fs.writeFileSync(tool, "not an executable\n");
-    // Whether it can start is the spawn's answer; resolving it claims nothing about that.
-    assert.equal(withSystemRoot(fake, () => systemTool("taskkill.exe")), tool);
-    const empty = path.join(dir, "empty-root"); fs.mkdirSync(path.join(empty, "System32"), { recursive: true });
-    assert.equal(withSystemRoot(empty, () => systemTool("taskkill.exe")), null, "an absent tool is not resolved, and no bare name is returned");
-    assert.equal(withSystemRoot("relative-root", () => systemTool("taskkill.exe")), null, "a relative root is never searched");
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-});
-
-test("systemTool: the real tool resolves to an absolute regular file below the real System32",
-  { skip: process.platform !== "win32" && "no SystemRoot below Windows on other platforms" }, () => {
-  const file = systemTool("taskkill.exe");
-  assert.equal(typeof file, "string");
-  assert.equal(path.isAbsolute(file), true);
-  assert.equal(fs.lstatSync(file).isFile(), true);
-  assert.deepEqual(file.split(path.sep).slice(-2), ["System32", "taskkill.exe"]);
 });

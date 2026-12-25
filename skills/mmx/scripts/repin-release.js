@@ -7,15 +7,14 @@
 // managed install has to be re-pinned after an update.
 //
 // Usage:
-//   node repin-release.js --root <skills_root> [--dry-run]
+//   node repin-release.js --root <skills_root> [--base-manifest FILE] [--dry-run]
 //
 // <skills_root> is REQUIRED: it is the directory that holds agy/, mmx/ and
 // cross-validation/. The marker is written to
 // <skills_root>/.gstack-cross-validation-release.json.
 //
 // Only release file types are pinned (RELEASE_EXTENSIONS). Hidden entries,
-// cache directories, test fixtures and other file types are listed on stderr
-// and left out.
+// cache directories and other file types are listed on stderr and left out.
 
 "use strict";
 
@@ -28,7 +27,8 @@ const MANAGED_DIRS = ["agy", "mmx", "cross-validation"];
 const REQUIRED_FILES = [
   "mmx/scripts/mmx-chat.js",
   "mmx/scripts/fetch-timeout-guard.js",
-  "mmx/scripts/batch-safety.js",
+  "mmx/scripts/mmx-native-budget.js",
+  "mmx/scripts/mmx-message-stream.js",
   "mmx/profiles/local.json",
   "cross-validation/scripts/cross_validate.py",
 ];
@@ -43,10 +43,6 @@ const SAFE_SEGMENT = /^[A-Za-z0-9_.-]+$/;
 const RELEASE_EXTENSIONS = new Set([".md", ".py", ".js", ".json", ".yaml"]);
 // Generated caches and dependency trees are never release content.
 const VOLATILE_DIRS = new Set(["__pycache__", "node_modules"]);
-// Evaluation fixtures live beside the skill but are never release content:
-// evaluator snapshots deliberately omit them, so a marker referencing them
-// would fail install verification on every such snapshot.
-const TEST_FIXTURES = new Set(["test-prompts.json", "trigger-tests.json"]);
 
 function usageError(message) {
   process.stderr.write(`repin-release: ${message}\n`);
@@ -56,13 +52,14 @@ function usageError(message) {
 function parseArgs(argv) {
   // --root is required here: it must point at the managed install root that
   // holds agy/, mmx/ and cross-validation/ side by side.
-  const options = { root: null, dryRun: false };
+  const options = { root: null, baseManifest: null, dryRun: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--root") {
+    if (arg === "--root" || arg === "--base-manifest") {
       const value = argv[++i];
-      if (!value || value.startsWith("--")) usageError("--root requires a directory path");
-      options.root = value;
+      const key = arg === "--root" ? "root" : "baseManifest";
+      if (!value || value.startsWith("--") || options[key] !== null) usageError(`${arg} requires a single path`);
+      options[key] = value;
     } else if (arg === "--dry-run") {
       options.dryRun = true;
     } else {
@@ -97,8 +94,7 @@ function walk(root, relative, files, skipped, excluded) {
       if (VOLATILE_DIRS.has(entry.name)) excluded.push(childRelative);
       else walk(root, childRelative, files, skipped, excluded);
     } else if (entry.isFile()) {
-      if (TEST_FIXTURES.has(entry.name)) excluded.push(childRelative);
-      else if (RELEASE_EXTENSIONS.has(path.extname(entry.name))) files.push(childRelative);
+      if (RELEASE_EXTENSIONS.has(path.extname(entry.name))) files.push(childRelative);
       else excluded.push(childRelative);
     } else skipped.push(childRelative);
   }
@@ -116,6 +112,27 @@ function main() {
   const skipped = [];
   const excluded = [];
   for (const name of MANAGED_DIRS) walk(root, name, files, skipped, excluded);
+
+  // Keep existing reviewed extra pins (for example, a Mac acceptance fixture).
+  // Only accept regular files encountered by the safe directory walk.
+  if (options.baseManifest) {
+    const base = JSON.parse(fs.readFileSync(options.baseManifest, "utf8"));
+    const entries = Object.entries(base.files ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+    const id = createHash("sha256").update(JSON.stringify(Object.fromEntries(entries))).digest("hex");
+    if (base.format !== 1 || base.state !== "active" || id !== base.release_id || entries.length === 0 ||
+        entries.some(([, sha]) => typeof sha !== "string" || !/^[0-9a-f]{64}$/.test(sha))) {
+      throw new Error("base manifest is invalid");
+    }
+    for (const [relative] of entries) {
+      if (files.includes(relative)) continue;
+      const index = excluded.indexOf(relative);
+      if (index === -1 || path.extname(relative) !== ".cjs" || !fs.lstatSync(path.join(root, relative)).isFile()) {
+        throw new Error(`base manifest file is missing or unsafe: ${relative}`);
+      }
+      excluded.splice(index, 1);
+      files.push(relative);
+    }
+  }
 
   const digests = {};
   for (const relative of files.sort()) {
@@ -146,7 +163,7 @@ function main() {
   }
   if (excluded.length) {
     process.stderr.write(`repin-release: left ${excluded.length} path(s) out of the marker ` +
-      `(hidden entry, cache directory, test fixture, or a type other than ${[...RELEASE_EXTENSIONS].join(" ")}):\n`);
+      `(hidden entry, cache directory, or a type other than ${[...RELEASE_EXTENSIONS].join(" ")}):\n`);
     for (const relative of excluded.sort()) process.stderr.write(`  - ${relative}\n`);
   }
   process.stdout.write(`files: ${Object.keys(digests).length}\n`);

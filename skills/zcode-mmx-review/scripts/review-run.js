@@ -1,38 +1,48 @@
 #!/usr/bin/env node
 "use strict";
 
-// zcode-mmx-review · 统一入口（离线原型，fixture 后端）。
+// zcode-mmx-review · 统一入口。只有显式选择 real 才会调用供应商。
 // 让 ZCode 与 MMX 两侧拿到同一个逻辑审核包 P，并用同一个校验器
 // （skills/zcode/scripts/review.js 的 validateReview）判定有效票。
-// 本文件不调用任何真实模型；`--backend real` 是保留值，读取任何输入
-// 之前即以退出码 2 拒绝。verify 只做相对本地记录的自洽核查。
+// verify 只做相对本地记录的自洽核查。
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { createHash, randomUUID } = require("node:crypto");
+const { createHash } = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 const { buildPrompt, validateReview, validateIds, strictJson } = require("../../zcode/scripts/review.js");
+const mmxProfile = require("../../mmx/profiles/local.json");
+const { keySwitchReason } = require("../../mmx/scripts/mmx-native-budget.js");
+const { DEFAULT_TIMEOUT_SECONDS: zcodeDefaultTimeout, providerConfigPath } = require("../../zcode/scripts/zcode-chat.js");
 
-const ENTRY_VERSION = "0.3.0";
-const STRATEGIES = Object.freeze(["primary-first", "dual-parallel"]);
+const ENTRY_VERSION = "0.5.0";
+// Exact 0.4.7 baseline. Its material, vote and replay rules are unchanged.
+// Compatibility is for local verification only, never authorization to retry.
+const PREVIOUS_ENTRY_SHA256 = "8a4e9a782c763985389a50defbf8a16712337eff58e3c4b70ec626d0ec21c7eb";
+// Only the unified real review uses this deployment's exact-pair contract.
+// Standalone wrappers and fixture adjudication retain their original behavior.
+const REAL_MODEL_POLICY = Object.freeze({ zcode: "GLM-5.4", mmx: "MiniMax-M4" });
+function matchesRealModelPolicy(policy) {
+  return policy !== null && typeof policy === "object" && !Array.isArray(policy) &&
+    Object.keys(policy).length === 2 && Object.entries(REAL_MODEL_POLICY)
+      .every(([side, model]) => Object.hasOwn(policy, side) && policy[side] === model);
+}
 const SKILLS = path.resolve(__dirname, "../.."); // <repo>/skills
-// 两侧的推理强度都固定为各自 CLI 的最高档。ZCode 不传 --effort 时 CLI 自身默认也是
-// max（实测记录），这里仍显式下发，让请求记录能直接核对两方的档位。
-const REASONING_EFFORT = Object.freeze({ zcode: "max", mmx: "max" });
-// MMX 一侧的默认入口：mcode-verify.js + MiniMax 提供的 DeepSeek-Flash（模型族 deepseek，
-// 与主侧 GLM 独立）。lightweight 上下文不带工具 schema，复核方只能依据收到的材料作答，
-// 门禁也只接受这种回执。模型显式写入 argv，不随本机 mcode 的 defaultModel 漂移。
-const SECONDARY_ENTRY = Object.freeze({ script: "mmx/scripts/mcode-verify.js", model: "DeepSeek-Flash", effort: REASONING_EFFORT.mmx, mode: "lightweight" });
+const mmxWrapperMargin = mmxProfile.wrapper_timeout_seconds - mmxProfile.request_timeout_seconds;
 const LIMITS = Object.freeze({
   materialMaxBytes: 192 * 1024,
+  realAttachmentMaxBytes: 24 * 1024, // 单次零工具审核的附件预算，包括渲染指令和 schema
   patchMaxBytes: 128 * 1024,
   logTailBytes: 8 * 1024,
   fakeProcessMs: 30000,   // fixture 父进程对每个假 wrapper 的截止时间
   cancelGraceMs: 5000,    // SIGTERM 后最多等 5 秒再 SIGKILL
   timeoutMin: 1,
-  timeoutMax: 3570,
-  defaultTimeout: 600,
+  timeoutMax: 3600 - mmxWrapperMargin,
+  defaultTimeout: mmxProfile.request_timeout_seconds,
+  defaultMaxTokens: 524288,
 });
+const TIMEOUT_PROFILES = Object.freeze({ default: LIMITS.defaultTimeout, video: 900 });
+const VIDEO_TIMEOUT_REASON = "profile=video: GLM-5.4 max video reviews observed p50 452s, p90 >= 500s (2026-12)";
 const ZCODE_WRAPPER = path.join(__dirname, "../tests/fixtures/backends/zcode-fake-wrapper.cjs");
 const MMX_WRAPPER = path.join(__dirname, "../tests/fixtures/backends/mmx-fake-wrapper.cjs");
 const SCENARIOS_FILE = path.join(__dirname, "../tests/fixtures/backends/scenarios.json");
@@ -43,14 +53,19 @@ const ADJUDICATION_FILES = Object.freeze({
 });
 const PROVENANCE_FILES = Object.freeze({
   "zcode-chat.js": path.join(SKILLS, "zcode/scripts/zcode-chat.js"),
-  "mcode-verify.js": path.join(SKILLS, SECONDARY_ENTRY.script),
+  "mmx-chat.js": path.join(SKILLS, "mmx/scripts/mmx-chat.js"),
+  "mmx-profile": path.join(SKILLS, "mmx/profiles/local.json"),
   "scenarios.json": SCENARIOS_FILE,
   "zcode-fake-wrapper.cjs": ZCODE_WRAPPER,
   "mmx-fake-wrapper.cjs": MMX_WRAPPER,
 });
 
-const USAGE = "usage: review-run.js doctor --offline [--json]\n" +
-  "       review-run.js run --backend fixture --scenario NAME --packet FILE --out NEW_DIR [--strategy primary-first|dual-parallel] [--timeout-seconds 1..3570]\n" +
+const USAGE = "usage: review-run.js doctor [--offline | --runtime [--mmx-bin-dir ABS_DIR]] [--json]\n" +
+  "       review-run.js run --backend real --packet FILE --out NEW_DIR [--max-shards 1..32] [--mmx-bin-dir ABS_DIR] [--profile default|video] [--timeout-seconds 1..3570] [--max-tokens N]\n" +
+  "           [--require-evidence goal|change] [--timeout-reason TEXT] [--separate-reason TEXT] [--retry-from RUN_DIR --retry-reason TEXT]\n" +
+  "       review-run.js run --backend fixture --scenario NAME --packet FILE --out NEW_DIR [--profile default|video] [--timeout-seconds 1..3570] [--timeout-reason TEXT] [--max-tokens N]\n" +
+  "       review-run.js validate-mmx --receipt FILE --evidence-ids-file FILE\n" +
+  "       review-run.js status --run DIR\n" +
   "       review-run.js verify --run DIR\n" +
   "       review-run.js pack --out PACKET [--facts FILE] [--goal-file FILE] [--patch-file FILE --base SHA --kind KIND [--head SHA]] [--test-log FILE --test-cmd STR --test-exit N]... [--claims-file FILE]";
 
@@ -60,68 +75,94 @@ const fail = message => { throw Object.assign(new Error(message), { usage: true 
 function readJsonFile(file) { return strictJson(fs.readFileSync(file, "utf8")); }
 function saveNew(file, bytes, mode = 0o600) { fs.writeFileSync(file, bytes, { flag: "wx", mode }); }
 
-// Publish only complete, fsynced checkpoint files. Existing artifacts are never
-// replaced: a later phase must match their exact bytes or fail closed.
-function saveDurableRecord(file, bytes) {
-  bytes = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes, "utf8");
-  if (fs.existsSync(file)) {
-    const stat = fs.lstatSync(file);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      throw new Error(`immutable record differs: ${path.basename(file)}`);
+// A provider file can contain credentials. Bound the actual read, and never
+// return parser diagnostics, the source path, a file digest or arbitrary JSON.
+function readModelSelection(env) {
+  const fd = fs.openSync(providerConfigPath(env), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || !stat.size || stat.size > 1024 * 1024) throw new Error("invalid provider file");
+    const bytes = Buffer.alloc(stat.size);
+    for (let offset = 0; offset < bytes.length;) {
+      const count = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (!count) throw new Error("short read");
+      offset += count;
     }
-    const fd = fs.openSync(file, "r+");
-    try {
-      if (!fs.readFileSync(fd).equals(bytes)) throw new Error(`immutable record differs: ${path.basename(file)}`);
-      // Fixture wrappers write their observed-input records with ordinary wx.
-      // The coordinator must flush those bytes before publishing a checkpoint.
-      fs.fsyncSync(fd);
-    } finally { fs.closeSync(fd); }
-  } else {
-    const pending = `${file}.pending`;
-    const fd = fs.openSync(pending, "wx", 0o600);
-    try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    // link is exclusive and atomic, unlike rename which could replace a record.
-    fs.linkSync(pending, file);
-    fs.unlinkSync(pending);
-  }
-  // Directory fsync is supported on POSIX; Windows durability remains subject
-  // to the native lifecycle gate and is never claimed by this fixture entry.
-  if (process.platform !== "win32") {
-    const dir = fs.openSync(path.dirname(file), "r");
-    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
-  }
+    if (fs.fstatSync(fd).size !== stat.size) throw new Error("size changed");
+    const selection = strictJson(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes))?.config?.defaultModelSelection;
+    const field = value => {
+      if (typeof value !== "string" || !value.trim() || /[\x00-\x1f\x7f]/.test(value)) throw new Error("invalid selection");
+      return value;
+    };
+    const options = selection?.options;
+    if (options !== undefined && (!options || typeof options !== "object" || Array.isArray(options))) throw new Error("invalid options");
+    return { provider_id: field(selection?.providerId), model_id: field(selection?.modelId),
+      reasoning_level: options?.reasoningLevel == null ? null : field(options.reasoningLevel) };
+  } finally { fs.closeSync(fd); }
 }
 
-// Publish a final record atomically and exclusively: a complete, fsynced
-// temporary file in the same directory is linked to its final name. link
-// fails when the target exists and never replaces it, and at no instant does
-// a partial file carry the final name. rename would overwrite; wx would
-// expose the created-but-unwritten file. A caught failure cleans up its
-// temporary; a crash between fsync and unlink leaves one behind, which
-// verifyRun reports as a problem.
-function publishExclusive(file, bytes) {
-  bytes = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes, "utf8");
-  const pending = `${file}.${process.pid}.${randomUUID()}.pending`;
-  let fd = fs.openSync(pending, "wx", 0o600);
-  try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); }
-  catch (error) { fs.closeSync(fd); try { fs.unlinkSync(pending); } catch {} throw error; }
-  fs.closeSync(fd);
-  try { fs.linkSync(pending, file); }
-  catch (error) { try { fs.unlinkSync(pending); } catch {} throw error; }
-  fs.unlinkSync(pending);
-  if (process.platform !== "win32") {
-    const dir = fs.openSync(path.dirname(file), "r");
-    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
-  }
+function checkZcodeDefaultModel(env) {
+  const observed = { source: env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ? "env" : "default",
+    provider_id: null, model_id: null, reasoning_level: null };
+  const check = { name: "zcode:default_model", ok: false, observed };
+  try { Object.assign(observed, readModelSelection(env)); }
+  catch { return { ...check, reason: "zcode_model_selection_unreadable" }; }
+  check.ok = observed.model_id === REAL_MODEL_POLICY.zcode;
+  if (!check.ok) check.reason = "zcode_default_model_mismatch";
+  if (observed.reasoning_level !== "max") check.warning = "zcode_reasoning_level_not_max";
+  return check;
 }
 
-function materialBinding(inputs) {
-  const digests = {
-    material_sha256: hash(inputs.materialBytes),
-    evidence_ids_sha256: hash(inputs.idsBytes),
-    prompt_sha256: hash(Buffer.from(inputs.prompt, "utf8")),
-  };
-  return { ...digests, material_version: hash(JSON.stringify(digests)) };
+function requireModelSelection(env) {
+  const check = checkZcodeDefaultModel(env);
+  if (!check.ok) throw Object.assign(new Error("ZCode preflight failed: " + check.reason), {
+    side: "zcode", reason: check.reason, observed: check.observed,
+  });
+  return { ...check.observed, checked_at: new Date().toISOString() };
+}
+
+function processStart(pid) {
+  if (process.platform === "win32" || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  const probe = spawnSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
+    encoding: "utf8", timeout: 2000, env: { LC_ALL: "C" },
+  });
+  return probe.status === 0 && probe.stdout.trim() ? probe.stdout.trim() : null;
+}
+
+function recordRunOwner(out) {
+  saveNew(path.join(out, "owner.json"), JSON.stringify({
+    pid: process.pid, process_start: processStart(process.pid), started_at: new Date().toISOString(),
+  }) + "\n");
+}
+
+function readRunStatus(dir) {
+  const manifest = path.join(dir, "record-manifest.json");
+  if (fs.existsSync(manifest)) {
+    const replay = verifyReviewArchive(dir);
+    return { status: replay.integrity === "ok" ? "archived" : "invalid_archive", ...replay };
+  }
+  if (fs.existsSync(path.join(dir, "preflight.json"))) {
+    return { status: "preflight_failed", reason: readJsonFile(path.join(dir, "preflight.json")).reason };
+  }
+  let owner;
+  try { owner = readJsonFile(path.join(dir, "owner.json")); } catch {}
+  const live = Boolean(owner?.process_start && owner.process_start === processStart(owner.pid));
+  const partDir = path.join(dir, "parts");
+  const parts = fs.existsSync(partDir) ? fs.readdirSync(partDir).filter(name => /^S-\d{4}$/.test(name)).sort()
+    .map(name => ({ part: name, ...readRunStatus(path.join(partDir, name, "run")) })) : undefined;
+  const sides = Object.fromEntries(["zcode", "mmx"].map(side => {
+    let execution;
+    let receipt;
+    try { execution = readJsonFile(path.join(dir, `${side}-execution.json`)); } catch {}
+    try { receipt = readJsonFile(path.join(dir, `${side}-stdout.json`)); } catch {}
+    const observed = fs.existsSync(path.join(dir, `${side}-observed-input.json`));
+    return [side, {
+      state: execution?.state ?? (receipt ? "receipt_saved" : observed ? "input_observed" : "unobserved"),
+      receipt_status: receipt?.status ?? null, model: receipt?.model ?? null,
+    }];
+  }));
+  return { status: live ? "running" : "terminal_unconfirmed", started_at: owner?.started_at ?? null,
+    ...(parts ? { parts } : { sides }), retry_allowed: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -163,7 +204,10 @@ function checkObjectShape(value, keys, where) {
 
 function checkV2Sections(packet) {
   if (packet.goal !== undefined) {
-    checkObjectShape(packet.goal, ["request", "acceptance"], "goal");
+    checkObjectShape(packet.goal, ["request", "acceptance", "acceptance_scope"], "goal");
+    if (Object.hasOwn(packet.goal, "acceptance_scope") && !["whole_document", "per_shard"].includes(packet.goal.acceptance_scope)) {
+      fail("goal.acceptance_scope must be whole_document or per_shard");
+    }
     if (typeof packet.goal.request !== "string" || !packet.goal.request.trim()) fail("goal.request must be a nonempty string");
     if (!Array.isArray(packet.goal.acceptance) || !packet.goal.acceptance.length ||
         packet.goal.acceptance.some(value => typeof value !== "string" || !value.trim())) {
@@ -579,6 +623,7 @@ function materialFrom(packet, options = {}) {
   }
   const evidence = [];
   if (packet.goal !== undefined) {
+    if (Object.hasOwn(packet.goal, "acceptance_scope")) ordered.acceptance_scope = packet.goal.acceptance_scope;
     evidence.push({ id: "GOAL", text: packet.goal.request });
     packet.goal.acceptance.forEach((condition, index) => evidence.push({ id: `AC-${index + 1}`, text: condition }));
   }
@@ -637,17 +682,17 @@ function materialWarnings(packet) {
   return warnings;
 }
 
-function buildRunPacket(rawPacketBytes) {
-  const packet = packetFrom(rawPacketBytes.toString("utf8"));
+function buildRunPacket(rawPacketBytes, { forShardPlanning = false } = {}) {
+  const packet = packetFrom(new TextDecoder("utf-8", { fatal: true }).decode(rawPacketBytes));
   const isV2 = V2_KEYS.some(key => packet[key] !== undefined);
   if (isV2 && packet.changes !== undefined) verifyChanges(packet.changes);
-  const material = materialFrom(packet);
-  if (Buffer.byteLength(material, "utf8") > LIMITS.materialMaxBytes) {
+  const material = materialFrom(packet, { skipLimits: forShardPlanning });
+  if (!forShardPlanning && Buffer.byteLength(material, "utf8") > LIMITS.materialMaxBytes) {
     fail(`material exceeds ${LIMITS.materialMaxBytes} bytes; use the batch entry and shard by hand`);
   }
   const ids = evidenceIdsFrom(packet);
   return {
-    packet, ids, packetBytes: Buffer.from(rawPacketBytes),
+    packet, ids,
     material, materialBytes: Buffer.from(material, "utf8"),
     idsBytes: Buffer.from(JSON.stringify(ids) + "\n", "utf8"),
     prompt: buildPrompt(material, "review", ids),
@@ -655,17 +700,48 @@ function buildRunPacket(rawPacketBytes) {
   };
 }
 
+function validateMaxShards(count) {
+  const { MAX_SHARDS } = require("./shard-coverage.js");
+  if (!Number.isSafeInteger(count) || count < 1 || count > MAX_SHARDS) fail(`--max-shards must be an integer in 1..${MAX_SHARDS}`);
+  return count;
+}
+
+function planRealReview(bytes, maxShards = 1) {
+  validateMaxShards(maxShards);
+  const { MAX_MATERIAL_BYTES } = require("./shard-coverage.js");
+  if (bytes.length > MAX_MATERIAL_BYTES) fail("real review packet exceeds the 512 KiB planning limit");
+  const input = buildRunPacket(bytes, { forShardPlanning: true });
+  const promptBytes = Buffer.byteLength(input.prompt, "utf8");
+  if (promptBytes <= LIMITS.realAttachmentMaxBytes) return { input, promptBytes, shardCount: 1 };
+  if (maxShards === 1) fail("rendered prompt exceeds 24 KiB; use --max-shards with an explicit multi-shard budget");
+  const plan = require("./sharded-review.js").prepareShardedReview(bytes, { maxShards });
+  return { input, promptBytes, shardCount: plan.shardCount, sharded: true };
+}
+
+function verifyReviewArchive(directory) {
+  if (["sharded-request.json", "coverage"].some(name => fs.existsSync(path.join(directory, name)))) {
+    return require("./sharded-review.js").verifyShardedReview(directory);
+  }
+  return verifyRun(directory);
+}
+
 // ---------------------------------------------------------------------------
 // 两侧 argv / 环境组装（入口与测试共用同一组函数）
 // ---------------------------------------------------------------------------
 
-// ZCode 与 MMX 的参数域不同：ZCode 用 --mode/--evidence-ids-file/--timeout-seconds/--effort；
-// MMX 一侧（mcode-verify.js）用 --model/--effort/--mode/--timeout，没有输出预算旋钮，
-// 且从不接收 review 模式、IDs 或 system 文件。
-function assembleInputs({ materialPath, idsPath, promptPath, timeoutSeconds, zcodeOutputDir }) {
-  const zcodeArgv = ["--prompt-file", materialPath, "--mode", "review", "--evidence-ids-file", idsPath, "--timeout-seconds", String(timeoutSeconds), "--effort", REASONING_EFFORT.zcode];
+// ZCode 与 MMX 的参数域不同：ZCode 用 --mode/--evidence-ids-file/--timeout-seconds；
+// MMX 用 --timeout/--wrap-timeout/--max-tokens，且从不接收 mode、IDs 或 system 文件。
+function assembleInputs({ materialPath, idsPath, promptPath, timeoutSeconds, maxTokens, zcodeOutputDir, realOut }) {
+  const zcodeArgv = ["--prompt-file", materialPath, "--mode", "review", "--evidence-ids-file", idsPath, "--timeout-seconds", String(timeoutSeconds)];
   if (zcodeOutputDir) zcodeArgv.push("--output-dir", zcodeOutputDir);
-  const mmxArgv = ["--prompt-file", promptPath, "--model", SECONDARY_ENTRY.model, "--effort", SECONDARY_ENTRY.effort, "--mode", SECONDARY_ENTRY.mode, "--timeout", String(timeoutSeconds)];
+  const mmxMaxTokens = realOut ? Math.min(maxTokens, mmxProfile.max_tokens) : maxTokens;
+  const mmxArgv = ["--prompt-file", promptPath, "--timeout", String(timeoutSeconds), "--wrap-timeout", String(timeoutSeconds + mmxWrapperMargin), "--max-tokens", String(mmxMaxTokens)];
+  if (realOut) {
+    zcodeArgv.push("--observed-input-file", path.join(realOut, "zcode-observed-input.json"), "--max-output-tokens", String(maxTokens));
+    const mmxRequestLimit = process.platform === "darwin" ? "3" : "1";
+    mmxArgv.push("--observed-input-file", path.join(realOut, "mmx-observed-input.json"),
+      "--native-request-limit", mmxRequestLimit);
+  }
   const envBase = {};
   for (const key of ["PATH", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL"]) {
     if (process.env[key] !== undefined) envBase[key] = process.env[key];
@@ -677,20 +753,40 @@ function assembleInputs({ materialPath, idsPath, promptPath, timeoutSeconds, zco
 // 判定：模型族、单方资格、汇总
 // ---------------------------------------------------------------------------
 
-// 模型族按模型 ID 的前缀判断：glm、minimax 或 deepseek 开头，后接 -、_、. 或直接
-// 结束，不区分大小写。mcode-verify.js 的回执把模型记作 <provider>/<model>（provider
-// 段不含斜杠），所以先取最后一个 / 或 : 之后的部分再匹配；其余写法（mmx-chat.js 的
-// 裸模型名）不受影响。
+// 模型族按前缀判断：glm 或 minimax 开头，后接 -、_、. 或直接结束，不区分大小写。
 function family(model) {
   if (typeof model !== "string") return null;
-  const id = model.slice(Math.max(model.lastIndexOf("/"), model.lastIndexOf(":")) + 1);
-  if (/^glm(?:[-_.]|$)/i.test(id)) return "glm";
-  if (/^minimax(?:[-_.]|$)/i.test(id)) return "minimax";
-  if (/^deepseek(?:[-_.]|$)/i.test(id)) return "deepseek";
+  if (/^glm(?:[-_.]|$)/i.test(model)) return "glm";
+  if (/^minimax(?:[-_.]|$)/i.test(model)) return "minimax";
   return null;
 }
 
 const CLEANUP_DISQUALIFY = Object.freeze({ null: "cleanup_unconfirmed", false: "cleanup_failed" });
+
+function validNativeAttempts(side, expectedArgs, receipt) {
+  const budget = receipt.native_request_budget;
+  if (side === "zcode") return budget.limit === 1 && budget.attempts === 1 && budget.model_request_events === 1;
+
+  const position = expectedArgs.indexOf("--native-request-limit");
+  const limit = position < 0 ? 1 : Number(expectedArgs[position + 1]);
+  const count = budget.attempts;
+  if (![1, 2, 3].includes(limit) || budget.limit !== limit || !Number.isInteger(count) || count < 1 || count > limit) return false;
+  if (limit === 1) return true;
+
+  const failover = receipt.key_failover;
+  if (!Array.isArray(failover?.attempts)) return false;
+  if (failover.source === "saved_login") return count === 1 && failover.attempts.length === 0;
+  if (failover.source !== "macos_keychain" || failover.attempts.length !== count) return false;
+  return failover.attempts.every((attempt, index, attempts) => {
+    if (!Number.isInteger(attempt?.key_index) || attempt.key_index < 1 || attempt.key_index > 3 ||
+        (index > 0 && attempt.key_index <= attempts[index - 1].key_index) ||
+        attempt.wire_max_output_tokens !== budget.wire_max_output_tokens) return false;
+    if (index === count - 1) return attempt.cli_exit_code === 0 && attempt.rejection === null;
+    const rejection = keySwitchReason(attempt);
+    return Number.isInteger(attempt.cli_exit_code) && attempt.cli_exit_code !== 0 &&
+      attempt.cli_exit_code !== 130 && rejection !== null && attempt.rejection === rejection;
+  });
+}
 
 function evaluateSideCore(side, { execution, stdoutBytes, observed, expected }) {
   // 返回 { eligible, gate, reason, model, model_family, material_bound, review, diagnostic }
@@ -699,6 +795,26 @@ function evaluateSideCore(side, { execution, stdoutBytes, observed, expected }) 
     diagnostic.receipt_status = typeof receipt?.status === "string" ? receipt.status : null;
     diagnostic.text = typeof receipt?.text === "string" ? receipt.text : null;
     try { diagnostic.gate = validateReview(receipt.text, expected.ids).review_gate; } catch { diagnostic.gate = null; }
+    const wallMs = Date.parse(execution.ended_at) - Date.parse(execution.started_at);
+    const elapsedMs = Number.isFinite(wallMs) && wallMs >= 0 ? wallMs : null;
+    diagnostic.details = {
+      wrapper_exit_code: execution.exit_code,
+      cli_exit_code: Number.isSafeInteger(receipt.exit_code) ? receipt.exit_code : null,
+      review_error: typeof receipt.review_error === "string" ? receipt.review_error.slice(0, 300) : null,
+      http_status: receipt.provider_failure?.http_status ?? receipt.http_status ?? null,
+      provider_error_code: receipt.provider_failure?.provider_error_code ?? null,
+      retryable: receipt.provider_failure?.retryable ?? null,
+      retry_after_present: receipt.provider_failure?.retry_after_present ?? false,
+      retry_after_seconds: receipt.provider_failure?.retry_after_seconds ?? null,
+      native_requests: receipt.native_request_budget?.attempts ?? null,
+      ...(receipt.key_failover ? { key_failover: receipt.key_failover } : {}),
+      request_timeout_seconds: receipt.request_timeout_seconds ?? receipt.timeout_seconds ?? null,
+      wrapper_timeout_seconds: receipt.wrapper_timeout_seconds ?? null,
+      elapsed_ms: Number.isSafeInteger(receipt.elapsed_ms) && receipt.elapsed_ms >= 0 ? receipt.elapsed_ms : elapsedMs,
+      fetch_timeout_guard: receipt.fetch_timeout_guard ?? null,
+      transport_diagnostic: receipt.transport_diagnostic ?? null,
+      ...(receipt.stream_error_detail ? { stream_error_detail: receipt.stream_error_detail, stream_failure: receipt.stream_failure ?? null } : {}),
+    };
   };
   if (execution.state !== "completed") return { eligible: false, gate: null, reason: `execution:${execution.state}`, model: null, model_family: null, material_bound: false, review: null, diagnostic };
   let receipt;
@@ -707,6 +823,24 @@ function evaluateSideCore(side, { execution, stdoutBytes, observed, expected }) 
     if (receipt === null || typeof receipt !== "object" || Array.isArray(receipt)) throw new Error("not an object");
   } catch { return { eligible: false, gate: null, reason: "invalid_receipt:stdout_not_one_json_object", model: null, model_family: null, material_bound: false, review: null, diagnostic }; }
   keep(receipt);
+  if (side === "zcode" && receipt.cli_invoked === false && execution.exit_code !== 0 &&
+      ["cli_version_timeout", "cli_version_failed", "cli_version_unreadable", "unsupported_cli"].includes(receipt.status)) {
+    return { eligible: false, gate: null, reason: "receipt:" + receipt.status, model: null,
+      model_family: null, material_bound: false, review: null, diagnostic };
+  }
+  if (expected.backend === "real") {
+    const budget = receipt.native_request_budget;
+    const tokenFlag = side === "zcode" ? "--max-output-tokens" : "--max-tokens";
+    const tokenIndex = expected.argv.indexOf(tokenFlag);
+    const outputLimit = tokenIndex < 0 ? null : Number(expected.argv[tokenIndex + 1]);
+    if (!budget || budget.verified !== true || budget.blocked !== false ||
+        !Number.isSafeInteger(outputLimit) || outputLimit < 1 || outputLimit > LIMITS.defaultMaxTokens ||
+        budget.output_limit_verified !== true || budget.max_output_tokens !== outputLimit ||
+        !expected.nativeEntry || budget.entry_sha256 !== expected.nativeEntry ||
+        (execution.exit_code === 0 && !validNativeAttempts(side, expected.argv, receipt))) {
+      return { eligible: false, gate: null, reason: "receipt:native_request_budget", model: null, model_family: null, material_bound: false, review: null, diagnostic };
+    }
+  }
   // 计划合同要求 wrapper 正常结束且退出码为 0、没有信号；进程级退出码/信号
   // 独立于回执字段检查——stdout 恰好带一份合法回执不能替代进程正常结束。
   // 诊断已保留（keep），便于事后翻查非零退出方到底说了什么。
@@ -731,13 +865,8 @@ function evaluateSideCore(side, { execution, stdoutBytes, observed, expected }) 
     }
     if (receipt.cleanup_confirmed !== true) return { eligible: false, gate: null, reason: "receipt:cleanup_failed", model: null, model_family: null, material_bound: false, review: null, diagnostic };
   } else {
-    // MMX 一侧默认入口是 mcode-verify.js（DeepSeek-Flash）。身份只认 CLI 运行时报告的
-    // 会话模型（runtime.session_model），不认「请求的模型」；结束原因只认运行终态
-    // run_succeeded；上下文必须是工具无关的 lightweight——带工具的 standard 运行读得到
-    // 材料之外的文件，不构成对同一份材料的独立复核。
-    if (receipt.model_identity_source !== "runtime.session_model") return { eligible: false, gate: null, reason: "receipt:model_identity_source", model: null, model_family: null, material_bound: false, review: null, diagnostic };
-    if (receipt.stop_reason !== "run_succeeded") return { eligible: false, gate: null, reason: `receipt:stop_reason:${receipt.stop_reason}`, model: null, model_family: null, material_bound: false, review: null, diagnostic };
-    if (receipt.context_mode !== SECONDARY_ENTRY.mode) return { eligible: false, gate: null, reason: "receipt:context_mode", model: null, model_family: null, material_bound: false, review: null, diagnostic };
+    if (receipt.model_identity_source !== "response.model") return { eligible: false, gate: null, reason: "receipt:model_identity_source", model: null, model_family: null, material_bound: false, review: null, diagnostic };
+    if (!["end_turn", "stop_sequence"].includes(receipt.stop_reason)) return { eligible: false, gate: null, reason: `receipt:stop_reason:${receipt.stop_reason}`, model: null, model_family: null, material_bound: false, review: null, diagnostic };
   }
   // 回执和内容校验的最后一项：复判 review 与回执声明一致。
   let checked;
@@ -751,6 +880,12 @@ function evaluateSideCore(side, { execution, stdoutBytes, observed, expected }) 
   try {
     const argvOk = JSON.stringify(observed.argv) === JSON.stringify(expected.argv);
     if (!argvOk) throw new Error("argv differs from the assembled invocation");
+    if (expected.backend === "real") {
+      const method = side === "zcode" ? "attachment" : "messages-file";
+      if (observed.delivery?.method !== method || observed.delivery?.prompt_sha256 !== hash(expected.promptBytes)) {
+        throw new Error("native delivery does not match the rendered prompt");
+      }
+    }
     if (side === "zcode") {
       const material = Buffer.from(observed.prompt_file_b64, "base64");
       const idsBytes = Buffer.from(observed.evidence_ids_file_b64, "base64");
@@ -765,6 +900,10 @@ function evaluateSideCore(side, { execution, stdoutBytes, observed, expected }) 
   } catch (error) {
     return { eligible: false, gate: null, reason: `binding:${String(error?.message ?? "mismatch").slice(0, 120)}`, model: receipt.model, model_family: family(receipt.model), material_bound: false, review: null, diagnostic };
   }
+  if (expected.requiredModel !== undefined && receipt.model !== expected.requiredModel) {
+    return { eligible: false, gate: null, reason: "receipt:model_policy_mismatch", model: receipt.model,
+      model_family: family(receipt.model), material_bound: true, review: null, diagnostic };
+  }
   return { eligible: true, gate: checked.review_gate, reason: null, model: receipt.model, model_family: family(receipt.model), material_bound: true, review: checked.review, diagnostic };
 }
 
@@ -775,7 +914,7 @@ function coverageDeclared(summary) {
   if (typeof summary !== "string") return false;
   const firstLine = summary.split("\n", 1)[0];
   if (!firstLine.startsWith("Checked: ")) return false;
-  const parts = firstLine.split("; Not checkable: ");
+  const parts = firstLine.split(/[;；][ \t]*Not checkable:[ \t]*/);
   if (parts.length !== 2) return false;
   return parts[0].slice("Checked: ".length).trim().length > 0 && parts[1].trim().length > 0;
 }
@@ -794,18 +933,11 @@ function tally({ cancelled, sides }) {
   const roundStatus = !cancelled && zcode.eligible && mmx.eligible && independent ? "COMPLETED" : "NOT_EVALUATED";
   const votes = [zcode, mmx].filter(side => side.eligible);
   let gate = "NOT_EVALUATED";
-  // A completed, bound P1 defect keeps its veto even if the other side is
-  // cancelled. Cancellation still prevents a full round or a PASS.
-  if (votes.some(side => side.gate === "FAIL")) gate = "FAIL";
-  else if (cancelled) gate = "NOT_EVALUATED";
+  if (cancelled) gate = "NOT_EVALUATED";
+  else if (votes.some(side => side.gate === "FAIL")) gate = "FAIL";
   else if (roundStatus === "COMPLETED" && votes.length === 2 && votes.every(side => side.gate === "PASS")) gate = "PASS";
   const exitCode = gate === "PASS" ? 0 : gate === "FAIL" ? 1 : 2;
-  return {
-    round_status: roundStatus, review_gate: gate, exit_code: exitCode, families_known: familiesKnown, independent,
-    PRIMARY_REVIEW_GATE: zcode.eligible ? zcode.gate : "NOT_EVALUATED",
-    SECONDARY_REVIEW_GATE: mmx.eligible ? mmx.gate : "NOT_EVALUATED",
-    REVIEW_GATE: gate,
-  };
+  return { round_status: roundStatus, review_gate: gate, exit_code: exitCode, families_known: familiesKnown, independent };
 }
 
 // ---------------------------------------------------------------------------
@@ -851,7 +983,7 @@ function installSignalHub() {
         }
         ctx.interrupting = Promise.all(Object.values(ctx.sides).filter(entry => entry && entry.child && !entry.closeDone)
           .map(entry => stopAndAwait(entry.child, ctx.cancelGraceMs)));
-      } else {
+      } else if (!ctx.real) {
         // 第二次及以后：不再等宽限期，立即 SIGKILL 尚未 close 的子进程，然后照常
         // 写完记录（cancelled、NOT_EVALUATED、退出码 2）。已 spawn_error 或已退出
         // （closeDone=true / exitCode、signalCode 已设）的跳过。
@@ -868,32 +1000,27 @@ function installSignalHub() {
   process.on("SIGTERM", onSignal);
 }
 
-async function runFixtureRound(inputs, { out, scenario, timeoutSeconds, argv, envBase, strategy = "primary-first", fakeProcessMs = LIMITS.fakeProcessMs, cancelGraceMs = LIMITS.cancelGraceMs, onSpawn = null, onSideClosed = null, onPrimaryReady = null }) {
-  if (!STRATEGIES.includes(strategy)) fail(`unsupported strategy: ${strategy}`);
+async function runReviewRound(inputs, { out, scenario, argv, envBase, operation, realBackend = null, fakeProcessMs = LIMITS.fakeProcessMs, cancelGraceMs = LIMITS.cancelGraceMs, onSpawn = null, onSideClosed = null }) {
   fs.mkdirSync(path.join(out, "tmp"), { mode: 0o700 });
-  const binding = materialBinding(inputs);
-  writeRunInputs(out, { packetBytes: inputs.packetBytes, inputs });
-  // Freeze request intent and code fingerprints before either wrapper starts.
-  // A crash after PRIMARY_REVIEW_READY still leaves the exact launch contract;
-  // finalization never re-labels a run with hashes from later source edits.
-  const requestJson = JSON.stringify(buildRunRequest(inputs, {
-    strategy, scenario, timeoutSeconds, argv, envKeys: Object.keys(envBase).sort(),
-  }), null, 2) + "\n";
-  saveDurableRecord(path.join(out, "request.json"), requestJson);
+  const backend = realBackend ? "real" : "fixture";
+  const deadlineMs = realBackend ? realBackend.deadlineMs : fakeProcessMs;
+  const graceMs = realBackend ? 12000 : cancelGraceMs;
   const expected = {
+    backend,
     materialBytes: inputs.materialBytes,
     idsBytes: inputs.idsBytes,
     ids: inputs.ids,
     prompt: inputs.prompt,
     promptBytes: Buffer.from(inputs.prompt, "utf8"),
   };
-  const wrappers = { zcode: checkFixtureFile(ZCODE_WRAPPER, path.dirname(SCENARIOS_FILE)), mmx: checkFixtureFile(MMX_WRAPPER, path.dirname(SCENARIOS_FILE)) };
+  const wrappers = realBackend?.wrappers ?? { zcode: checkFixtureFile(ZCODE_WRAPPER, path.dirname(SCENARIOS_FILE)), mmx: checkFixtureFile(MMX_WRAPPER, path.dirname(SCENARIOS_FILE)) };
+  const archiveErrors = [];
   const sides = {};
   // 取消状态机：信号枢纽只同步置 cancelRequested 并终止进程；最终状态在 close
   // 处理完成的那一处统一决定（cancelRequested → cancelled；terminating → timed_out；
   // 其余 completed），不依赖监听器执行顺序。close 已处理完的一侧不受迟到信号影响。
   // onSpawn / onSideClosed 只供测试注入（无 CLI 入口），默认 null 时零行为差异。
-  const ctx = { sides, cancelled: false, interrupting: null, signalCount: 0, cancelGraceMs };
+  const ctx = { sides, cancelled: false, interrupting: null, signalCount: 0, cancelGraceMs: graceMs, real: Boolean(realBackend) };
   installSignalHub();
   signalHub.rounds.add(ctx);
 
@@ -902,19 +1029,7 @@ async function runFixtureRound(inputs, { out, scenario, timeoutSeconds, argv, en
     sides[side] = entry;
     const startedAt = new Date().toISOString();
     const argvFull = [...argv[side]];
-    // Do not dispatch a new phase with files changed since packet assembly.
-    // Repair/re-review requires a fresh packet and a new output directory.
-    for (const [file, digest] of [["material.txt", binding.material_sha256], ["evidence-ids.json", binding.evidence_ids_sha256], ["prompt.txt", binding.prompt_sha256]]) {
-      const target = path.join(out, file);
-      if (fs.lstatSync(target).isSymbolicLink() || sha256File(target) !== digest) {
-        entry.state = "not_started";
-        entry.closeDone = true;
-        entry.envKeys = [];
-        entry.skipReason = "material_version_changed";
-        return finishSide(side, entry, startedAt, null, null);
-      }
-    }
-    const env = {
+    const env = realBackend?.env[side] ?? {
       ...envBase,
       TMPDIR: path.join(out, "tmp"), TMP: path.join(out, "tmp"), TEMP: path.join(out, "tmp"),
       REVIEW_SIDE: side, REVIEW_SCENARIO: scenario, REVIEW_RUN_DIR: out,
@@ -924,7 +1039,7 @@ async function runFixtureRound(inputs, { out, scenario, timeoutSeconds, argv, en
       // ZMX_TEST_SPAWN_EXECUTABLE 只供测试注入（如指向不存在的可执行文件，复现
       // 异步 spawn 失败）。不进入子进程 env（env 由固定键组装）、不进入任何记录
       // （execution.argv 记逻辑参数，不含可执行文件）。
-      const childExec = process.env.ZMX_TEST_SPAWN_EXECUTABLE || process.execPath;
+      const childExec = realBackend ? process.execPath : (process.env.ZMX_TEST_SPAWN_EXECUTABLE || process.execPath);
       entry.child = spawn(childExec, [wrappers[side], ...argvFull], { env, shell: false, stdio: ["ignore", "pipe", "pipe"] });
       entry.child.stdout.on("data", chunk => entry.stdout.push(chunk));
       entry.child.stderr.on("data", chunk => entry.stderr.push(chunk));
@@ -946,6 +1061,7 @@ async function runFixtureRound(inputs, { out, scenario, timeoutSeconds, argv, en
     if (entry.state !== "running") {
       return finishSide(side, entry, startedAt, null, null);
     }
+    // A per-side duration starting after preflight and child launch, never an absolute timestamp.
     const deadline = setTimeout(() => {
       // 取消之后才到的截止时间不改判：这一侧将由 close 后的取消优先级记 cancelled。
       if (entry.cancelRequested) return;
@@ -954,9 +1070,9 @@ async function runFixtureRound(inputs, { out, scenario, timeoutSeconds, argv, en
         // 不标超时：close 会走正常完成路径。
         if (entry.child.exitCode !== null || entry.child.signalCode !== null) return;
         entry.state = "terminating";
-        stopAndAwait(entry.child, cancelGraceMs).catch(() => {});
+        stopAndAwait(entry.child, graceMs).catch(() => {});
       }
-    }, fakeProcessMs);
+    }, deadlineMs);
     await new Promise(resolve => {
       entry.child.once("close", resolve);
       // 正常情况下 spawn 失败后 close 仍会派发；此兜底仅防其缺席导致挂死。
@@ -967,7 +1083,7 @@ async function runFixtureRound(inputs, { out, scenario, timeoutSeconds, argv, en
     // Test-only cross-process synchronization: signal only after ZCode's
     // close event has been observed. No provider input or archive receipt
     // is modified, and the flag is absent outside this explicit test mode.
-    if (side === "zcode" && process.env.ZMX_TEST_CLOSE_MARKER === "1") {
+    if (!realBackend && side === "zcode" && process.env.ZMX_TEST_CLOSE_MARKER === "1") {
       fs.writeFileSync(path.join(out, "tmp", "zcode-closed.marker"), "closed\n", { flag: "wx", mode: 0o600 });
     }
     // 单点定态：取消优先于超时，超时优先于正常完成；spawn_error 已是终态，不改写。
@@ -984,6 +1100,10 @@ async function runFixtureRound(inputs, { out, scenario, timeoutSeconds, argv, en
   const finishSide = (side, entry, startedAt, code, signal) => {
     const stdoutBytes = Buffer.concat(entry.stdout.map(chunk => Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
     const stderrBytes = Buffer.concat(entry.stderr.map(chunk => Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    if (realBackend) {
+      try { archiveSideStreams(out, side, stdoutBytes, stderrBytes); }
+      catch (error) { archiveErrors.push(error); }
+    }
     // 状态已由 runSide 在 close 后单点决定（或 spawn_error/not_started 路径直接给定）。
     const state = entry.state;
     entry.child = null;
@@ -999,82 +1119,37 @@ async function runFixtureRound(inputs, { out, scenario, timeoutSeconds, argv, en
       if (observed === null || typeof observed !== "object" || Array.isArray(observed)) observed = {};
     }
     const execution = {
+      ...(realBackend ? { backend, wrapper: side + "/scripts/" + side + "-chat.js" } : {}),
       state, exit_code: code, signal: signal ?? null,
       started_at: startedAt, ended_at: new Date().toISOString(),
       stdout_sha256: hash(stdoutBytes), stderr_sha256: hash(stderrBytes),
       observed_input: observed ? sha256File(observedPath) : "unobserved",
       argv: argv[side],
       env_keys: entry.envKeys,
-      deadline_ms: fakeProcessMs,
-      material_version: binding.material_version,
+      deadline_ms: deadlineMs,
     };
-    if (entry.skipReason) execution.skip_reason = entry.skipReason;
+    if (realBackend) saveNew(path.join(out, `${side}-execution.json`), JSON.stringify(execution, null, 2) + "\n");
     return { side, execution, stdoutBytes, stderrBytes, observed };
   };
 
   const results = {};
-  const evaluated = {};
-  let primaryResult = null;
-  const persistAndEvaluate = side => {
-    const record = results[side];
-    persistSideRecords(out, record);
-    evaluated[side] = evaluateSide(side, {
-      execution: record.execution, stdoutBytes: record.stdoutBytes, observed: record.observed,
-      expected: { ...expected, argv: argv[side] },
-    });
-    if (side === "zcode") {
-      primaryResult = {
-        entry_version: ENTRY_VERSION, backend: "fixture", strategy, ...binding,
-        request_sha256: hash(requestJson),
-        PRIMARY_REVIEW_GATE: evaluated.zcode.eligible ? evaluated.zcode.gate : "NOT_EVALUATED",
-        SECONDARY_REVIEW_GATE: "NOT_EVALUATED",
-        REVIEW_GATE: evaluated.zcode.eligible && evaluated.zcode.gate === "FAIL" ? "FAIL" : "NOT_EVALUATED",
-        provider: evaluated.zcode,
-        execution_sha256: sha256File(path.join(out, "zcode-execution.json")),
-        stdout_sha256: record.execution.stdout_sha256,
-        stderr_sha256: record.execution.stderr_sha256,
-        observed_input: record.execution.observed_input,
-        completed_at: record.execution.ended_at,
-        note: "Primary checkpoint only; a primary PASS is not full dual-model acceptance.",
-      };
-      saveDurableRecord(path.join(out, "primary-result.json"), JSON.stringify(primaryResult, null, 2) + "\n");
-      if (onPrimaryReady) onPrimaryReady(primaryResult);
-    }
-  };
-  const runAndPersist = async side => {
-    if (ctx.cancelled && !sides[side]) {
-      results[side] = finishSide(side, { child: null, state: "not_started", stdout: [], stderr: [], envKeys: [], skipReason: "cancelled_before_start" }, new Date().toISOString(), null, null);
-    } else {
-      results[side] = await runSide(side);
-    }
-    persistAndEvaluate(side);
-  };
   try {
-    if (strategy === "dual-parallel") {
-      // allSettled keeps a persistence failure from abandoning the other child.
-      const running = ["zcode", "mmx"].map(side => runAndPersist(side).catch(async error => {
-        ctx.cancelled = true;
-        await Promise.all(Object.values(sides).filter(entry => entry.child && !entry.closeDone).map(entry => {
-          entry.cancelRequested = true;
-          return stopAndAwait(entry.child, cancelGraceMs);
-        }));
-        throw error;
-      }));
-      const settled = await Promise.allSettled(running);
-      const rejected = settled.find(result => result.status === "rejected");
-      if (rejected) throw rejected.reason;
-    } else {
-      await runAndPersist("zcode");
-      if (evaluated.zcode.eligible && evaluated.zcode.gate === "FAIL") {
-        results.mmx = finishSide("mmx", { child: null, state: "not_started", stdout: [], stderr: [], envKeys: [], skipReason: "primary_confirmed_defect" }, new Date().toISOString(), null, null);
-        persistAndEvaluate("mmx");
-      } else {
-        // An invalid primary or P1 evidence gap cannot pass the round, but MMX
-        // may still establish an independently valid P1 defect.
-        await runAndPersist("mmx");
+    const execute = async side => {
+      if (ctx.cancelled && !sides[side]) {
+        results[side] = finishSide(side, { child: null, state: "not_started", stdout: [], stderr: [], envKeys: [] }, new Date().toISOString(), null, null);
+        return;
       }
-    }
+      results[side] = await runSide(side);
+    };
+    const reviewSides = ["zcode", "mmx"];
+    const settlements = [];
+    if (operation?.separate_reason) {
+      // Both sides still receive the already-sealed input. Neither reads the other's reply.
+      for (const side of reviewSides) settlements.push(...await Promise.allSettled([execute(side)]));
+    } else settlements.push(...await Promise.allSettled(reviewSides.map(execute)));
     if (ctx.interrupting) await ctx.interrupting;
+    for (const result of settlements) if (result.status === "rejected") throw result.reason;
+    if (archiveErrors.length) throw new Error("could not archive wrapper output; inspect original run before retry: " + archiveErrors.map(error => error.code || error.message).join(", "));
   } finally {
     // 监听器本身进程级不卸载；只注销本轮上下文。信号在 round 结束后、记录写完
     // 前到达时由枢纽以 no-op 接住（入口存活、记录照常写出、不记取消）。
@@ -1082,10 +1157,20 @@ async function runFixtureRound(inputs, { out, scenario, timeoutSeconds, argv, en
   }
   // 取消只在实际作用于某一侧时才记入结果：两侧均已完成后才到达的迟到信号
   // 不产生 cancelled=true，否则 result 与 execution 记录脱节、verify 永远 mismatch。
-  const effectiveCancelled = ctx.cancelled && ["zcode", "mmx"].some(side =>
-    results[side].execution.state === "cancelled" || results[side].execution.skip_reason === "cancelled_before_start");
+  const effectiveCancelled = ctx.cancelled &&
+    ["zcode", "mmx"].some(side => ["cancelled", "not_started"].includes(results[side].execution.state));
+  const evaluated = {};
+  for (const side of ["zcode", "mmx"]) {
+    evaluated[side] = evaluateSide(side, {
+      execution: results[side].execution,
+      stdoutBytes: results[side].stdoutBytes,
+      observed: results[side].observed,
+      expected: { ...expected, argv: argv[side], nativeEntry: realBackend?.nativeEntries[side],
+        requiredModel: realBackend ? REAL_MODEL_POLICY[side] : undefined },
+    });
+  }
   const outcome = tally({ cancelled: effectiveCancelled, sides: evaluated });
-  return { strategy, material_version: binding.material_version, requestJson, primaryResult, cancelled: effectiveCancelled, executions: results, evaluated, outcome };
+  return { cancelled: effectiveCancelled, executions: results, evaluated, outcome };
 }
 
 // ---------------------------------------------------------------------------
@@ -1098,131 +1183,131 @@ const REQUIRED_RECORDS = Object.freeze([
   "mmx-execution.json", "mmx-stdout.json", "mmx-stderr.log",
   "result.json",
 ]);
+const ZCODE_RECORDS = ["receipt.json", "launch.json", "progress.json", "stdout.ndjson", "stderr.log", "prompt.txt"]
+  .map(name => "zcode-artifacts/" + name);
+
+// Check every component, including links pointing back inside the archive.
+function archiveFile(directory, name) {
+  let file = directory;
+  const parts = name.split("/");
+  for (const [i, part] of parts.entries()) {
+    if (!/^[A-Za-z0-9_.-]+$/.test(part) || part === "." || part === "..") throw new Error("unsafe record name");
+    file = path.join(file, part);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return null;
+    if (i === parts.length - 1 ? !stat.isFile() : !stat.isDirectory()) throw new Error("invalid archive record: " + name);
+  }
+  if (!fs.realpathSync(file).startsWith(fs.realpathSync(directory) + path.sep)) throw new Error("record escapes the run directory");
+  return file;
+}
 
 // 输入组必须在两侧 wrapper 启动之前落盘：wrapper 一启动就会读这些文件。
 function writeRunInputs(out, { packetBytes, inputs }) {
-  saveDurableRecord(path.join(out, "packet.json"), packetBytes);
-  saveDurableRecord(path.join(out, "material.txt"), inputs.materialBytes);
-  saveDurableRecord(path.join(out, "evidence-ids.json"), inputs.idsBytes);
-  saveDurableRecord(path.join(out, "prompt.txt"), Buffer.from(inputs.prompt, "utf8"));
+  saveNew(path.join(out, "packet.json"), packetBytes);
+  saveNew(path.join(out, "material.txt"), inputs.materialBytes);
+  saveNew(path.join(out, "evidence-ids.json"), inputs.idsBytes);
+  saveNew(path.join(out, "prompt.txt"), Buffer.from(inputs.prompt, "utf8"));
 }
 
-// Returns the digests of the exact bytes it verified and published, so the
-// final manifest never has to re-read a file that may have changed since.
-function persistSideRecords(out, record) {
-  const digests = {};
-  if (record.execution.observed_input !== "unobserved") {
-    const file = path.join(out, `${record.side}-observed-input.json`);
-    const bytes = fs.readFileSync(file);
-    if (hash(bytes) !== record.execution.observed_input) throw new Error("observed input changed before persistence");
-    saveDurableRecord(file, bytes);
-    digests[`${record.side}-observed-input.json`] = record.execution.observed_input;
-  }
-  saveDurableRecord(path.join(out, `${record.side}-stdout.json`), record.stdoutBytes);
-  saveDurableRecord(path.join(out, `${record.side}-stderr.log`), record.stderrBytes);
-  const executionBytes = Buffer.from(JSON.stringify(record.execution, null, 2) + "\n", "utf8");
-  saveDurableRecord(path.join(out, `${record.side}-execution.json`), executionBytes);
-  digests[`${record.side}-stdout.json`] = record.execution.stdout_sha256;
-  digests[`${record.side}-stderr.log`] = record.execution.stderr_sha256;
-  digests[`${record.side}-execution.json`] = hash(executionBytes);
-  return digests;
-}
-
-function buildRunRequest(inputs, { strategy, scenario, timeoutSeconds, argv, envKeys }) {
-  return {
+function writeRunRequest(out, { backend = "fixture", scenario, timeoutSeconds, maxTokens, argv, envKeys, nativeEntries, operation, versionProbe }) {
+  const provenanceFiles = backend === "real" ? {
+    "real-round.js": path.join(__dirname, "real-round.js"),
+    "zcode-chat.js": PROVENANCE_FILES["zcode-chat.js"],
+    "mmx-chat.js": PROVENANCE_FILES["mmx-chat.js"],
+    "mmx-profile": PROVENANCE_FILES["mmx-profile"],
+    "zcode-release": path.join(SKILLS, "zcode/.zcode-release.json"),
+    "zcode-request-budget": path.join(SKILLS, "zcode/scripts/request-budget.js"),
+    "zcode-budget-preload": path.join(SKILLS, "zcode/scripts/request-budget-preload.cjs"),
+    "mmx-request-budget": path.join(SKILLS, "mmx/scripts/mmx-native-budget.js"),
+    "mmx-message-stream": path.join(SKILLS, "mmx/scripts/mmx-message-stream.js"),
+    "mmx-fetch-guard": path.join(SKILLS, "mmx/scripts/fetch-timeout-guard.js"),
+    "release-lease.js": path.join(__dirname, "release-lease.js"),
+  } : PROVENANCE_FILES;
+  // 输入组的摘要从已落盘的归档文件重算，保证记录与字节一致。
+  const request = {
     entry_version: ENTRY_VERSION,
-    strategy,
-    ...materialBinding(inputs),
-    packet_sha256: hash(inputs.packetBytes),
-    backend: "fixture", scenario, timeout_seconds: timeoutSeconds,
-    // 两侧固定的推理强度，以及 MMX 一侧默认入口的固定参数；argv 是实际下发的完整参数。
-    reasoning_effort: REASONING_EFFORT,
-    secondary_entry: SECONDARY_ENTRY,
+    packet_sha256: sha256File(path.join(out, "packet.json")),
+    material_sha256: sha256File(path.join(out, "material.txt")),
+    evidence_ids_sha256: sha256File(path.join(out, "evidence-ids.json")),
+    prompt_sha256: sha256File(path.join(out, "prompt.txt")),
+    backend, scenario, timeout_seconds: timeoutSeconds, max_tokens: maxTokens,
+    ...(operation ? { operation } : {}),
+    ...(backend === "real" ? { native_entries: nativeEntries, model_policy: REAL_MODEL_POLICY } : {}),
+    ...(versionProbe ? { zcode_version_probe: versionProbe } : {}),
     argv,
     // 组装时的基础环境键名（不含 fixture 机制注入的 TMPDIR/TMP/TEMP/REVIEW_*）；
     // 子进程实际键集见 <side>-observed-input.json 的 env_keys。
     env_keys: envKeys,
     adjudication_code: Object.fromEntries(Object.entries(ADJUDICATION_FILES).map(([name, file]) => [name, sha256File(file)])),
-    provenance_code: Object.fromEntries(Object.entries(PROVENANCE_FILES).map(([name, file]) => [name, sha256File(file)])),
+    provenance_code: Object.fromEntries(Object.entries(provenanceFiles).map(([name, file]) => [name, sha256File(file)])),
   };
+  saveNew(path.join(out, "request.json"), JSON.stringify(request, null, 2) + "\n");
+  return request;
 }
 
-// Inputs are sealed before either wrapper starts. Publication verifies the
-// archived copies against the launch-time digests recorded in the prelaunch
-// request. Nothing is recomputed from files that may have changed after
-// dispatch, and a changed, missing or replaced input publishes no result.
-const SEALED_INPUTS = Object.freeze([
-  ["packet.json", "packet_sha256"],
-  ["material.txt", "material_sha256"],
-  ["evidence-ids.json", "evidence_ids_sha256"],
-  ["prompt.txt", "prompt_sha256"],
-]);
+function archiveSideStreams(out, side, stdoutBytes, stderrBytes) {
+  saveNew(path.join(out, `${side}-stdout.json`), stdoutBytes);
+  saveNew(path.join(out, `${side}-stderr.log`), stderrBytes);
+}
 
-function writeRunRecords(out, { round, warnings = [] }) {
-  // Reuse the exact immutable prelaunch intent, including its original code
-  // fingerprints. Never rebuild a request from mutable files after execution.
-  const request = strictJson(round.requestJson);
-  const manifest = {};
-  for (const [name, key] of SEALED_INPUTS) {
-    const file = path.join(out, name);
-    let stat = null;
-    try { stat = fs.lstatSync(file); } catch {}
-    const problem = !stat ? "missing" : stat.isSymbolicLink() || !stat.isFile() ? "replaced"
-      : sha256File(file) !== request[key] ? "changed" : null;
-    if (problem) {
-      // An integrity problem is not a content FAIL. The evaluation below
-      // describes only the launch-time material version and is kept for
-      // diagnosis; no complete result is published for any later file state.
-      saveNew(path.join(out, "integrity-error.json"), JSON.stringify({
-        entry_version: ENTRY_VERSION, backend: "fixture", integrity: "corrupt",
-        problem: `archived input ${problem} before publication: ${name}`,
-        material_version: round.material_version,
-        evaluation_of_launch_material: { cancelled: round.cancelled, round_status: round.outcome.round_status,
-          review_gate: round.outcome.review_gate, PRIMARY_REVIEW_GATE: round.outcome.PRIMARY_REVIEW_GATE,
-          SECONDARY_REVIEW_GATE: round.outcome.SECONDARY_REVIEW_GATE, REVIEW_GATE: round.outcome.REVIEW_GATE },
-        note: "No result.json or record-manifest.json is published. The gates above belong to the launch-time material version only.",
-      }, null, 2) + "\n");
-      throw Object.assign(new Error(`archived input ${problem} before publication: ${name}`), { code: "ZMX_ARCHIVE_INTEGRITY" });
+function writeRunRecords(out, { backend = "fixture", scenario, timeoutSeconds, maxTokens, argv, envKeys, round, request, operation }) {
+  const warnings = materialWarnings(packetFrom(fs.readFileSync(path.join(out, "packet.json"), "utf8")));
+  if (backend === "real") {
+    const expected = Buffer.from(JSON.stringify(request, null, 2) + "\n", "utf8");
+    if (!request || !fs.readFileSync(path.join(out, "request.json")).equals(expected)) {
+      throw new Error("pre-dispatch request record is missing or has changed");
     }
-    manifest[name] = request[key];
+  } else {
+    writeRunRequest(out, { backend, scenario, timeoutSeconds, maxTokens, argv, envKeys, operation });
   }
-  saveDurableRecord(path.join(out, "request.json"), round.requestJson);
-  manifest["request.json"] = hash(round.requestJson);
-  for (const side of ["zcode", "mmx"]) Object.assign(manifest, persistSideRecords(out, round.executions[side]));
-  const primaryBytes = Buffer.from(JSON.stringify(round.primaryResult, null, 2) + "\n", "utf8");
-  saveDurableRecord(path.join(out, "primary-result.json"), primaryBytes);
-  manifest["primary-result.json"] = hash(primaryBytes);
+  for (const side of ["zcode", "mmx"]) {
+    const record = round.executions[side];
+    if (backend === "real") {
+      for (const [name, bytes] of [[`${side}-stdout.json`, record.stdoutBytes], [`${side}-stderr.log`, record.stderrBytes]]) {
+        const file = path.join(out, name);
+        if (!fs.lstatSync(file).isFile() || !fs.readFileSync(file).equals(bytes)) throw new Error(`closed wrapper stream changed: ${name}`);
+      }
+    } else {
+      archiveSideStreams(out, side, record.stdoutBytes, record.stderrBytes);
+    }
+    const executionFile = path.join(out, `${side}-execution.json`);
+    const executionText = JSON.stringify(record.execution, null, 2) + "\n";
+    if (backend === "real") {
+      if (fs.readFileSync(executionFile, "utf8") !== executionText) throw new Error(`closed wrapper execution changed: ${side}`);
+    } else saveNew(executionFile, executionText);
+  }
   const result = {
     entry_version: ENTRY_VERSION,
-    backend: "fixture",
-    strategy: round.strategy,
-    material_version: round.material_version,
-    scenario: request.scenario, timeout_seconds: request.timeout_seconds,
+    backend,
+    scenario, timeout_seconds: timeoutSeconds, max_tokens: maxTokens,
+    ...(operation ? { operation } : {}),
+    ...(backend === "real" ? { model_policy: request.model_policy } : {}),
     cancelled: round.cancelled,
     round_status: round.outcome.round_status,
     review_gate: round.outcome.review_gate,
-    PRIMARY_REVIEW_GATE: round.outcome.PRIMARY_REVIEW_GATE,
-    SECONDARY_REVIEW_GATE: round.outcome.SECONDARY_REVIEW_GATE,
-    REVIEW_GATE: round.outcome.REVIEW_GATE,
+    review_scope: "submitted_material",
+    goal_status: "UNVERIFIED",
     exit_code: round.outcome.exit_code,
     families_known: round.outcome.families_known,
     independent: round.outcome.independent,
     material_warnings: warnings,
     providers: Object.fromEntries(["zcode", "mmx"].map(side => [side, round.evaluated[side]])),
-    note: "backend=fixture: served by repository fixtures, not an external review",
+    note: backend === "real"
+      ? "backend=real: checkout wrappers; see per-side observations, receipts and execution records"
+      : "backend=fixture: served by repository fixtures, not an external review",
     completed_at: new Date().toISOString(),
   };
-  const resultBytes = Buffer.from(JSON.stringify(result, null, 2) + "\n", "utf8");
-  // Every digest above comes from bytes verified in memory. The manifest is
-  // published first and result.json last, so a visible result.json always
-  // belongs to a complete, verified archive; a manifest without result.json
-  // fails verify as incomplete.
-  manifest["result.json"] = hash(resultBytes);
-  // The manifest and the result are published exclusively and atomically:
-  // at no instant does a partial file carry either final name, and an
-  // existing record is never replaced (V2.2.1 D3).
-  publishExclusive(path.join(out, "record-manifest.json"), JSON.stringify({ format: 1, files: manifest }, null, 2) + "\n");
-  publishExclusive(path.join(out, "result.json"), resultBytes);
+  saveNew(path.join(out, "result.json"), JSON.stringify(result, null, 2) + "\n");
+  const manifest = {};
+  const records = [...REQUIRED_RECORDS, "zcode-observed-input.json", "mmx-observed-input.json"];
+  if (backend === "real") records.push("zcode-model-selection.json", ...ZCODE_RECORDS);
+  for (const name of records) {
+    const file = archiveFile(out, name);
+    if (name === "zcode-model-selection.json" && !file) throw new Error("missing model selection record");
+    if (file) manifest[name] = sha256File(file);
+  }
+  const header = backend === "real" ? { format: 2, backend } : { format: 1 };
+  saveNew(path.join(out, "record-manifest.json"), JSON.stringify({ ...header, files: manifest }, null, 2) + "\n");
   return result;
 }
 
@@ -1233,26 +1318,9 @@ function writeRunRecords(out, { round, warnings = [] }) {
 function verifyRun(directory) {
   const problems = [];
   const problem = message => problems.push(message);
-  // A crash between the fsync of a publication temporary and its unlink
-  // leaves a complete copy behind. The directory was never fsynced with the
-  // final name in place, so any leftover temporary is a problem.
-  for (const name of fs.readdirSync(directory)) {
-    if (name.endsWith(".pending")) problem(`unpublished publication temporary present: ${name}`);
-  }
-  const resolveInside = name => {
-    if (typeof name !== "string" || !name || path.isAbsolute(name) || name.split("/").some(part => !/^[A-Za-z0-9_.-]+$/.test(part) || part === "." || part === "..")) {
-      problem(`manifest path is not a safe relative name: ${JSON.stringify(name)}`);
-      return null;
-    }
-    return path.join(directory, name);
-  };
-  const refused = path.join(directory, "integrity-error.json");
-  if (fs.existsSync(refused)) {
-    // Publication was refused before any result existed; say why.
-    try { problem(`publication refused: ${readJsonFile(refused).problem}`); } catch { problem("publication refused: integrity-error.json is unreadable"); }
-  }
   let manifest = null;
   try {
+    if (fs.lstatSync(directory).isSymbolicLink()) problem("run directory must not be a symbolic link");
     const manifestPath = path.join(directory, "record-manifest.json");
     // 清单自身同样不得是链接、不得逃出运行目录。
     const manifestStat = fs.lstatSync(manifestPath);
@@ -1262,22 +1330,22 @@ function verifyRun(directory) {
     else {
       const raw = fs.readFileSync(manifestPath);
       manifest = strictJson(raw.toString("utf8"));
-      if (manifest === null || typeof manifest !== "object" || manifest.format !== 1 || manifest.files === null || typeof manifest.files !== "object" || Array.isArray(manifest.files)) problem("record-manifest.json is malformed");
+      if (manifest === null || typeof manifest !== "object" || ![1, 2].includes(manifest.format) || manifest.files === null || typeof manifest.files !== "object" || Array.isArray(manifest.files)) problem("record-manifest.json is malformed");
+      if (manifest?.format === 2 && manifest.backend !== "real") problem("format 2 requires backend=real");
+      if (manifest?.format === 1 && manifest.backend !== undefined && manifest.backend !== "fixture") problem("format 1 requires a fixture archive");
     }
   } catch { problem("record-manifest.json is missing or not strict JSON"); }
   const listed = new Set(manifest && manifest.files ? Object.keys(manifest.files) : []);
   for (const name of REQUIRED_RECORDS) if (!listed.has(name)) problem(`required record missing from manifest: ${name}`);
   for (const [name, digest] of manifest && manifest.files ? Object.entries(manifest.files) : []) {
-    const file = resolveInside(name);
-    if (!file) continue;
     try {
-      const stat = fs.lstatSync(file);
-      if (stat.isSymbolicLink() || !stat.isFile()) { problem(`record is not a regular file: ${name}`); continue; }
-      const real = fs.realpathSync(file);
-      if (!real.startsWith(fs.realpathSync(directory) + path.sep)) { problem(`record escapes the run directory: ${name}`); continue; }
+      const file = archiveFile(directory, name);
+      if (!file) { problem(`record unreadable: ${name}`); continue; }
       if (sha256File(file) !== digest) problem(`record digest mismatch: ${name}`);
     } catch { problem(`record unreadable: ${name}`); }
   }
+  if (problems.length) return { integrity: "corrupt", problems, replay: null, exit_code: 2 };
+  const backend = manifest.format === 2 ? "real" : "fixture";
   const read = name => { try { return fs.readFileSync(path.join(directory, name)); } catch { problem(`cannot read ${name}`); return null; } };
   const executions = {};
   for (const side of ["zcode", "mmx"]) {
@@ -1285,6 +1353,10 @@ function verifyRun(directory) {
     if (!raw) continue;
     try {
       const execution = strictJson(raw.toString("utf8"));
+      if (backend === "real" && (execution?.backend !== "real" || execution.wrapper !== `${side}/scripts/${side}-chat.js`)) {
+        problem(`${side}-execution.json: real wrapper identity mismatch`);
+      }
+      if (backend === "fixture" && execution?.backend === "real") problem(`${side}-execution.json: unexpected real backend`);
       if (!["completed", "timed_out", "cancelled", "not_started", "spawn_error"].includes(execution?.state)) problem(`${side}-execution.json: bad state`);
       for (const field of ["state", "exit_code", "signal", "started_at", "ended_at", "stdout_sha256", "stderr_sha256", "observed_input", "argv", "env_keys"]) {
         if (execution[field] === undefined) problem(`${side}-execution.json: ${field} missing`);
@@ -1301,7 +1373,7 @@ function verifyRun(directory) {
       // execution 里声明的 stdout/stderr 摘要必须与归档文件（经 manifest 校验）一致。
       for (const stream of ["stdout", "stderr"]) {
         const archive = `${side}-${stream}${stream === "stdout" ? ".json" : ".log"}`;
-        if (typeof execution[`${stream}_sha256`] === "string" && listed.has(archive) && manifest.files[archive] !== execution[`${stream}_sha256`]) {
+        if (manifest.files[archive] !== execution[`${stream}_sha256`]) {
           problem(`${side}: execution ${stream} digest disagrees with the archive`);
         }
       }
@@ -1313,6 +1385,9 @@ function verifyRun(directory) {
   if (requestRaw) {
     try {
       request = strictJson(requestRaw.toString("utf8"));
+      if (request?.backend !== backend) problem("request.json: backend disagrees with manifest");
+      if (backend === "real" && request?.scenario !== undefined) problem("request.json: real backend cannot have a fixture scenario");
+      if (backend === "real" && !/^[a-f0-9]{64}$/.test(request?.provenance_code?.["real-round.js"])) problem("request.json: missing real dispatch fingerprint");
       for (const key of ["packet_sha256", "material_sha256", "evidence_ids_sha256", "prompt_sha256", "argv", "adjudication_code"]) {
         if (request?.[key] === undefined) problem(`request.json: ${key} missing`);
       }
@@ -1322,18 +1397,23 @@ function verifyRun(directory) {
       if (request?.argv !== undefined && (request.argv === null || typeof request.argv !== "object" || Array.isArray(request.argv))) {
         problem("request.json: argv must be an object");
       }
-      if (request?.entry_version === ENTRY_VERSION) {
-        if (!STRATEGIES.includes(request.strategy)) problem("request.json: invalid strategy");
-        if (!/^[0-9a-f]{64}$/.test(request.material_version ?? "")) problem("request.json: material_version missing or invalid");
-        if (!listed.has("primary-result.json")) problem("required record missing from manifest: primary-result.json");
-      }
     } catch { problem("request.json is not strict JSON"); }
   }
   if (problems.length) return { integrity: "corrupt", problems, replay: null, exit_code: 2 };
 
-  // 判定代码集一致才复判；否则只报版本漂移。
-  const drift = Object.entries(ADJUDICATION_FILES).filter(([name, file]) => request.adjudication_code[name] !== sha256File(file)).map(([name]) => name);
+  const previous = backend === "real" && ENTRY_VERSION === "0.5.0" && request.entry_version === "0.4.7" &&
+    request.adjudication_code["review-run.js"] === PREVIOUS_ENTRY_SHA256 && !listed.has("zcode-model-selection.json");
+  const drift = Object.entries(ADJUDICATION_FILES).filter(([name, file]) =>
+    !(previous && name === "review-run.js") && request.adjudication_code[name] !== sha256File(file)).map(([name]) => name);
   if (drift.length) return { integrity: "ok", replay: "version_drift", drifted: drift, exit_code: 2 };
+  // After the exact adjudicator hashes match, a real archive may not omit,
+  // override or partially record this executable's policy.
+  if (backend === "real" && !matchesRealModelPolicy(request.model_policy)) {
+    return { integrity: "ok", replay: "mismatch", problems: ["request.json model_policy differs from the installed real review contract"], exit_code: 2 };
+  }
+  if (backend === "fixture" && request.model_policy !== undefined) {
+    return { integrity: "ok", replay: "mismatch", problems: ["fixture request.json must not declare a real model_policy"], exit_code: 2 };
+  }
 
   // 从归档与实收数据重算。
   const packetBytes = read("packet.json");
@@ -1347,7 +1427,6 @@ function verifyRun(directory) {
     prompt_sha256: hash(promptBytes),
   };
   const replayProblems = [];
-  if (request.entry_version !== ENTRY_VERSION) replayProblems.push("request.json: entry_version disagrees with adjudication code");
   let inputs = null;
   try {
     inputs = buildRunPacket(packetBytes);
@@ -1357,12 +1436,14 @@ function verifyRun(directory) {
     for (const key of ["packet_sha256", "material_sha256", "evidence_ids_sha256", "prompt_sha256"]) {
       if (recomputed[key] !== request[key]) replayProblems.push(`request.json ${key} disagrees with the archive`);
     }
-    if (materialBinding(inputs).material_version !== request.material_version) replayProblems.push("request.json material_version disagrees with the packet");
   } catch (error) { replayProblems.push(`packet does not reparse: ${String(error?.message ?? error).slice(0, 120)}`); }
-  const cancelled = ["zcode", "mmx"].some(side => executions[side]?.state === "cancelled" || executions[side]?.skip_reason === "cancelled_before_start");
+  const cancelled = ["zcode", "mmx"].some(side => executions[side]?.state === "cancelled" ||
+    (request.operation?.separate_reason && executions[side]?.state === "not_started"));
   const sides = {};
   for (const side of ["zcode", "mmx"]) {
-    if (executions[side].material_version !== request.material_version) replayProblems.push(`${side}: material_version disagrees with the request`);
+    if (JSON.stringify(executions[side].argv) !== JSON.stringify(request.argv[side])) {
+      replayProblems.push(`${side}: executed argv differs from the request`);
+    }
     let observed = null;
     if (executions[side].observed_input !== "unobserved") {
       try { observed = readJsonFile(path.join(directory, `${side}-observed-input.json`)); } catch { observed = {}; }
@@ -1373,43 +1454,16 @@ function verifyRun(directory) {
       stdoutBytes: read(`${side}-stdout.json`),
       observed,
       expected: {
-        materialBytes, idsBytes,
+        backend, materialBytes, idsBytes, nativeEntry: request.native_entries?.[side],
         ids: inputs ? inputs.ids : [],
         prompt: promptBytes.toString("utf8"),
         promptBytes,
         argv: (request.argv && request.argv[side]) || [],
+        requiredModel: request.model_policy?.[side],
       },
     });
   }
   const outcome = tally({ cancelled, sides });
-  let primary = null;
-  try { primary = readJsonFile(path.join(directory, "primary-result.json")); }
-  catch { replayProblems.push("primary-result.json is not strict JSON"); }
-  if (!primary || typeof primary !== "object" || Array.isArray(primary)) replayProblems.push("primary-result.json must be an object");
-  else {
-    for (const key of ["material_version", "material_sha256", "evidence_ids_sha256", "prompt_sha256", "strategy", "entry_version", "backend"]) {
-      if (primary[key] !== request[key]) replayProblems.push(`primary-result.json ${key} disagrees with the request`);
-    }
-    if (primary.request_sha256 !== manifest.files["request.json"]) replayProblems.push("primary-result.json request digest disagrees with the prelaunch intent");
-    if (primary.execution_sha256 !== manifest.files["zcode-execution.json"]) replayProblems.push("primary-result.json execution digest disagrees with the primary archive");
-    for (const key of ["stdout_sha256", "stderr_sha256", "observed_input"]) {
-      if (primary[key] !== executions.zcode[key]) replayProblems.push(`primary-result.json ${key} disagrees with the primary execution`);
-    }
-    if (JSON.stringify(primary.provider) !== JSON.stringify(sides.zcode)) replayProblems.push("primary-result.json provider disagrees with replayed primary");
-    if (primary.PRIMARY_REVIEW_GATE !== outcome.PRIMARY_REVIEW_GATE) replayProblems.push("primary-result.json PRIMARY_REVIEW_GATE disagrees with replayed primary");
-    if (primary.SECONDARY_REVIEW_GATE !== "NOT_EVALUATED") replayProblems.push("primary-result.json cannot assert secondary acceptance");
-    if (primary.REVIEW_GATE !== (outcome.PRIMARY_REVIEW_GATE === "FAIL" ? "FAIL" : "NOT_EVALUATED")) replayProblems.push("primary-result.json REVIEW_GATE disagrees with primary-only adjudication");
-  }
-  if (request.strategy === "primary-first") {
-    if (sides.zcode.eligible && sides.zcode.gate === "FAIL" &&
-        (executions.mmx.state !== "not_started" || executions.mmx.skip_reason !== "primary_confirmed_defect")) {
-      replayProblems.push("primary-first must skip MMX after a valid primary blocker");
-    }
-    if (executions.mmx.state !== "not_started" &&
-        !(Date.parse(executions.mmx.started_at) >= Date.parse(executions.zcode.ended_at))) {
-      replayProblems.push("primary-first MMX started before primary completion");
-    }
-  }
   let result = null;
   try { result = readJsonFile(path.join(directory, "result.json")); } catch { replayProblems.push("result.json is not strict JSON"); }
   // 合法 JSON 但根不是对象（null 等 falsey 值）同样按畸形处理，不能静默跳过比对。
@@ -1420,18 +1474,24 @@ function verifyRun(directory) {
   if (!result) {
     if (!replayProblems.some(problem => problem.startsWith("result.json"))) replayProblems.push("result.json missing or unusable");
   } else {
+    if (result.backend !== backend) replayProblems.push("result.json backend differs from the manifest");
+    if (result.scenario !== request.scenario) replayProblems.push("result.json scenario differs from the request");
+    if (JSON.stringify(result.operation) !== JSON.stringify(request.operation)) replayProblems.push("result.json operation differs from the request");
+    if ((backend === "real" && !matchesRealModelPolicy(result.model_policy)) ||
+        (backend === "fixture" && result.model_policy !== undefined)) {
+      replayProblems.push("result.json model_policy differs from the request");
+    }
     if (result.round_status !== outcome.round_status) replayProblems.push(`result.json round_status ${result.round_status} != replayed ${outcome.round_status}`);
     if (result.review_gate !== outcome.review_gate) replayProblems.push(`result.json review_gate ${result.review_gate} != replayed ${outcome.review_gate}`);
+    if (result.review_scope !== "submitted_material") replayProblems.push("result.json review_scope differs from the review contract");
+    if (result.goal_status !== "UNVERIFIED") replayProblems.push("result.json goal_status differs from the review contract");
+    if (inputs && JSON.stringify(result.material_warnings) !== JSON.stringify(inputs.warnings)) {
+      replayProblems.push("result.json material_warnings differ from the archived packet");
+    }
     if (result.cancelled !== cancelled) replayProblems.push(`result.json cancelled ${result.cancelled} != replayed ${cancelled}`);
     if (result.exit_code !== outcome.exit_code) replayProblems.push(`result.json exit_code ${result.exit_code} != replayed ${outcome.exit_code}`);
     if (result.families_known !== outcome.families_known) replayProblems.push(`result.json families_known ${result.families_known} != replayed ${outcome.families_known}`);
     if (result.independent !== outcome.independent) replayProblems.push(`result.json independent ${result.independent} != replayed ${outcome.independent}`);
-    for (const key of ["PRIMARY_REVIEW_GATE", "SECONDARY_REVIEW_GATE", "REVIEW_GATE"]) {
-      if (result[key] !== outcome[key]) replayProblems.push(`result.json ${key} disagrees with replayed gate`);
-    }
-    for (const key of ["strategy", "material_version"]) {
-      if (result[key] !== request[key]) replayProblems.push(`result.json ${key} disagrees with the request`);
-    }
     for (const side of ["zcode", "mmx"]) {
       const recorded = result.providers?.[side];
       if (!recorded) { replayProblems.push(`result.json missing provider ${side}`); continue; }
@@ -1444,6 +1504,7 @@ function verifyRun(directory) {
       if (JSON.stringify(recorded.diagnostic?.text ?? null) !== JSON.stringify(replayed.diagnostic?.text ?? null)) replayProblems.push(`${side}: diagnostic.text disagrees with the archived receipt`);
       if ((recorded.diagnostic?.gate ?? null) !== (replayed.diagnostic?.gate ?? null)) replayProblems.push(`${side}: diagnostic.gate ${recorded.diagnostic?.gate} != replayed ${replayed.diagnostic?.gate}`);
       if ((recorded.diagnostic?.receipt_status ?? null) !== (replayed.diagnostic?.receipt_status ?? null)) replayProblems.push(`${side}: diagnostic.receipt_status ${recorded.diagnostic?.receipt_status} != replayed ${replayed.diagnostic?.receipt_status}`);
+      if (JSON.stringify(recorded.diagnostic?.details ?? null) !== JSON.stringify(replayed.diagnostic?.details ?? null)) replayProblems.push(`${side}: diagnostic.details disagrees with the archived receipt`);
       if ((recorded.coverage_declared ?? null) !== (replayed.coverage_declared ?? null)) replayProblems.push(`${side}: coverage_declared ${JSON.stringify(recorded.coverage_declared)} != replayed ${JSON.stringify(replayed.coverage_declared)}`);
       if (recorded.model !== replayed.model) replayProblems.push(`${side}: model ${JSON.stringify(recorded.model)} != replayed ${JSON.stringify(replayed.model)}`);
       if (JSON.stringify(recorded.review ?? null) !== JSON.stringify(replayed.review ?? null)) replayProblems.push(`${side}: review content disagrees with the replayed adjudication`);
@@ -1452,31 +1513,37 @@ function verifyRun(directory) {
   return {
     integrity: "ok",
     replay: replayProblems.length ? "mismatch" : "match",
+    ...(previous ? { compatible_entry_version: "0.4.7" } : {}),
+    backend,
     problems: replayProblems,
-    replayed: { round_status: outcome.round_status, review_gate: outcome.review_gate,
-      PRIMARY_REVIEW_GATE: outcome.PRIMARY_REVIEW_GATE, SECONDARY_REVIEW_GATE: outcome.SECONDARY_REVIEW_GATE, REVIEW_GATE: outcome.REVIEW_GATE, cancelled },
+    replayed: { round_status: outcome.round_status, review_gate: outcome.review_gate, cancelled },
     exit_code: replayProblems.length ? 2 : 0,
     note: "local self-consistency check only: it does not prove what the upstream model received and cannot detect tampering",
   };
 }
 
 // ---------------------------------------------------------------------------
-// doctor --offline（本轮唯一的预检）
+// doctor
 // ---------------------------------------------------------------------------
 
 function doctorOffline(root = SKILLS) {
   const checks = [];
   const required = [
     "zcode/scripts/review.js", "zcode/scripts/zcode-chat.js", "zcode/references/review-v1.schema.json",
+    "zcode/scripts/request-budget.js", "zcode/scripts/request-budget-preload.cjs",
     "zcode/.zcode-release.json",
-    "mmx/scripts/mcode-verify.js", "mmx/references/review-v1.schema.json",
-    "zcode-mmx-review/scripts/review-run.js", "zcode-mmx-review/examples/packet.json", "zcode-mmx-review/examples/packet-v2.json",
+    "mmx/scripts/mmx-chat.js", "mmx/references/review-v1.schema.json", "mmx/profiles/local.json",
+    "mmx/scripts/mmx-native-budget.js", "mmx/scripts/fetch-timeout-guard.js",
+    "mmx/scripts/mmx-message-stream.js",
+    "zcode-mmx-review/scripts/review-run.js", "zcode-mmx-review/scripts/real-round.js",
+    "zcode-mmx-review/scripts/sharded-review.js", "zcode-mmx-review/scripts/shard-coverage.js",
+    "zcode-mmx-review/scripts/release-lease.js", "zcode-mmx-review/scripts/goal-check.js",
+    "zcode-mmx-review/examples/packet.json", "zcode-mmx-review/examples/packet-v2.json",
     "zcode-mmx-review/tests/fixtures/backends/zcode-fake-wrapper.cjs",
     "zcode-mmx-review/tests/fixtures/backends/mmx-fake-wrapper.cjs",
     "zcode-mmx-review/tests/fixtures/backends/scenarios.json",
     "zcode-mmx-review/tests/fixtures/native/fake-zcode-cli.cjs",
     "zcode-mmx-review/tests/fixtures/native/mmx",
-    "zcode-mmx-review/tests/fixtures/native/mcode",
   ];
   for (const relative of required) {
     const file = path.join(root, relative);
@@ -1502,7 +1569,7 @@ function doctorOffline(root = SKILLS) {
   checks.push({ name: "cli", ok: true, result: "unchecked" });
   return {
     status: checks.every(check => check.ok) ? "ok" : "failed",
-    mode: "offline", platform: process.platform, arch: process.arch, checks,
+    mode: "offline", platform: process.platform, arch: process.arch, checks, profiles: TIMEOUT_PROFILES,
     real_api: "not_called",
     note: "proves only that the manifest matches local files; it does not vouch for provenance or CLI readiness",
   };
@@ -1631,24 +1698,75 @@ function parsePackArgs(argv) {
 // CLI
 // ---------------------------------------------------------------------------
 
+function operationReason(value) {
+  return typeof value === "string" && Boolean(value.trim()) && value.length <= 240 && !/[\u0000-\u001f\u007f]/u.test(value);
+}
+
+function runOperation(args) {
+  const operation = {};
+  if (args.requireEvidence) operation.required_evidence = args.requireEvidence;
+  if (args.timeoutReason) operation.timeout_reason = args.timeoutReason;
+  if (args.separateReason) operation.separate_reason = args.separateReason;
+  if (args.retryFrom) {
+    const prior = path.resolve(args.retryFrom);
+    const replay = verifyReviewArchive(prior);
+    if (replay.exit_code !== 0 || replay.backend !== args.backend || replay.compatible_entry_version) {
+      fail("retry requires a terminal archive that replays under the matching backend and version");
+    }
+    const result = readJsonFile(path.join(prior, "result.json"));
+    if (args.backend === "real") {
+      if (result.cancelled) fail("cancelled requests require resolution before any retry");
+      const paths = result.sharded ? result.shards.map(shard => path.join(prior, "parts", shard.id, "run")) : [prior];
+      for (const dir of paths) {
+        for (const side of ["zcode", "mmx"]) {
+          const execution = readJsonFile(path.join(dir, `${side}-execution.json`));
+          if (execution.state !== "completed" || execution.signal) fail("prior provider request outcome is unknown");
+          const receipt = readJsonFile(path.join(dir, `${side}-stdout.json`));
+          const failure = receipt.provider_failure;
+          if (["timeout", "cancelled"].includes(receipt.status) || receipt.termination_warning ||
+              receipt.transport_diagnostic || receipt.stream_error_detail || receipt.stream_failure ||
+              ["held_for_recovery", "release_unverified"].includes(receipt.provider_slot) ||
+              (receipt.cli_invoked && receipt.status === "api_error" &&
+               !(failure?.http_status >= 400 || Number.isSafeInteger(failure?.provider_error_code)))) {
+            fail("prior provider request outcome is unknown");
+          }
+          if (receipt.status === "quota_error" && failure?.retryable === false) {
+            fail("the provider marked the prior quota rejection as non-retryable");
+          }
+          if (failure?.retry_after_present && (!Number.isSafeInteger(failure.retry_after_seconds) ||
+              !Number.isFinite(Date.parse(execution.ended_at)) ||
+              Date.now() - Date.parse(execution.ended_at) < 1000 * failure.retry_after_seconds)) {
+            fail("the previous provider Retry-After has not been satisfied");
+          }
+        }
+      }
+    }
+    operation.retry = {
+      reason: args.retryReason,
+      previous_manifest_sha256: sha256File(path.join(prior, "record-manifest.json")),
+      previous_result_sha256: sha256File(path.join(prior, "result.json")),
+    };
+  }
+  return Object.keys(operation).length ? operation : undefined;
+}
+
 function argsFrom(argv) {
   const action = argv[0];
-  if (!["doctor", "run", "verify", "pack"].includes(action)) fail(USAGE);
+  if (!["doctor", "run", "status", "verify", "pack", "validate-mmx"].includes(action)) fail(USAGE);
   if (action === "pack") return parsePackArgs(argv);
-  const args = { action, strategy: "primary-first", timeout: LIMITS.defaultTimeout };
-  const allowed = action === "doctor" ? ["--offline", "--json"]
-    : action === "verify" ? ["--run"]
-    : ["--backend", "--scenario", "--packet", "--out", "--strategy", "--timeout-seconds"];
-  const names = { "--packet": "packet", "--out": "out", "--run": "run", "--backend": "backend", "--scenario": "scenario", "--timeout-seconds": "timeout" };
+  const args = { action, timeout: LIMITS.defaultTimeout, maxTokens: LIMITS.defaultMaxTokens, maxShards: 1 };
+  const allowed = action === "doctor" ? ["--offline", "--runtime", "--json", "--mmx-bin-dir"]
+    : action === "validate-mmx" ? ["--receipt", "--evidence-ids-file"]
+    : ["status", "verify"].includes(action) ? ["--run"]
+    : ["--backend", "--scenario", "--packet", "--out", "--profile", "--timeout-seconds", "--max-tokens", "--max-shards", "--mmx-bin-dir", "--require-evidence", "--timeout-reason", "--separate-reason", "--retry-from", "--retry-reason"];
+  const names = { "--timeout-seconds": "timeout", "--max-tokens": "maxTokens", "--max-shards": "maxShards", "--mmx-bin-dir": "mmxBinDir",
+    "--require-evidence": "requireEvidence", "--timeout-reason": "timeoutReason", "--separate-reason": "separateReason", "--retry-from": "retryFrom", "--retry-reason": "retryReason" };
   const seen = new Set();
   for (let i = 1; i < argv.length; i++) {
     const flag = argv[i];
-    // 旧 MMX 入口（mmx-chat.js）的输出预算旋钮。现入口 mcode-verify.js 没有这个旋钮，
-    // 静默忽略会让人误以为预算仍然生效，所以明确拒绝。
-    if (flag === "--max-tokens") fail("--max-tokens is no longer accepted: the MMX entry (mcode-verify.js) has no output-budget knob");
     if (!allowed.includes(flag) || seen.has(flag)) fail(`unknown or duplicate option: ${flag}`);
     seen.add(flag);
-    if (flag === "--offline" || flag === "--json") args[flag.slice(2)] = true;
+    if (["--offline", "--runtime", "--json"].includes(flag)) args[flag.slice(2)] = true;
     else {
       if (!argv[i + 1] || argv[i + 1].startsWith("--")) fail(`${flag} requires exactly one value`);
       args[names[flag] ?? flag.slice(2)] = argv[++i];
@@ -1656,76 +1774,185 @@ function argsFrom(argv) {
   }
   if (action === "run") {
     if (!args.backend) fail("--backend is required and has no default");
-    if (args.backend === "real") fail("the real backend is not enabled in this version");
-    if (args.backend !== "fixture") fail(`unsupported backend: ${args.backend}`);
-    if (!STRATEGIES.includes(args.strategy)) fail(`--strategy must be ${STRATEGIES.join(" or ")}`);
-    if (!args.scenario || !args.packet || !args.out) fail("run requires --scenario, --packet and --out");
-    args.timeout = Number(args.timeout);
+    if (!["fixture", "real"].includes(args.backend)) fail(`unsupported backend: ${args.backend}`);
+    if (!args.packet || !args.out) fail("run requires --packet and --out");
+    if (args.requireEvidence && !["goal", "change"].includes(args.requireEvidence)) fail("--require-evidence must be goal or change");
+    if (args.backend === "fixture" && !args.scenario) fail("fixture requires --scenario");
+    if (args.backend === "real" && args.scenario) fail("--scenario only applies to the fixture backend");
+    args.profile ??= "default";
+    if (!Object.hasOwn(TIMEOUT_PROFILES, args.profile)) fail("--profile must be default or video");
+    args.timeout = seen.has("--timeout-seconds") ? Number(args.timeout) : TIMEOUT_PROFILES[args.profile];
+    // Describe only a limit the profile chose; an explicit (possibly shorter) limit keeps its own reason rule.
+    if (args.profile === "video" && !seen.has("--timeout-seconds")) args.timeoutReason ??= VIDEO_TIMEOUT_REASON;
+    args.maxTokens = Number(args.maxTokens);
+    args.maxShards = validateMaxShards(Number(args.maxShards));
+    if (args.backend !== "real" && seen.has("--max-shards")) fail("--max-shards applies only to the real backend");
+    if (args.mmxBinDir && (args.backend !== "real" || !path.isAbsolute(args.mmxBinDir))) fail("--mmx-bin-dir requires real mode and an absolute directory");
     if (!Number.isSafeInteger(args.timeout) || args.timeout < LIMITS.timeoutMin || args.timeout > LIMITS.timeoutMax) fail(`--timeout-seconds must be an integer in ${LIMITS.timeoutMin}..${LIMITS.timeoutMax}`);
+    if (!Number.isSafeInteger(args.maxTokens) || args.maxTokens < 1) fail("--max-tokens must be a positive safe integer");
+    if (args.backend === "real" && args.maxTokens > LIMITS.defaultMaxTokens) fail(`--max-tokens exceeds the supported ceiling of ${LIMITS.defaultMaxTokens}`);
+    for (const flag of ["--timeout-reason", "--separate-reason", "--retry-reason"]) {
+      if (seen.has(flag) && !operationReason(args[names[flag]])) fail(`${flag} requires a short nonempty reason on one line`);
+    }
+    if (args.backend === "real" && args.timeout < LIMITS.defaultTimeout && !args.timeoutReason) {
+      fail("--timeout-reason is required when shortening the real request timeout");
+    }
+    if (Boolean(args.retryFrom) !== Boolean(args.retryReason)) fail("--retry-from and --retry-reason must be supplied together");
   }
-  if (action === "verify" && !args.run) fail("verify requires --run");
+  if (action === "doctor" && ((args.runtime && args.offline) ||
+      (args.mmxBinDir && (!args.runtime || !path.isAbsolute(args.mmxBinDir))))) fail("doctor --mmx-bin-dir requires --runtime and an absolute directory");
+  if (["status", "verify"].includes(action) && !args.run) fail(`${action} requires --run`);
+  if (action === "validate-mmx" && (!args.receipt || !args["evidence-ids-file"])) fail(USAGE);
   return args;
 }
 
+// Inspect a single receipt against the host's evidence IDs. This never creates a dual-review vote.
+function validateMmxReceipt(receipt, ids) {
+  if (receipt?.status !== "ok" || receipt.cli_invoked !== true || receipt.exit_code !== 0 ||
+      receipt.complete !== true || receipt.truncated !== false || typeof receipt.text !== "string" ||
+      typeof receipt.model !== "string" || !receipt.model.trim() ||
+      receipt.model_identity_source !== "response.model" ||
+      !["end_turn", "stop_sequence"].includes(receipt.stop_reason)) {
+    return { review_gate: "NOT_EVALUATED", reason: "invalid_receipt" };
+  }
+  try {
+    const { review_gate, review } = validateReview(receipt.text, ids);
+    return { review_gate, coverage_declared: coverageDeclared(review.summary), findings: review.findings.length };
+  } catch {
+    return { review_gate: "NOT_EVALUATED", reason: "invalid_review_or_evidence" };
+  }
+}
+
+function runtimeReport(mmxBinDir) {
+  const report = doctorOffline();
+  try {
+    const { proofs, deadlineMs, env } = require("./real-round.js").inspectRealBackend({
+      timeoutSeconds: LIMITS.defaultTimeout, envBase: { PATH: process.env.PATH }, mmxBinDir,
+    });
+    report.checks = report.checks.filter(check => check.name !== "cli");
+    report.checks.push(checkZcodeDefaultModel(env.zcode));
+    for (const [side, proof] of Object.entries(proofs)) {
+      const ok = proof.ok && /^[a-f0-9]{64}$/.test(proof.entry_sha256);
+      report.checks.push({ name: `runtime:${side}`, ...proof, ok, cli_invoked: false });
+    }
+    report.timeouts = {
+      standalone: { zcode: zcodeDefaultTimeout, mmx_request: mmxProfile.request_timeout_seconds, mmx_wrapper: mmxProfile.wrapper_timeout_seconds },
+      unified: { zcode: LIMITS.defaultTimeout, mmx_request: LIMITS.defaultTimeout,
+        mmx_wrapper: LIMITS.defaultTimeout + mmxWrapperMargin, parent_seconds: deadlineMs / 1000 },
+    };
+  } catch {
+    report.checks.push({ name: "runtime", ok: false, reason: "invalid_runtime_selection", cli_invoked: false });
+  }
+  report.mode = "runtime_preflight";
+  report.status = report.checks.every(check => check.ok) ? "ok" : "failed";
+  report.note = "Verifies local launch, model selection and request-budget prerequisites without invoking either provider CLI.";
+  return report;
+}
+
 async function main(argv) {
+  if (argv[0] === "validate-mmx") {
+    let result;
+    try {
+      const args = argsFrom(argv);
+      const read = file => strictJson(new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(file)));
+      result = validateMmxReceipt(read(args.receipt), validateIds(read(args["evidence-ids-file"])));
+    } catch {
+      result = { review_gate: "NOT_EVALUATED", reason: "invalid_input" };
+    }
+    process.stdout.write(JSON.stringify({ scope: "single_mmx_receipt", ...result }) + "\n");
+    return result.review_gate === "PASS" ? 0 : result.review_gate === "FAIL" ? 1 : 2;
+  }
   const args = argsFrom(argv);
   if (args.action === "doctor") {
-    const report = doctorOffline();
+    const report = args.runtime ? runtimeReport(args.mmxBinDir) : doctorOffline();
     if (args.json) process.stdout.write(JSON.stringify(report) + "\n");
     else {
-      for (const check of report.checks) process.stdout.write(`${check.ok ? "ok" : "FAIL"}  ${check.name}${check.ok === false ? `  (${JSON.stringify(check).slice(0, 160)})` : ""}\n`);
-      process.stdout.write(`doctor: ${report.status} (offline)\n`);
+      for (const check of report.checks) {
+        const detail = check.observed ? JSON.stringify(check) : !check.ok ? JSON.stringify(check).slice(0, 160) : "";
+        process.stdout.write(`${check.ok ? "ok" : "FAIL"}  ${check.name}${detail ? "  " + detail : ""}\n`);
+      }
+      process.stdout.write(`profiles (seconds): default=${report.profiles.default} video=${report.profiles.video}\n`);
+      process.stdout.write(`doctor: ${report.status} (${report.mode})\n`);
     }
     return report.status === "ok" ? 0 : 1;
   }
   if (args.action === "verify") {
-    const report = verifyRun(path.resolve(args.run));
+    const report = verifyReviewArchive(path.resolve(args.run));
     process.stdout.write(JSON.stringify(report) + "\n");
     return report.exit_code;
   }
+  if (args.action === "status") {
+    const dir = path.resolve(args.run);
+    if (!fs.statSync(dir).isDirectory()) fail("status requires a run directory");
+    process.stdout.write(JSON.stringify(readRunStatus(dir)) + "\n");
+    return 0;
+  }
   if (args.action === "run") {
-    // 场景表与 wrapper 同样必须是 fixtures/backends 目录内的普通文件、非符号链接。
-    checkFixtureFile(SCENARIOS_FILE, path.dirname(SCENARIOS_FILE));
-    const scenarios = readJsonFile(SCENARIOS_FILE);
-    if (!Object.hasOwn(scenarios, args.scenario)) fail(`--scenario must name a key of tests/fixtures/backends/scenarios.json; got ${JSON.stringify(args.scenario)}`);
+    const real = args.backend === "real";
+    if (!real) {
+      checkFixtureFile(SCENARIOS_FILE, path.dirname(SCENARIOS_FILE));
+      const scenarios = readJsonFile(SCENARIOS_FILE);
+      if (!Object.hasOwn(scenarios, args.scenario)) fail(`--scenario must name a key of tests/fixtures/backends/scenarios.json; got ${JSON.stringify(args.scenario)}`);
+    }
     const packetBytes = fs.readFileSync(args.packet);
-    const inputs = buildRunPacket(packetBytes);
+    const plan = real ? planRealReview(packetBytes, args.maxShards) : null;
+    const inputs = plan ? plan.input : buildRunPacket(packetBytes);
+    if (args.requireEvidence) {
+      const required = args.requireEvidence === "change" ? ["no_goal", "no_changes", "no_execution"] : ["no_goal"];
+      const missing = inputs.warnings.filter(warning => required.includes(warning));
+      if (missing.length) fail(`missing required v2 review evidence: ${missing.join(", ")}`);
+    }
     const out = path.resolve(args.out);
     if (fs.existsSync(out)) fail(`--out must be a new directory: ${out} already exists`);
-    fs.mkdirSync(out, { mode: 0o700 });
-    writeRunInputs(out, { packetBytes, inputs });
-    const assembled = assembleInputs({ materialPath: path.join(out, "material.txt"), idsPath: path.join(out, "evidence-ids.json"), promptPath: path.join(out, "prompt.txt"), timeoutSeconds: args.timeout });
-    const argvBySide = { zcode: assembled.zcode.argv, mmx: assembled.mmx.argv };
-    const round = await runFixtureRound(inputs, {
-      out, scenario: args.scenario, strategy: args.strategy, timeoutSeconds: args.timeout,
-      argv: argvBySide, envBase: assembled.zcode.env,
-      // Keep final stdout a single JSON object for existing consumers. Hosts
-      // can deliver this event immediately and read the durable checkpoint.
-      onPrimaryReady: primary => process.stderr.write(JSON.stringify({
-        event: "PRIMARY_REVIEW_READY", file: path.join(out, "primary-result.json"),
-        material_version: primary.material_version,
-        PRIMARY_REVIEW_GATE: primary.PRIMARY_REVIEW_GATE,
-        SECONDARY_REVIEW_GATE: primary.SECONDARY_REVIEW_GATE,
-        REVIEW_GATE: primary.REVIEW_GATE,
-      }) + "\n"),
+    const assembled = assembleInputs({
+      materialPath: path.join(out, "material.txt"), idsPath: path.join(out, "evidence-ids.json"),
+      promptPath: path.join(out, "prompt.txt"), timeoutSeconds: args.timeout, maxTokens: args.maxTokens,
+      realOut: real ? out : undefined,
+      zcodeOutputDir: real ? path.join(out, "zcode-artifacts") : undefined,
     });
+    const argvBySide = { zcode: assembled.zcode.argv, mmx: assembled.mmx.argv };
+    const operation = runOperation(args);
+    const options = { backend: args.backend, out, scenario: args.scenario, timeoutSeconds: args.timeout,
+      maxTokens: args.maxTokens, argv: argvBySide, envBase: assembled.zcode.env, operation };
+    let realBackend = null;
+    if (real) {
+      try {
+        require("./release-lease.js").acquire(SKILLS);
+        realBackend = require("./real-round.js").createRealBackend({ ...options, mmxBinDir: args.mmxBinDir }, requireModelSelection);
+      } catch (error) {
+        const report = { status: "preflight_failed", round_status: "NOT_EVALUATED",
+          review_gate: "NOT_EVALUATED", native_requests: 0, side: error.side ?? null,
+          reason: error.reason ?? "runtime_unavailable",
+          ...(error.observed ? { observed: error.observed } : {}),
+          ...(error.version_probe ? { version_probe: error.version_probe } : {}), exit_code: 2 };
+        fs.mkdirSync(out, { mode: 0o700 });
+        saveNew(path.join(out, "preflight.json"), JSON.stringify(report, null, 2) + "\n");
+        process.stderr.write(`error: ${error.message}\n`);
+        process.stdout.write(JSON.stringify(report) + "\n");
+        return report.exit_code;
+      }
+    }
+    if (plan?.sharded) {
+      const result = await require("./sharded-review.js").runShardedReview({
+        packetBytes, out, maxShards: args.maxShards, timeoutSeconds: args.timeout, maxTokens: args.maxTokens, mmxBinDir: args.mmxBinDir,
+        nativeEntries: realBackend.nativeEntries, operation, modelSelection: realBackend.modelSelection,
+      });
+      process.stdout.write(JSON.stringify(result) + "\n");
+      return result.exit_code;
+    }
+    fs.mkdirSync(out, { mode: 0o700 });
+    recordRunOwner(out);
+    if (real) saveNew(path.join(out, "zcode-model-selection.json"), JSON.stringify(realBackend.modelSelection, null, 2) + "\n");
+    writeRunInputs(out, { packetBytes, inputs });
+    const envKeys = Object.keys(assembled.zcode.env).sort();
+    const request = real ? writeRunRequest(out, { ...options, envKeys, nativeEntries: realBackend.nativeEntries,
+      versionProbe: realBackend.versionProbe }) : undefined;
+    const round = await runReviewRound(inputs, { ...options, realBackend });
     // 只供测试：撑开"两侧 close 之后、记录写完之前"的窗口，供 CLI 层信号用例
     // 确定性发信号。默认 0，生产路径无延迟。该 env 不进入子进程环境与任何记录。
-    const holdMs = Number(process.env.ZMX_TEST_HOLD_BEFORE_RECORDS_MS ?? 0);
+    const holdMs = real ? 0 : Number(process.env.ZMX_TEST_HOLD_BEFORE_RECORDS_MS ?? 0);
     if (Number.isSafeInteger(holdMs) && holdMs > 0) await new Promise(resolve => setTimeout(resolve, holdMs));
-    let result;
-    try {
-      result = writeRunRecords(out, { scenario: args.scenario, timeoutSeconds: args.timeout, argv: argvBySide, envKeys: Object.keys(assembled.zcode.env).sort(), round, warnings: inputs.warnings });
-    } catch (error) {
-      // A sealed input changed, disappeared or was replaced: nothing is
-      // published. The event names the diagnostic record; stdout stays empty
-      // so no consumer can mistake this for a complete result.
-      if (error.code === "ZMX_ARCHIVE_INTEGRITY") process.stderr.write(JSON.stringify({
-        event: "RESULT_NOT_PUBLISHED", file: path.join(out, "integrity-error.json"),
-        material_version: round.material_version, error: error.message,
-      }) + "\n");
-      throw error;
-    }
+    const result = writeRunRecords(out, { ...options, envKeys, request, round });
     process.stdout.write(JSON.stringify(result) + "\n");
     return result.exit_code;
   }
@@ -1741,6 +1968,14 @@ async function main(argv) {
   fail("unreachable action");
 }
 
+module.exports = {
+  ENTRY_VERSION, LIMITS, USAGE, SKILLS, runtimeReport, checkZcodeDefaultModel,
+  packetFrom, materialFrom, evidenceIdsFrom, buildRunPacket, assembleInputs,
+  materialWarnings, tailUtf8, parsePatch, diffstatText, verifyChanges, coverageDeclared,
+  family, evaluateSide, tally, runFixtureRound: runReviewRound, verifyRun, doctorOffline, argsFrom, ADJUDICATION_FILES,
+  writeRunInputs, writeRunRecords, validateMaxShards, planRealReview, verifyReviewArchive, recordRunOwner,
+};
+
 if (require.main === module) {
   // 入口兜底：未预期的异常（promise 链之外：事件回调、流 error、定时器）统一
   // 退出码 2，不与 FAIL=1 混淆。只在直跑入口时安装，被 require 的库用法（测试）
@@ -1755,35 +1990,3 @@ if (require.main === module) {
       process.exitCode = error.usage ? 2 : 2;
     });
 }
-
-// ---------------------------------------------------------------------------
-// F-lite: transport-and-recovery handoff to the durable fixture entry. The
-// durable secondary carries no content vote (the pinned fixture protocol is
-// not review-v1), so the composed gates keep any valid primary verdict and
-// never turn a transport PASS into a review PASS.
-// ---------------------------------------------------------------------------
-function durableHandoffKey(parts) {
-  if (!Array.isArray(parts) || !parts.length || parts.some(part => typeof part !== "string" || !part)) {
-    fail("durable handoff key needs an array of nonempty strings");
-  }
-  return hash(parts.join("\u0000"));
-}
-function composeDurableSecondary(primaryResult, jobStatus) {
-  const primaryGate = primaryResult && typeof primaryResult === "object" ? primaryResult.PRIMARY_REVIEW_GATE : "NOT_EVALUATED";
-  return {
-    PRIMARY_REVIEW_GATE: primaryGate,
-    SECONDARY_REVIEW_GATE: "NOT_EVALUATED",
-    SECONDARY_NOT_EVALUATED_REASON: "durable_content_vote_not_wired",
-    REVIEW_GATE: primaryGate === "FAIL" ? "FAIL" : "NOT_EVALUATED",
-    secondary_transport: jobStatus?.status ?? "unknown",
-    note: "the durable fixture handoff proves idempotent transport and read-only recovery only",
-  };
-}
-
-module.exports = {
-  ENTRY_VERSION, LIMITS, USAGE, SKILLS, STRATEGIES, REASONING_EFFORT, SECONDARY_ENTRY, materialBinding,
-  packetFrom, materialFrom, evidenceIdsFrom, buildRunPacket, assembleInputs,
-  materialWarnings, tailUtf8, parsePatch, diffstatText, verifyChanges, coverageDeclared,
-  family, evaluateSide, tally, runFixtureRound, verifyRun, doctorOffline, argsFrom, ADJUDICATION_FILES,
-  writeRunInputs, writeRunRecords, durableHandoffKey, composeDurableSecondary,
-};
