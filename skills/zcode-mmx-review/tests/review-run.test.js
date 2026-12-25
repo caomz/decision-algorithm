@@ -184,7 +184,7 @@ describe("packet v1 parsing and canonical bytes", () => {
 describe("cli rejections", () => {
   const cases = [
     ["missing --backend", ["run", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-a")]],
-    ["real backend rejects fixture scenarios before dispatch", ["run", "--backend", "real", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-b")]],
+    ["real backend rejects fixture scenarios before dispatch", ["run", "--backend", "real", "--material-kind", "other", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-b")]],
     ["unknown backend", ["run", "--backend", "other", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-c")]],
     ["unknown scenario", ["run", "--backend", "fixture", "--scenario", "nope", "--packet", packetFile, "--out", path.join(root, "reject-d")]],
     ["timeout below range", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-e"), "--timeout-seconds", "0"]],
@@ -370,9 +370,31 @@ describe("cli run smoke", () => {
       assert.equal(sha256(fs.readFileSync(path.join(out, name))), digest, `manifest digest for ${name}`);
     }
     const request = JSON.parse(fs.readFileSync(path.join(out, "request.json"), "utf8"));
+    assert.equal(Object.hasOwn(request, "material_kind"), false);
+    for (const side of ["zcode", "mmx"]) assert.equal(record.providers[side].failure, null);
     assert.equal(request.argv.mmx.includes("--mode"), false);
     assert.equal(request.argv.mmx.includes("--evidence-ids-file"), false);
     assert.deepEqual(request.argv.mmx.slice(-6), ["--timeout", "500", "--wrap-timeout", "530", "--max-tokens", "524288"]);
+  });
+
+  test("fixture material_kind is optional, validated and recorded only in the request", () => {
+    const out = path.join(root, "cli-kind");
+    const args = ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", out];
+    const invalid = runCli([...args, "--material-kind", "bad"]);
+    assert.equal(invalid.status, 2);
+    assert.match(invalid.stderr, /--material-kind/);
+    assert.equal(fs.existsSync(out), false);
+    const child = runCli([...args, "--material-kind", "content"]);
+    assert.equal(child.status, 0);
+    const request = JSON.parse(fs.readFileSync(path.join(out, "request.json")));
+    assert.equal(request.material_kind, "content");
+    assert.equal(JSON.parse(child.stdout).material_kind, undefined);
+    assert.equal(runner.verifyRun(out).replay, "match");
+    request.material_kind = null;
+    const edited = copyArchive(out, "cli-invalid-kind", { edits: { "request.json": JSON.stringify(request) } });
+    const replay = runner.verifyRun(edited);
+    assert.equal(replay.replay, "mismatch");
+    assert.ok(replay.problems.some(problem => problem.includes("material_kind")));
   });
 
   test("zcode-fail exits 1", () => {
@@ -621,6 +643,22 @@ describe("verify", () => {
     assert.equal(report(result).replay, "match");
   });
 
+  test("current failure replays and a resealed missing or altered failure mismatches", () => {
+    const dir = runArchive("zcode-stop-max-tokens", "verify-truncated", 2);
+    const record = JSON.parse(fs.readFileSync(path.join(dir, "result.json")));
+    assert.equal(record.providers.zcode.failure.basis, "output_truncated");
+    assert.equal(record.providers.mmx.failure, null);
+    assert.equal(runner.verifyRun(dir).replay, "match");
+    for (const [side, failure] of [["zcode", { ...record.providers.zcode.failure, at_seconds: -1 }], ["mmx", undefined]]) {
+      record.providers[side].failure = failure;
+      const changed = copyArchive(dir, "verify-failure-" + side, { edits: { "result.json": JSON.stringify(record) } });
+      const replay = runner.verifyRun(changed);
+      assert.equal(replay.integrity, "ok");
+      assert.equal(replay.replay, "mismatch");
+      assert.ok(replay.problems.some(p => p.includes(side + ": failure")));
+    }
+  });
+
   test("a legitimate unobserved archive verifies", () => {
     const result = verifyCli(baseUnobserved);
     assert.equal(result.status, 0);
@@ -761,7 +799,8 @@ describe("verify", () => {
     const execution = JSON.parse(fs.readFileSync(path.join(baseBoth, "mmx-execution.json"), "utf8"));
     const notStarted = { ...execution, state: "not_started", exit_code: null, signal: null, observed_input: "unobserved", stdout_sha256: sha256(Buffer.alloc(0)), stderr_sha256: sha256(Buffer.alloc(0)) };
     const result = JSON.parse(fs.readFileSync(path.join(baseBoth, "result.json"), "utf8"));
-    result.providers.mmx = { eligible: false, gate: null, reason: "execution:not_started", model: null, model_family: null, material_bound: false, review: null, diagnostic: { receipt_status: null, gate: null, text: null } };
+    result.providers.mmx = { eligible: false, gate: null, reason: "execution:not_started", model: null, model_family: null, material_bound: false, review: null, diagnostic: { receipt_status: null, gate: null, text: null },
+      failure: { side: "mmx", layer: null, at_seconds: null, basis: "not_started" } };
     result.round_status = "NOT_EVALUATED";
     result.review_gate = "NOT_EVALUATED";
     result.exit_code = 2;

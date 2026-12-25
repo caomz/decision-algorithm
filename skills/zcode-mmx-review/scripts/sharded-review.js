@@ -7,7 +7,7 @@ const { spawn } = require("node:child_process");
 const { isDeepStrictEqual } = require("node:util");
 const { strictJson } = require("../../zcode/scripts/review.js");
 const { buildCoveragePlan, writePlan, verifyPlan, evaluateCoverage, MAX_SHARDS } = require("./shard-coverage.js");
-const { buildRunPacket, packetFrom, verifyRun, recordRunOwner, LIMITS, ENTRY_COMPAT } = require("./review-run.js");
+const { buildRunPacket, packetFrom, verifyRun, recordRunOwner, LIMITS, ENTRY_COMPAT, MATERIAL_KINDS } = require("./review-run.js");
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const encoded = value => Buffer.from(JSON.stringify(value) + "\n", "utf8");
@@ -107,11 +107,12 @@ function checkBudget(timeoutSeconds, maxTokens) {
   assert(Number.isSafeInteger(maxTokens) && maxTokens >= 1 &&
     maxTokens <= LIMITS.defaultMaxTokens, "invalid per-request output-token budget");
 }
-function requestRecord(prepared, maxShards, timeoutSeconds, maxTokens, nativeEntries, operation) {
+function requestRecord(prepared, maxShards, timeoutSeconds, maxTokens, nativeEntries, operation, materialKind) {
   const { plan, shardCount } = prepared;
   assert(["zcode", "mmx"].every(side => /^[a-f0-9]{64}$/.test(nativeEntries?.[side])), "missing native entry fingerprints");
   return { format: 1, backend: "real", sharded: true, round_id: prepared.roundId, packet_sha256: plan.packet_sha256,
     native_entries: nativeEntries,
+    ...(materialKind !== undefined ? { material_kind: materialKind } : {}),
     max_shards: maxShards, shard_count: shardCount, max_requests: 2 * shardCount,
     max_total_output_tokens: 2 * shardCount * maxTokens,
     // Includes the longest supported slot and cleanup grace periods.
@@ -121,6 +122,7 @@ function requestRecord(prepared, maxShards, timeoutSeconds, maxTokens, nativeEnt
 }
 function childBudgetMatches(request, parent) {
   return request.backend === "real" && request.timeout_seconds === parent.timeout_seconds &&
+    request.material_kind === parent.material_kind &&
     request.max_tokens === parent.max_tokens && isDeepStrictEqual(request.native_entries, parent.native_entries) &&
     request.operation?.timeout_reason === parent.operation?.timeout_reason &&
     request.operation?.separate_reason === parent.operation?.separate_reason;
@@ -200,7 +202,7 @@ function replay(dir, childVerifications = new Map(), compat) {
   });
   assert(isDeepStrictEqual(prepared.plan, json(path.join(coverageDir, "coverage-plan.json"))), "coverage plan differs from the authorized partition");
   const expectedRequest = requestRecord(prepared, request.max_shards, request.timeout_seconds, request.max_tokens,
-    request.native_entries, request.operation);
+    request.native_entries, request.operation, request.material_kind);
   if (compat) expectedRequest.code = { sharding: compat.sharding, coverage: compat.coverage };
   assert(isDeepStrictEqual(request, expectedRequest), "request differs from the packet, budget or sharding code");
   const runs = realDir(path.join(dir, "parts"));
@@ -275,6 +277,11 @@ function verifyShardedReview(dir) {
     if (request.code.coverage !== expected.coverage || current.coverage !== expected.coverage) drift.add("coverage");
     if (drift.size) return { integrity: "ok", replay: "version_drift", drifted: Array.from(drift),
       exit_code: 2, backend: "real", sharded: true };
+    if (!compat && (!MATERIAL_KINDS.includes(request.material_kind) ||
+        [...childVerifications.keys()].some(id => json(path.join(partsDir, id, "run/request.json")).material_kind !== request.material_kind))) {
+      return { integrity: "ok", replay: "mismatch", exit_code: 2, backend: "real", sharded: true,
+        problems: ["sharded-request.json material_kind missing, invalid or different from child"] };
+    }
     const replayed = replay(dir, childVerifications, compat);
     assert(isDeepStrictEqual(saved, replayed), "sharded verdict differs from verified children");
     return { integrity: "ok", replay: "match", exit_code: 0, backend: "real", sharded: true,
@@ -288,7 +295,7 @@ function verifyShardedReview(dir) {
 // Signal a cooperative child runner, which owns both native wrappers. If it
 // cannot reach a terminal state, retain the attempt as unknown. Never restart.
 function executeChild(dir, options, onSpawn) {
-  const args = [runnerFile, "run", "--backend", "real", "--packet", path.join(dir, "packet.json"),
+  const args = [runnerFile, "run", "--backend", "real", "--material-kind", options.materialKind, "--packet", path.join(dir, "packet.json"),
     "--out", path.join(dir, "run"), "--timeout-seconds", String(options.timeoutSeconds),
     "--max-tokens", String(options.maxTokens)];
   if (options.mmxBinDir) args.push("--mmx-bin-dir", options.mmxBinDir);
@@ -311,10 +318,11 @@ function executeChild(dir, options, onSpawn) {
   });
 }
 async function runShardedReview({ packetBytes, out, maxShards = 1, timeoutSeconds = LIMITS.defaultTimeout,
-  maxTokens = LIMITS.defaultMaxTokens, mmxBinDir, nativeEntries, operation, modelSelection }) {
+  maxTokens = LIMITS.defaultMaxTokens, mmxBinDir, nativeEntries, operation, materialKind, modelSelection }) {
   checkBudget(timeoutSeconds, maxTokens);
+  assert(MATERIAL_KINDS.includes(materialKind), "invalid material_kind for sharded review");
   const prepared = prepareShardedReview(packetBytes, { maxShards, roundId: randomBytes(16).toString("hex") });
-  const request = requestRecord(prepared, maxShards, timeoutSeconds, maxTokens, nativeEntries, operation);
+  const request = requestRecord(prepared, maxShards, timeoutSeconds, maxTokens, nativeEntries, operation, materialKind);
   out = path.resolve(out);
   mkdir(out);
   recordRunOwner(out);
@@ -349,7 +357,7 @@ async function runShardedReview({ packetBytes, out, maxShards = 1, timeoutSecond
       save(path.join(dir, "packet.json"), packet);
       save(path.join(dir, "dispatch.json"), encoded({ shard: shard.id, packet_sha256: hash(packet) }));
       dispatched++;
-      const exit = await executeChild(dir, { timeoutSeconds, maxTokens, mmxBinDir, operation }, child => { active = child; });
+      const exit = await executeChild(dir, { timeoutSeconds, maxTokens, mmxBinDir, operation, materialKind }, child => { active = child; });
       active = null;
       clearTimeout(force);
       force = null;

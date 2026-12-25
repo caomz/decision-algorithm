@@ -20,6 +20,10 @@ function selectEnvironment(pattern) {
   return Object.fromEntries(Object.entries(process.env).filter(([key]) => pattern.test(key)));
 }
 
+function parentMarginSeconds(globalSlot, supervisorMarginSeconds) {
+  return Math.max(globalSlot === "1" ? 180 : 60, supervisorMarginSeconds + 15);
+}
+
 function inspectRealBackend({ timeoutSeconds, envBase, mmxBinDir }) {
   const host = {
     ...envBase,
@@ -43,8 +47,7 @@ function inspectRealBackend({ timeoutSeconds, envBase, mmxBinDir }) {
     mmx.MMX_REQUIRE_PATH_LAUNCHER = "1";
   }
   const wrappers = { zcode: wrapper("zcode"), mmx: wrapper("mmx") };
-  const margin = Math.max(mmx.MMX_GLOBAL_SLOT === "1" ? 180 : 60,
-    require(wrappers.zcode).SUPERVISOR_MARGIN_SECONDS + 15);
+  const margin = parentMarginSeconds(mmx.MMX_GLOBAL_SLOT, require(wrappers.zcode).SUPERVISOR_MARGIN_SECONDS);
   const env = { zcode, mmx };
   const proofs = Object.fromEntries(Object.keys(wrappers).map(side =>
     [side, require(wrappers[side]).preflightRequestBudget(env[side])]));
@@ -52,7 +55,10 @@ function inspectRealBackend({ timeoutSeconds, envBase, mmxBinDir }) {
 }
 
 function createRealBackend(options, requireModelSelection) {
-  const { proofs, ...runtime } = inspectRealBackend(options);
+  let inspected;
+  try { inspected = inspectRealBackend(options); }
+  catch { throw Object.assign(new Error("Invalid runtime selection"), { reason: "invalid_runtime_selection" }); }
+  const { proofs, ...runtime } = inspected;
   // Check the actual filtered environment before even the native version probe.
   const modelSelection = requireModelSelection(runtime.env.zcode);
   const nativeEntries = {};
@@ -73,4 +79,4 @@ function createRealBackend(options, requireModelSelection) {
   return { ...runtime, nativeEntries, versionProbe: checked.version_probe, modelSelection };
 }
 
-module.exports = { createRealBackend, inspectRealBackend };
+module.exports = { createRealBackend, inspectRealBackend, parentMarginSeconds };

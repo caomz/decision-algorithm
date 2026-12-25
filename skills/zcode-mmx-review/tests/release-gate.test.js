@@ -35,7 +35,7 @@ function currentArchive(out, packetBytes) {
   runner.writeRunInputs(out, { packetBytes, inputs });
   const promptBytes = Buffer.from(inputs.prompt);
   const request = {
-    backend: "real", entry_version: runner.ENTRY_VERSION, model_policy: model, native_entries: nativeEntries,
+    backend: "real", material_kind: "content", entry_version: runner.ENTRY_VERSION, model_policy: model, native_entries: nativeEntries,
     timeout_seconds: 20, max_tokens: 1024, packet_sha256: hash(packetBytes), material_sha256: hash(inputs.materialBytes),
     evidence_ids_sha256: hash(inputs.idsBytes), prompt_sha256: hash(promptBytes),
     argv: { zcode: ["--max-output-tokens", "1024"], mmx: ["--max-tokens", "1024"] },
@@ -89,7 +89,12 @@ function pinArchive(out, fingerprint = compat["review-run.js"]) {
     const file = path.join(out, name);
     const record = json(file);
     record.entry_version = version;
-    if (name === "request.json") record.adjudication_code["review-run.js"] = fingerprint;
+    if (name === "request.json") {
+      record.adjudication_code["review-run.js"] = fingerprint;
+      delete record.material_kind;
+    } else {
+      for (const side of Object.values(record.providers)) delete side.failure;
+    }
     records.files[name] = write(file, record);
   }
   return write(manifest, records);
@@ -145,6 +150,7 @@ test("a real-format sharded archive is checked together with a single archive", 
   assert.equal(require.cache[modulePath], undefined, "the launcher must be intercepted before module load");
   const stub = t.mock.method(cp, "spawn", (file, args) => {
     assert.equal(file, process.execPath);
+    assert.equal(args[args.indexOf("--material-kind") + 1], "content");
     const out = args[args.indexOf("--out") + 1];
     currentArchive(out, fs.readFileSync(args[args.indexOf("--packet") + 1]));
     const child = new EventEmitter();
@@ -155,18 +161,22 @@ test("a real-format sharded archive is checked together with a single archive", 
   const out = path.join(root, "sharded");
   const packetBytes = Buffer.from(JSON.stringify({ facts: [{ id: "F1", text: "x".repeat(27000) }],
     goal: { request: "Check text", acceptance: ["Only x"], acceptance_scope: "per_shard" } }));
-  const result = await runShardedReview({ out, packetBytes, maxShards: 2, timeoutSeconds: 20, maxTokens: 1024, nativeEntries });
+  const result = await runShardedReview({ out, packetBytes, maxShards: 2, timeoutSeconds: 20, maxTokens: 1024,
+    nativeEntries, materialKind: "content" });
   assert.equal(stub.mock.callCount(), 2);
   stub.mock.restore();
   assert.equal(result.review_gate, "PASS");
   const manifest = path.join(out, "record-manifest.json");
   const records = json(manifest);
-  for (const { id } of result.shards) {
+  for (const { id, providers } of result.shards) {
+    for (const side of Object.values(providers)) delete side.failure;
     const prefix = "parts/" + id + "/run/";
     records.files[prefix + "record-manifest.json"] = pinArchive(path.join(out, prefix));
   }
+  records.files["result.json"] = write(path.join(out, "result.json"), result);
   const file = path.join(out, "sharded-request.json");
   const request = json(file);
+  delete request.material_kind;
   request.code.sharding = compat.sharding;
   records.files["sharded-request.json"] = write(file, request);
   write(manifest, records);

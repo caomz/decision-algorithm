@@ -11,8 +11,18 @@
 
 ### 命令
 
+每轮只在后台派发一次 `run`，记下任务标识和输出位置，用 `status --run` 跟踪原目录。下面的真实运行示例各自独立，按场景选一条。首次真实运行必填 `--material-kind`，fixture 可选。分类不自动设置时限或证据要求。
+
+| 送审材料 | 参数 |
+| --- | --- |
+| 视频脚本、分镜、成片说明和视频制作计划 | `--material-kind video --profile video` |
+| 代码、配置或规则变更 | `--material-kind change --require-evidence change` |
+| 正式计划 | `--material-kind plan` |
+| 文章和文案 | `--material-kind content` |
+| 其他材料 | `--material-kind other` |
+
 ```bash
-# 预检（只查本地清单一致性与文件齐全，不启动任何 CLI）
+# 手动诊断。run 已包含预检，不需要先执行 doctor。
 node scripts/review-run.js doctor --offline [--json]
 # 核对本机实际入口、代理 guard 与生效时限；两侧模型请求均为零
 node scripts/review-run.js doctor --runtime --json
@@ -20,12 +30,14 @@ node scripts/review-run.js doctor --runtime --json
 # 本地校验单份 MMX 回执。必须传原始 ID 数组，退出码 0/1/2 对应 PASS/FAIL/NOT_EVALUATED。
 node scripts/review-run.js validate-mmx --receipt "$RECEIPT" --evidence-ids-file "$IDS"
 
-# 使用已脱敏的审核包和全新输出目录。Mac 需能通过 PATH 找到已登录的 zcode 和 mmx。
-node scripts/review-run.js run --backend real --packet "$PACKET" --out "$NEW_RUN_DIR"
+# 正式计划。使用已脱敏的审核包和全新输出目录，PATH 中需有已登录的 zcode 和 mmx。
+node scripts/review-run.js run --backend real --material-kind plan --require-evidence goal --packet "$PACKET" --out "$NEW_RUN_DIR" &
+node scripts/review-run.js status --run "$NEW_RUN_DIR"
+# 等原轮归档后再复验，内容 FAIL 或未评估也要复验。
 node scripts/review-run.js verify --run "$NEW_RUN_DIR"
 
-# 长包先计算预算，再显式授权足够的片数；默认单片。
-node scripts/review-run.js run --backend real --packet "$PACKET" --out "$NEW_RUN_DIR" --max-shards 2
+# 长分镜先计算预算，再显式授权足够的片数。默认单片。
+node scripts/review-run.js run --backend real --material-kind video --profile video --packet "$PACKET" --out "$NEW_RUN_DIR" --max-shards 2 &
 
 # 本地 fixture 复核
 node scripts/review-run.js run \
@@ -35,10 +47,10 @@ node scripts/review-run.js run \
   [--profile default|video] [--timeout-seconds 500] [--max-tokens 524288]
 
 # 确需依次启动两侧时，仍由同一入口保存实交证据并判定
-node scripts/review-run.js run --backend real --packet "$PACKET" --out "$NEW_RUN_DIR" --separate-reason '需要错开两侧调度'
+node scripts/review-run.js run --backend real --material-kind change --require-evidence change --packet "$PACKET" --out "$NEW_RUN_DIR" --separate-reason '需要错开两侧调度' &
 
-# 确有修正依据并且旧回执终态可核对时
-node scripts/review-run.js run --backend real --packet "$PACKET" --out "$NEW_RUN_DIR" --retry-from "$PREVIOUS_RUN_DIR" --retry-reason '补充已核验的证据'
+# 仅重试允许重试的已核实终态。可省略分类以继承原值，显式指定须与原轮一致。
+node scripts/review-run.js run --backend real --material-kind content --packet "$PACKET" --out "$NEW_RUN_DIR" --retry-from "$PREVIOUS_RUN_DIR" --retry-reason '补充已核验的证据' &
 
 
 # 组装 v2 材料包（不启动 git、不跑测试，只消费已复核、已脱敏的输入文件）
@@ -53,11 +65,11 @@ node scripts/review-run.js status --run <运行目录>
 node scripts/review-run.js verify --run <运行目录>
 ```
 
-真实派发前，入口核验两侧原生预算、指纹和 ZCode 默认模型，再运行一次 ZCode `--version`，限时 45 秒。ZCode 包装器在请求前独立核验版本。`doctor --runtime` 只做本地静态检查，`zcode:default_model` 报告观测值和警告。`doctor --offline` 不读取 provider 配置。两种检查均列出 `profiles` 的秒数表。`validate-mmx` 只读本地文件并给出单方判定，不能证明原始输入或两方独立性。
+真实派发前，入口先获取发布读锁，再执行 `doctor --runtime` 的全部检查，包括本地文件、清单、schema、默认模型和运行环境。随后再次核对实际环境中的模型、原生预算和指纹，运行一次 ZCode 原生 `--version`，限时 45 秒。ZCode 包装器在请求前独立核验版本。诊断失败时顶层 `reason` 取首个失败检查的原因。`doctor --offline` 不读取 provider 配置。两种诊断均不调用供应方原生 CLI，均列出 `profiles` 和 `parent_deadline` 警告，警告不改变退出码。`validate-mmx` 只读本地文件并给出单方判定，不能证明原始输入或两方独立性。
 
-预检与 ZCode 包装器共用路径解析。优先取 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`（`source=env`），否则取 `ZCODE_DATA_BASE_DIR` 或用户主目录下的 `.zcode/v2/provider_config.json`（`source=default`）。相对路径在切换工作目录前解析。入口最多读取 1 MiB，严格解析 UTF-8 JSON，只提取 `config.defaultModelSelection` 的 `providerId`、`modelId` 和 `options.reasoningLevel`。当前预期为 `bigmodel-api / GLM-5.4 / max`。模型必须精确匹配 `GLM-5.4`，provider ID 仅作观测。推理档位缺失或非 `max` 时给出警告。真实回执仍须分别匹配 `GLM-5.4` 和 `MiniMax-M4`。
+预检与 ZCode 包装器共用路径解析。优先取 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`（`source=env`），否则取 `ZCODE_DATA_BASE_DIR` 或用户主目录下的 `.zcode/v2/provider_config.json`（`source=default`）。相对路径在切换工作目录前解析。入口最多读取 1 MiB，严格解析 UTF-8 JSON，只提取 `config.defaultModelSelection` 的 `providerId`、`modelId` 和 `options.reasoningLevel`。当前预期为 `bigmodel-api / GLM-5.4 / max`。模型必须精确匹配 `GLM-5.4`，provider ID 仅作观测。推理档位缺失或非 `max` 时给出警告。先用原值判断，再把白名单外的观测值统一写成 `unlisted`，读不到的字段记为 `null`。真实回执仍须分别匹配 `GLM-5.4` 和 `MiniMax-M4`。
 
-模型不符时返回 `zcode_default_model_mismatch`。配置读不到、超限、格式错误或缺少有效的 provider / 模型 ID 时返回 `zcode_model_selection_unreadable`。这两种情况都在原生版本探测前停止，返回 `preflight_failed`、`native_requests=0`、退出码 2，诊断保存在 `preflight.json`。不要把完整配置、路径或密钥放进审核包。
+模型不符时返回 `zcode_default_model_mismatch`。配置读取失败、超限、格式错误，或缺少有效的 provider / 模型 ID、`options` 不是对象、档位存在但无效时，返回 `zcode_model_selection_unreadable`。`detail` 取以下 10 个值之一：`not_found`、`permission_denied`、`io_error`、`changed_during_read`、`not_regular_file`、`empty`、`too_large`、`invalid_utf8`、`invalid_json`、`invalid_selection`。分类只依据错误类型和错误码，不读取系统报错原文，也不输出配置路径。两种失败都在原生版本探测前停止，按 `expected`、脱敏的 `observed` 和 `remediation` 排查。不要把完整配置、路径或密钥放进审核包。
 
 fixture 后端只用 `tests/fixtures/backends/` 下的固定假 wrapper 与场景表（`scenarios.json` 里的键才可用）；不接受任何用户传入的脚本路径。
 
@@ -95,15 +107,25 @@ Mac 的材料审查会显示“用户目标未验收”。需要验证交付文�
 
 ### 记录与 verify
 
-等待时用 `status --run DIR` 查看本地进程身份和两侧落盘阶段。每侧收齐后即保留回执和执行记录。未找到可核对的运行进程且没有完整归档时返回 `terminal_unconfirmed`，该轮没有可供重试的确认。
+默认和视频请求时限由统一入口固定，独立 MMX profile 仍控制其输出上限。通常每侧父进程截止时间分别约 595 秒和 995 秒，`MMX_GLOBAL_SLOT=1` 时改为请求时限加 180 秒。截止后还可能等待 12 秒强制终止。分片和分开调度会分别计时。
 
-真实运行在派发前写入 `request.json`。每侧 wrapper 从实际交给原生 CLI 的附件或消息文件读回正文并记录摘要。每侧退出后立即保存原始 stdout/stderr。运行时预检失败会保存 `preflight.json`，包含失败原因、两个状态字段及零请求记录。若进程中断，可先检查原目录的请求、实收记录和回执；再次用新的目录运行会发起新的请求。
+等待时用 `status --run DIR` 查看原轮。目录尚未创建时退出 2，稍后重查。已有目录的下列状态均退出 0，不代表审核通过。
 
-每次 run 在 `--out` 下留下完整档案：输入组原字节（`packet.json`、`material.txt`、`evidence-ids.json`、`prompt.txt`）、`request.json`（预计哈希、两侧 argv、判定代码与溯源文件的 sha256）、每侧的 `*-execution.json`、`*-observed-input.json`（实收 argv/环境键名/原字节 Base64；未捕获记 `unobserved`）、stdout/stderr 原样、`result.json`，最后写 `record-manifest.json`。
+- `running` 继续等待。`liveness_unknown` 表示本机无法探测启动时间或原进程没有记录启动时间。到沙箱外重查并核对原后台任务，禁止重发。
+- `terminal_unconfirmed` 先核实原进程和归档。`unreadable` 检查指定记录并保留证据。这些状态都不允许直接重试。
+- `archived` 用 `verify` 核验。`invalid_archive` 保留现场并检查完整性。`preflight_failed` 读取 `preflight.json` 并记录阻断原因。
+
+输入、证据、重试及输出位置检查都先于预检。参数或材料错误退出 2，不建目录。`--out` 须不存在且父目录已存在。真实预检失败退出 2，新目录只保存 `preflight.json`，与 stdout 的一行 JSON 相同，含 `reason`、`material_kind`、`native_requests=0` 和两项未评估状态。若入口依赖无法加载，仅当真实后端和新输出路径唯一明确时记账，未能确定的分类记为 `null`。
+
+真实运行在派发前写入 `request.json`。分类写在请求顶层，分片父级的 `sharded-request.json` 与每个子轮一致，不写入 `operation` 或结果顶层。每侧 wrapper 从实际交给原生 CLI 的附件或消息文件读回正文并记录摘要。每侧退出后立即保存原始 stdout/stderr。
+
+单包完成后，`--out` 下有输入组原字节（`packet.json`、`material.txt`、`evidence-ids.json`、`prompt.txt`）、`request.json`（预计哈希、两侧 argv、判定代码与溯源文件的 sha256）、每侧的 `*-execution.json`、`*-observed-input.json`（实收 argv、环境键名、原字节 Base64，未捕获记 `unobserved`）、原始 stdout/stderr、`result.json`，最后写入 `record-manifest.json`。
+
+`result.json` 中每侧的 `failure` 只描述执行失败。有效票或仅因判票规则被拒时为 `null`。其余按执行和回执证据记录 `side`、`layer`、`basis` 和向下取整的 `at_seconds`（优先回执耗时，其次执行时长，未知为 `null`）。`layer` 取 `wrapper`（入口启动的包装器进程）、`cli`（原生 CLI）、`proxy` 或 `provider`。`proxy` 指 MMX 代理 guard 观测到的 CLI 到供应方之间的传输路径，无法据此判定具体代理节点。请求时限到期记为 `cli` / `request_timeout`。取消时 `layer` 为 `null`，未启动时 `layer` 与 `at_seconds` 都为 `null`。当前归档重放会核对 `failure` 和材料分类，旧指纹兼容归档不补造字段。
 
 真实轮次的 `zcode-model-selection.json` 仅记录来源类型、三个观测字段及检查时间。ZCode 证据位于 `<out>/zcode-artifacts/`，清单登记存在的 `receipt.json`、`launch.json`、`progress.json`、`stdout.ndjson`、`stderr.log` 和 `prompt.txt`。分片父目录保留自身预检记录，每个 `parts/S-xxxx/run/` 独立预检并归档。顺序派发和另开目录的重试沿用同一布局。私有 HOME 位于临时目录，路径见 `launch.json` 的 `scratch_home`，不随证据复制。回执记录 `auth_link_removed`、`requested_reasoning_level` 和 `effective_reasoning_level`。
 
-`verify --run` 先核对清单摘要，再复算材料绑定、投票资格和结果。0.5.0 兼容本次基线中指纹精确匹配的 0.4.7 单包及分片，复算时标出 `compatible_entry_version`，不开放跨版本重试。其他代码指纹漂移仍报告 `integrity=ok`、`replay=version_drift` 并退出 2，可用归档对应版本复算。只有 `replay=match` 且完整性通过才退出 0。回执诊断包含包装器和原生 CLI 的退出码、生效时限、协议错误及可核验的供应方 HTTP 状态、错误码和 `Retry-After`。Mac MMX 同时记录尝试次数和 Key 序号，可用 `MMX_KEY_POOL=0` 临时使用保存的登录。已知终态的新一轮可以关联前次归档清单及结果的指纹。
+`verify --run` 先核对清单摘要，再复算材料绑定、投票资格和结果。入口代码更新后，仍兼容指纹与冻结表 `ENTRY_COMPAT` 精确匹配的既有 0.5.0 和 0.4.7 归档，单包与分片都可复算，并标出 `compatible_entry_version`。这两类兼容档都不能用作 `--retry-from` 的来源，需要重试时用新目录重新运行。其他代码指纹漂移仍报告 `integrity=ok`、`replay=version_drift` 并退出 2，可用归档对应版本复算。只有 `replay=match` 且完整性通过才退出 0。回执诊断包含包装器和原生 CLI 的退出码、生效时限、协议错误及可核验的供应方 HTTP 状态、错误码和 `Retry-After`。Mac MMX 同时记录尝试次数和 Key 序号，可用 `MMX_KEY_POOL=0` 临时使用保存的登录。已知终态的新一轮可以关联前次归档清单及结果的指纹。
 
 ### 材料合同
 
@@ -133,7 +155,7 @@ DIFFSTAT 的补丁解析规则：同一文件段内文本 hunk 与二进制标�
 
 - **持续授权**：2026-11-15 用户明确授权「进行交叉验证时，无论什么情况都默认授权」。供应方调用、材料外发、额度使用、追加复核与合理重试均视为持续获准，**不再逐轮询问**。本文优先于 skill 中较早的逐次授权要求。
 - **默认组合**：ZCode / MMX。两方首轮用相同材料和稳定证据 ID，彼此不接收对方结论。
-- **调用方式**：ZCode 单片用 `zcode-run.js start` 的持久 job、多分片用 `zcode-batch.js` 整批并行（Review 模式配证据 ID）；MMX 单片用 `mmx-chat.js --prompt-file` 的同步入口、多分片用 `mmx-batch.js` 整批并行。两方可独立并发。
+- 双审按上方统一入口示例后台运行一次，分片用 `--max-shards` 指定授权上限。
 - 独立 ZCode 默认 1200 秒，监督器留 80 秒清理余量。统一入口默认两侧请求 500 秒，MMX 包装 530 秒。
 - **结果判定**：`COMPLETED` 只表示两方有效完整返回、材料覆盖相同、模型身份可核验且相互独立（当前 GLM 与 MiniMax）。传输/超时/结构校验失败、截断、模型未知或同族时为 `NOT_EVALUATED`。
 - **独立性**：以原生传输元数据为准（`receipt.provider` / `receipt.model` / `model_identity_source`），**不采信审核正文里的自称**。不同 CLI 名字不等于模型独立。
@@ -147,15 +169,17 @@ DIFFSTAT 的补丁解析规则：同一文件段内文本 hunk 与二进制标�
 |---|---|
 | `zcode` skill | 各 harness 的 `skills/zcode/`（macOS：`~/.claude/skills/zcode/`；Windows：`~/.zcode/skills/zcode/` 等） |
 | `mmx` skill | 各 harness 的 `skills/mmx/`（同上布局） |
-| 本规则文档 | macOS：`/Users/mingtian/.agents/harness/docs/` |
+| 本规则文档 | `~/.agents/harness/docs/` |
 
-两台机器上 `zcode` 与 `mmx` 都以 junction/符号链接指向本仓库的 `skills/<name>`，仓库内容即唯一基准，改仓库即两端生效。规则文档里的绝对路径链接指向上述**正本**（调用时读的是正本，不是本副本）。要更新本副本，从正本重新同步：
+三个目录由发布流程安装，不再链接到本仓库。要更新本目录的两份记录副本，从正本复制：
 
 ```bash
-cp /Users/mingtian/.agents/harness/docs/zcode-mmx-review.md \
-   /Users/mingtian/.agents/harness/docs/provider-agent-review.md \
-   /Volumes/WorkSSD/Dev/decision-algorithm/skills/zcode-mmx-review/
+cp ~/.agents/harness/docs/zcode-mmx-review.md \
+   ~/.agents/harness/docs/provider-agent-review.md \
+   <仓库根>/skills/zcode-mmx-review/
 ```
+
+调用前核对实际安装根与合同版本。旧入口不识别 `--material-kind`，新入口要求首次真实运行带此参数。统一入口、合同副本和调用模板须在同一批发布中切换。
 
 ## 校验
 

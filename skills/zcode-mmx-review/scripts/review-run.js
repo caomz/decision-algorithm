@@ -10,10 +10,23 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
-const { buildPrompt, validateReview, validateIds, strictJson } = require("../../zcode/scripts/review.js");
-const mmxProfile = require("../../mmx/profiles/local.json");
-const { keySwitchReason } = require("../../mmx/scripts/mmx-native-budget.js");
-const { DEFAULT_TIMEOUT_SECONDS: zcodeDefaultTimeout, providerConfigPath } = require("../../zcode/scripts/zcode-chat.js");
+const { buildPrompt, validateReview, validateIds, strictJson } = loadSibling("zcode/scripts/review.js", () => require("../../zcode/scripts/review.js"));
+const mmxProfile = loadSibling("mmx/profiles/local.json", () => require("../../mmx/profiles/local.json"));
+const { keySwitchReason } = loadSibling("mmx/scripts/mmx-native-budget.js", () => require("../../mmx/scripts/mmx-native-budget.js"));
+const { DEFAULT_TIMEOUT_SECONDS: zcodeDefaultTimeout, SUPERVISOR_MARGIN_SECONDS, providerConfigPath } = loadSibling("zcode/scripts/zcode-chat.js", () => require("../../zcode/scripts/zcode-chat.js"));
+// Keep the CLI usable for zero-request accounting even with a broken install:
+// a failed sibling load is remembered by its skills-relative name and never
+// rethrown. Library callers still get the original load error. The function
+// declaration is hoisted, so the loads above can use it.
+function loadSibling(relative, load = () => require("../../" + relative)) {
+  if (loadSibling.missing) return {};
+  try { return load(); }
+  catch (error) {
+    if (require.main !== module) throw error;
+    loadSibling.missing = relative;
+    return {};
+  }
+}
 
 const ENTRY_VERSION = "0.5.0";
 // Pinned archive inputs for local verification only. A compatible replay never authorizes a retry.
@@ -46,7 +59,10 @@ function matchesRealModelPolicy(policy) {
       .every(([side, model]) => Object.hasOwn(policy, side) && policy[side] === model);
 }
 const SKILLS = path.resolve(__dirname, "../.."); // <repo>/skills
-const mmxWrapperMargin = mmxProfile.wrapper_timeout_seconds - mmxProfile.request_timeout_seconds;
+const DEFAULT_TIMEOUT_SECONDS = 500;
+const MMX_WRAPPER_MARGIN_SECONDS = 30;
+const REAL_KILL_GRACE_SECONDS = 12;
+const MATERIAL_KINDS = Object.freeze(["video", "change", "plan", "content", "other"]);
 const LIMITS = Object.freeze({
   materialMaxBytes: 192 * 1024,
   realAttachmentMaxBytes: 24 * 1024, // 单次零工具审核的附件预算，包括渲染指令和 schema
@@ -55,11 +71,11 @@ const LIMITS = Object.freeze({
   fakeProcessMs: 30000,   // fixture 父进程对每个假 wrapper 的截止时间
   cancelGraceMs: 5000,    // SIGTERM 后最多等 5 秒再 SIGKILL
   timeoutMin: 1,
-  timeoutMax: 3600 - mmxWrapperMargin,
-  defaultTimeout: mmxProfile.request_timeout_seconds,
+  timeoutMax: 3600 - MMX_WRAPPER_MARGIN_SECONDS,
+  defaultTimeout: DEFAULT_TIMEOUT_SECONDS,
   defaultMaxTokens: 524288,
 });
-const TIMEOUT_PROFILES = Object.freeze({ default: LIMITS.defaultTimeout, video: 900 });
+const TIMEOUT_PROFILES = Object.freeze({ default: DEFAULT_TIMEOUT_SECONDS, video: 900 });
 const VIDEO_TIMEOUT_REASON = "profile=video: GLM-5.4 max video reviews observed p50 452s, p90 >= 500s (2026-12)";
 const ZCODE_WRAPPER = path.join(__dirname, "../tests/fixtures/backends/zcode-fake-wrapper.cjs");
 const MMX_WRAPPER = path.join(__dirname, "../tests/fixtures/backends/mmx-fake-wrapper.cjs");
@@ -79,9 +95,10 @@ const PROVENANCE_FILES = Object.freeze({
 });
 
 const USAGE = "usage: review-run.js doctor [--offline | --runtime [--mmx-bin-dir ABS_DIR]] [--json]\n" +
-  "       review-run.js run --backend real --packet FILE --out NEW_DIR [--max-shards 1..32] [--mmx-bin-dir ABS_DIR] [--profile default|video] [--timeout-seconds 1..3570] [--max-tokens N]\n" +
+  "       review-run.js run --backend real --material-kind video|change|plan|content|other --packet FILE --out NEW_DIR [--max-shards 1..32] [--mmx-bin-dir ABS_DIR] [--profile default|video] [--timeout-seconds 1..3570] [--max-tokens N]\n" +
   "           [--require-evidence goal|change] [--timeout-reason TEXT] [--separate-reason TEXT] [--retry-from RUN_DIR --retry-reason TEXT]\n" +
-  "       review-run.js run --backend fixture --scenario NAME --packet FILE --out NEW_DIR [--profile default|video] [--timeout-seconds 1..3570] [--timeout-reason TEXT] [--max-tokens N]\n" +
+  "           --retry-from inherits --material-kind when omitted\n" +
+  "       review-run.js run --backend fixture --scenario NAME [--material-kind video|change|plan|content|other] --packet FILE --out NEW_DIR [--profile default|video] [--timeout-seconds 1..3570] [--timeout-reason TEXT] [--max-tokens N]\n" +
   "       review-run.js validate-mmx --receipt FILE --evidence-ids-file FILE\n" +
   "       review-run.js status --run DIR\n" +
   "       review-run.js verify --run DIR\n" +
@@ -95,47 +112,105 @@ function saveNew(file, bytes, mode = 0o600) { fs.writeFileSync(file, bytes, { fl
 
 // A provider file can contain credentials. Bound the actual read, and never
 // return parser diagnostics, the source path, a file digest or arbitrary JSON.
+class SelectionError extends Error {
+  constructor(detail) { super(detail); this.detail = detail; }
+}
+
 function readModelSelection(env) {
-  const fd = fs.openSync(providerConfigPath(env), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  let fd;
+  try { fd = fs.openSync(providerConfigPath(env), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); }
+  catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes(error.code)) throw new SelectionError("not_found");
+    throw error;
+  }
   try {
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || !stat.size || stat.size > 1024 * 1024) throw new Error("invalid provider file");
+    if (!stat.isFile()) throw new SelectionError("not_regular_file");
+    if (!stat.size) throw new SelectionError("empty");
+    if (stat.size > 1024 * 1024) throw new SelectionError("too_large");
     const bytes = Buffer.alloc(stat.size);
     for (let offset = 0; offset < bytes.length;) {
       const count = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
-      if (!count) throw new Error("short read");
+      if (!count) throw new SelectionError("changed_during_read");
       offset += count;
     }
-    if (fs.fstatSync(fd).size !== stat.size) throw new Error("size changed");
-    const selection = strictJson(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes))?.config?.defaultModelSelection;
+    if (fs.fstatSync(fd).size !== stat.size) throw new SelectionError("changed_during_read");
+    let text, selection;
+    try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
+    catch { throw new SelectionError("invalid_utf8"); }
+    try { selection = strictJson(text)?.config?.defaultModelSelection; }
+    catch { throw new SelectionError("invalid_json"); }
     const field = value => {
-      if (typeof value !== "string" || !value.trim() || /[\x00-\x1f\x7f]/.test(value)) throw new Error("invalid selection");
+      if (typeof value !== "string" || !value.trim() || /[\x00-\x1f\x7f]/.test(value)) throw new SelectionError("invalid_selection");
       return value;
     };
+    // A missing reasoning level only warns; a present but malformed one is unreadable.
     const options = selection?.options;
-    if (options !== undefined && (!options || typeof options !== "object" || Array.isArray(options))) throw new Error("invalid options");
+    if (options !== undefined && (!options || typeof options !== "object" || Array.isArray(options))) {
+      throw new SelectionError("invalid_selection");
+    }
     return { provider_id: field(selection?.providerId), model_id: field(selection?.modelId),
       reasoning_level: options?.reasoningLevel == null ? null : field(options.reasoningLevel) };
   } finally { fs.closeSync(fd); }
 }
 
+function selectionRemediation(category) {
+  const step = {
+    zcode_default_model_mismatch: "Set the default ZCode model to GLM-5.4.",
+    zcode_reasoning_level_not_max: "Set the ZCode reasoning level to max.",
+    not_found: "Check ZCODE_PERSONAL_PROVIDER_CONFIG_FILE or ZCODE_DATA_BASE_DIR and configure ZCode.",
+    permission_denied: "Check read access for the account running ZCode.",
+    io_error: "Check storage availability and retry after the file is stable.",
+    changed_during_read: "Wait for the configuration update to finish.",
+    not_regular_file: "Point ZCODE_PERSONAL_PROVIDER_CONFIG_FILE at a regular file.",
+  }[category] ?? "Restore a nonempty UTF-8 JSON configuration up to 1 MiB with a valid defaultModelSelection.";
+  return [step, "Recheck with review-run.js doctor --runtime --json."];
+}
+
+// Judge on the raw values, then record only allowlisted shapes. Anything else,
+// including a credential pasted into the wrong field, is recorded as "unlisted".
+const OBSERVED_SELECTION = Object.freeze({
+  provider_id: value => value.length <= 32 && /^[a-z]+(?:-[a-z]+){0,3}$/.test(value),
+  model_id: value => /^GLM-\d{1,2}(?:\.\d{1,2})?(?:-[A-Za-z]{1,16}){0,2}$/.test(value),
+  reasoning_level: value => ["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(value),
+});
+
 function checkZcodeDefaultModel(env) {
+  const expected = { model_id: REAL_MODEL_POLICY.zcode, reasoning_level: "max" };
   const observed = { source: env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE ? "env" : "default",
     provider_id: null, model_id: null, reasoning_level: null };
-  const check = { name: "zcode:default_model", ok: false, observed };
-  try { Object.assign(observed, readModelSelection(env)); }
-  catch { return { ...check, reason: "zcode_model_selection_unreadable" }; }
-  check.ok = observed.model_id === REAL_MODEL_POLICY.zcode;
+  const check = { name: "zcode:default_model", ok: false, expected, observed };
+  let raw;
+  try { raw = readModelSelection(env); }
+  catch (error) {
+    // Classify by type or errno only: system messages can carry the configuration path.
+    const detail = error instanceof SelectionError ? error.detail :
+      ["EACCES", "EPERM"].includes(error?.code) ? "permission_denied" : "io_error";
+    return { ...check, reason: "zcode_model_selection_unreadable", detail, remediation: selectionRemediation(detail) };
+  }
+  check.ok = raw.model_id === expected.model_id;
   if (!check.ok) check.reason = "zcode_default_model_mismatch";
-  if (observed.reasoning_level !== "max") check.warning = "zcode_reasoning_level_not_max";
+  if (raw.reasoning_level !== expected.reasoning_level) check.warning = "zcode_reasoning_level_not_max";
+  if (!check.ok || check.warning) check.remediation = selectionRemediation(check.reason ?? check.warning);
+  for (const [key, listed] of Object.entries(OBSERVED_SELECTION)) {
+    if (raw[key] !== null) observed[key] = listed(raw[key]) ? raw[key] : "unlisted";
+  }
   return check;
+}
+
+// A preflight refusal carries only fields that may be written to preflight.json.
+class PreflightError extends Error {
+  constructor(fields) {
+    super(fields.reason);
+    for (const key of ["side", "reason", "detail", "expected", "observed", "remediation", "failed_checks"]) {
+      if (fields[key] !== undefined) this[key] = fields[key];
+    }
+  }
 }
 
 function requireModelSelection(env) {
   const check = checkZcodeDefaultModel(env);
-  if (!check.ok) throw Object.assign(new Error("ZCode preflight failed: " + check.reason), {
-    side: "zcode", reason: check.reason, observed: check.observed,
-  });
+  if (!check.ok) throw new PreflightError({ ...check, side: "zcode" });
   return { ...check.observed, checked_at: new Date().toISOString() };
 }
 
@@ -153,21 +228,37 @@ function recordRunOwner(out) {
   }) + "\n");
 }
 
-function readRunStatus(dir) {
+function readRunStatus(dir, { processStart: probe = processStart } = {}) {
   const manifest = path.join(dir, "record-manifest.json");
   if (fs.existsSync(manifest)) {
     const replay = verifyReviewArchive(dir);
     return { status: replay.integrity === "ok" ? "archived" : "invalid_archive", ...replay };
   }
-  if (fs.existsSync(path.join(dir, "preflight.json"))) {
-    return { status: "preflight_failed", reason: readJsonFile(path.join(dir, "preflight.json")).reason };
+  const preflight = path.join(dir, "preflight.json");
+  if (fs.lstatSync(preflight, { throwIfNoEntry: false })) {
+    let record;
+    try { record = readJsonFile(preflight); } catch {}
+    if (!record || typeof record !== "object" || Array.isArray(record)) {
+      return { status: "unreadable", record: "preflight.json", retry_allowed: false };
+    }
+    return { status: "preflight_failed", reason: record.reason, retry_allowed: false,
+      ...(Object.hasOwn(record, "material_kind") ? { material_kind: record.material_kind } : {}) };
   }
+  const self = probe(process.pid);
   let owner;
   try { owner = readJsonFile(path.join(dir, "owner.json")); } catch {}
-  const live = Boolean(owner?.process_start && owner.process_start === processStart(owner.pid));
+  let status = "terminal_unconfirmed", livenessReason;
+  if (self === null) livenessReason = "self_start_unavailable";
+  else if (Number.isSafeInteger(owner?.pid) && owner.pid > 0) {
+    if (typeof owner.process_start === "string" && owner.process_start) {
+      if (probe(owner.pid) === owner.process_start) status = "running";
+    } else if (owner.process_start == null && probe(owner.pid) !== null) {
+      livenessReason = "owner_start_unrecorded";
+    }
+  }
   const partDir = path.join(dir, "parts");
   const parts = fs.existsSync(partDir) ? fs.readdirSync(partDir).filter(name => /^S-\d{4}$/.test(name)).sort()
-    .map(name => ({ part: name, ...readRunStatus(path.join(partDir, name, "run")) })) : undefined;
+    .map(name => ({ part: name, ...readRunStatus(path.join(partDir, name, "run"), { processStart: probe }) })) : undefined;
   const sides = Object.fromEntries(["zcode", "mmx"].map(side => {
     let execution;
     let receipt;
@@ -179,7 +270,8 @@ function readRunStatus(dir) {
       receipt_status: receipt?.status ?? null, model: receipt?.model ?? null,
     }];
   }));
-  return { status: live ? "running" : "terminal_unconfirmed", started_at: owner?.started_at ?? null,
+  return { ...(livenessReason ? { status: "liveness_unknown", liveness_reason: livenessReason } : { status }),
+    started_at: owner?.started_at ?? null,
     ...(parts ? { parts } : { sides }), retry_allowed: false };
 }
 
@@ -738,7 +830,7 @@ function planRealReview(bytes, maxShards = 1) {
 
 function verifyReviewArchive(directory) {
   if (["sharded-request.json", "coverage"].some(name => fs.existsSync(path.join(directory, name)))) {
-    return require("./sharded-review.js").verifyShardedReview(directory);
+    return loadSibling("zcode-mmx-review/scripts/sharded-review.js").verifyShardedReview(directory);
   }
   return verifyRun(directory);
 }
@@ -753,7 +845,7 @@ function assembleInputs({ materialPath, idsPath, promptPath, timeoutSeconds, max
   const zcodeArgv = ["--prompt-file", materialPath, "--mode", "review", "--evidence-ids-file", idsPath, "--timeout-seconds", String(timeoutSeconds)];
   if (zcodeOutputDir) zcodeArgv.push("--output-dir", zcodeOutputDir);
   const mmxMaxTokens = realOut ? Math.min(maxTokens, mmxProfile.max_tokens) : maxTokens;
-  const mmxArgv = ["--prompt-file", promptPath, "--timeout", String(timeoutSeconds), "--wrap-timeout", String(timeoutSeconds + mmxWrapperMargin), "--max-tokens", String(mmxMaxTokens)];
+  const mmxArgv = ["--prompt-file", promptPath, "--timeout", String(timeoutSeconds), "--wrap-timeout", String(timeoutSeconds + MMX_WRAPPER_MARGIN_SECONDS), "--max-tokens", String(mmxMaxTokens)];
   if (realOut) {
     zcodeArgv.push("--observed-input-file", path.join(realOut, "zcode-observed-input.json"), "--max-output-tokens", String(maxTokens));
     const mmxRequestLimit = process.platform === "darwin" ? "3" : "1";
@@ -937,10 +1029,46 @@ function coverageDeclared(summary) {
   return parts[0].slice("Checked: ".length).trim().length > 0 && parts[1].trim().length > 0;
 }
 
-// evaluateSide 的外壳：在核心判定之外补 coverage_declared，让每个返回路径都有该字段。
+// Attribute only observable execution failures. A rejected vote alone says
+// nothing about which layer failed. Keep this separate from vote eligibility.
+// Layers: wrapper (entry-side wrapper process), cli (native CLI), proxy (the
+// observed network path between CLI and provider), provider; null when the
+// side was cancelled or never started. at_seconds is floored from the receipt
+// elapsed time, else the entry's wall time, else null.
+function sideFailure(side, { execution, stdoutBytes }, result) {
+  if (result.eligible) return null;
+  const wall = Date.parse(execution.ended_at) - Date.parse(execution.started_at);
+  const elapsed = result.diagnostic.details?.elapsed_ms ?? wall;
+  const at_seconds = Number.isFinite(elapsed) && elapsed >= 0 ? Math.floor(elapsed / 1000) : null;
+  const failure = (layer, basis) => ({ side, layer, at_seconds, basis });
+  switch (execution.state) {
+    case "spawn_error": return failure("wrapper", "spawn_error");
+    case "not_started": return { side, layer: null, at_seconds: null, basis: "not_started" };
+    case "cancelled": return failure(null, "cancelled");
+    case "timed_out": return failure("wrapper", "parent_deadline");
+  }
+  // Only a single strictly parsed JSON object reaches keep() in the judge.
+  if (!result.diagnostic.details) return failure("wrapper", "invalid_receipt");
+  const receipt = strictJson(stdoutBytes.toString("utf8"));
+  const stage = receipt.transport_diagnostic?.stage;
+  if (stage === "wrapper") return failure("wrapper", "wrapper_deadline");
+  if (receipt.provider_failure?.http_status >= 400 || Number.isInteger(receipt.provider_failure?.provider_error_code) ||
+      receipt.http_status >= 400 || receipt.status === "quota_error") return failure("provider", "provider_failure");
+  if (["connect", "await_response_headers", "read_response_body"].includes(stage) || receipt.stream_error_detail) {
+    return failure("proxy", "transport");
+  }
+  if (receipt.cli_invoked === false) return failure("wrapper", "cli_not_invoked");
+  if (receipt.status === "timeout") return failure("cli", "request_timeout");
+  if (execution.exit_code !== 0 || execution.signal != null || receipt.exit_code !== 0 ||
+      (side === "zcode" && receipt.signal != null) || receipt.status !== "ok") return failure("cli", "cli_exit");
+  if (receipt.truncated !== false || receipt.complete !== true) return failure("provider", "output_truncated");
+  return null;
+}
+
 function evaluateSide(side, details) {
   const result = evaluateSideCore(side, details);
   result.coverage_declared = result.review ? coverageDeclared(result.review.summary) : null;
+  result.failure = sideFailure(side, details, result);
   return result;
 }
 
@@ -1022,7 +1150,7 @@ async function runReviewRound(inputs, { out, scenario, argv, envBase, operation,
   fs.mkdirSync(path.join(out, "tmp"), { mode: 0o700 });
   const backend = realBackend ? "real" : "fixture";
   const deadlineMs = realBackend ? realBackend.deadlineMs : fakeProcessMs;
-  const graceMs = realBackend ? 12000 : cancelGraceMs;
+  const graceMs = realBackend ? REAL_KILL_GRACE_SECONDS * 1000 : cancelGraceMs;
   const expected = {
     backend,
     materialBytes: inputs.materialBytes,
@@ -1227,7 +1355,7 @@ function writeRunInputs(out, { packetBytes, inputs }) {
   saveNew(path.join(out, "prompt.txt"), Buffer.from(inputs.prompt, "utf8"));
 }
 
-function writeRunRequest(out, { backend = "fixture", scenario, timeoutSeconds, maxTokens, argv, envKeys, nativeEntries, operation, versionProbe }) {
+function writeRunRequest(out, { backend = "fixture", scenario, materialKind, timeoutSeconds, maxTokens, argv, envKeys, nativeEntries, operation, versionProbe }) {
   const provenanceFiles = backend === "real" ? {
     "real-round.js": path.join(__dirname, "real-round.js"),
     "zcode-chat.js": PROVENANCE_FILES["zcode-chat.js"],
@@ -1249,6 +1377,7 @@ function writeRunRequest(out, { backend = "fixture", scenario, timeoutSeconds, m
     evidence_ids_sha256: sha256File(path.join(out, "evidence-ids.json")),
     prompt_sha256: sha256File(path.join(out, "prompt.txt")),
     backend, scenario, timeout_seconds: timeoutSeconds, max_tokens: maxTokens,
+    ...(materialKind !== undefined ? { material_kind: materialKind } : {}),
     ...(operation ? { operation } : {}),
     ...(backend === "real" ? { native_entries: nativeEntries, model_policy: REAL_MODEL_POLICY } : {}),
     ...(versionProbe ? { zcode_version_probe: versionProbe } : {}),
@@ -1268,7 +1397,7 @@ function archiveSideStreams(out, side, stdoutBytes, stderrBytes) {
   saveNew(path.join(out, `${side}-stderr.log`), stderrBytes);
 }
 
-function writeRunRecords(out, { backend = "fixture", scenario, timeoutSeconds, maxTokens, argv, envKeys, round, request, operation }) {
+function writeRunRecords(out, { backend = "fixture", scenario, materialKind, timeoutSeconds, maxTokens, argv, envKeys, round, request, operation }) {
   const warnings = materialWarnings(packetFrom(fs.readFileSync(path.join(out, "packet.json"), "utf8")));
   if (backend === "real") {
     const expected = Buffer.from(JSON.stringify(request, null, 2) + "\n", "utf8");
@@ -1276,7 +1405,7 @@ function writeRunRecords(out, { backend = "fixture", scenario, timeoutSeconds, m
       throw new Error("pre-dispatch request record is missing or has changed");
     }
   } else {
-    writeRunRequest(out, { backend, scenario, timeoutSeconds, maxTokens, argv, envKeys, operation });
+    writeRunRequest(out, { backend, scenario, materialKind, timeoutSeconds, maxTokens, argv, envKeys, operation });
   }
   for (const side of ["zcode", "mmx"]) {
     const record = round.executions[side];
@@ -1451,6 +1580,9 @@ function verifyRun(directory) {
     prompt_sha256: hash(promptBytes),
   };
   const replayProblems = [];
+  if (!compatible && (backend === "real" || request.material_kind !== undefined) && !MATERIAL_KINDS.includes(request.material_kind)) {
+    replayProblems.push("request.json material_kind missing or invalid");
+  }
   let inputs = null;
   try {
     inputs = buildRunPacket(packetBytes);
@@ -1520,6 +1652,9 @@ function verifyRun(directory) {
       const recorded = result.providers?.[side];
       if (!recorded) { replayProblems.push(`result.json missing provider ${side}`); continue; }
       const replayed = sides[side];
+      if (!compatible && JSON.stringify(recorded.failure) !== JSON.stringify(replayed.failure)) {
+        replayProblems.push(`${side}: failure disagrees with the archived execution and receipt`);
+      }
       if (recorded.eligible !== replayed.eligible) replayProblems.push(`${side}: eligible ${recorded.eligible} != replayed ${replayed.eligible}`);
       if (recorded.gate !== replayed.gate) replayProblems.push(`${side}: gate ${recorded.gate} != replayed ${replayed.gate}`);
       if (recorded.model_family !== replayed.model_family) replayProblems.push(`${side}: model_family ${recorded.model_family} != replayed ${replayed.model_family}`);
@@ -1550,6 +1685,21 @@ function verifyRun(directory) {
 // doctor
 // ---------------------------------------------------------------------------
 
+function parentDeadlineWarning() {
+  const { parentMarginSeconds } = loadSibling("zcode-mmx-review/scripts/real-round.js");
+  const margin = parentMarginSeconds(process.env.MMX_GLOBAL_SLOT, SUPERVISOR_MARGIN_SECONDS);
+  const profiles = Object.fromEntries(Object.entries(TIMEOUT_PROFILES).map(([name, seconds]) => [name, {
+    request_seconds: seconds, mmx_wrapper_seconds: seconds + MMX_WRAPPER_MARGIN_SECONDS, parent_seconds: seconds + margin,
+  }]));
+  return { name: "parent_deadline", profiles, kill_grace_seconds: REAL_KILL_GRACE_SECONDS,
+    note: "The entry process may run until parent_seconds plus the kill grace. Dispatch run in the background and follow with status --run." };
+}
+
+function doctorVerdict(checks) {
+  const first = checks.find(check => !check.ok);
+  return first ? { status: "failed", reason: first.reason } : { status: "ok" };
+}
+
 function doctorOffline(root = SKILLS) {
   const checks = [];
   const required = [
@@ -1573,7 +1723,7 @@ function doctorOffline(root = SKILLS) {
     const file = path.join(root, relative);
     let ok = true;
     try { if (fs.lstatSync(file).isSymbolicLink() || !fs.statSync(file).isFile()) ok = false; } catch { ok = false; }
-    checks.push({ name: `file:${relative}`, ok });
+    checks.push({ name: `file:${relative}`, ok, ...(!ok ? { reason: "dependency_missing" } : {}) });
   }
   try {
     const a = fs.readFileSync(path.join(root, "zcode/references/review-v1.schema.json"));
@@ -1590,9 +1740,15 @@ function doctorOffline(root = SKILLS) {
     require(path.join(root, "zcode/scripts/zcode-chat.js")).checkInstall();
     checks.push({ name: "zcode_check_install", ok: true });
   } catch { checks.push({ name: "zcode_check_install", ok: false }); }
+  const reasons = {
+    review_schema_byte_equal: "review_schema_mismatch",
+    zcode_release_version_matches_wrapper: "zcode_release_version_mismatch",
+    zcode_check_install: "zcode_install_mismatch",
+  };
+  for (const check of checks) if (!check.ok) check.reason ??= reasons[check.name];
   checks.push({ name: "cli", ok: true, result: "unchecked" });
   return {
-    status: checks.every(check => check.ok) ? "ok" : "failed",
+    ...doctorVerdict(checks), warnings: [parentDeadlineWarning()],
     mode: "offline", platform: process.platform, arch: process.arch, checks, profiles: TIMEOUT_PROFILES,
     real_api: "not_called",
     note: "proves only that the manifest matches local files; it does not vouch for provenance or CLI readiness",
@@ -1774,6 +1930,22 @@ function runOperation(args) {
   return Object.keys(operation).length ? operation : undefined;
 }
 
+function resolveMaterialKind(args) {
+  let inherited;
+  if (args.retryFrom) {
+    const prior = path.resolve(args.retryFrom);
+    const name = fs.existsSync(path.join(prior, "sharded-request.json")) ? "sharded-request.json" : "request.json";
+    inherited = readJsonFile(path.join(prior, name)).material_kind;
+    if (inherited !== undefined && args.materialKind !== undefined && args.materialKind !== inherited) {
+      fail("--material-kind differs from the retried run");
+    }
+  }
+  const kind = args.materialKind ?? inherited;
+  if (args.backend === "real" && kind === undefined) fail("--material-kind is required for a real run");
+  if (kind !== undefined && !MATERIAL_KINDS.includes(kind)) fail("--material-kind must be " + MATERIAL_KINDS.join("|"));
+  return kind;
+}
+
 function argsFrom(argv) {
   const action = argv[0];
   if (!["doctor", "run", "status", "verify", "pack", "validate-mmx"].includes(action)) fail(USAGE);
@@ -1782,8 +1954,8 @@ function argsFrom(argv) {
   const allowed = action === "doctor" ? ["--offline", "--runtime", "--json", "--mmx-bin-dir"]
     : action === "validate-mmx" ? ["--receipt", "--evidence-ids-file"]
     : ["status", "verify"].includes(action) ? ["--run"]
-    : ["--backend", "--scenario", "--packet", "--out", "--profile", "--timeout-seconds", "--max-tokens", "--max-shards", "--mmx-bin-dir", "--require-evidence", "--timeout-reason", "--separate-reason", "--retry-from", "--retry-reason"];
-  const names = { "--timeout-seconds": "timeout", "--max-tokens": "maxTokens", "--max-shards": "maxShards", "--mmx-bin-dir": "mmxBinDir",
+    : ["--backend", "--material-kind", "--scenario", "--packet", "--out", "--profile", "--timeout-seconds", "--max-tokens", "--max-shards", "--mmx-bin-dir", "--require-evidence", "--timeout-reason", "--separate-reason", "--retry-from", "--retry-reason"];
+  const names = { "--material-kind": "materialKind", "--timeout-seconds": "timeout", "--max-tokens": "maxTokens", "--max-shards": "maxShards", "--mmx-bin-dir": "mmxBinDir",
     "--require-evidence": "requireEvidence", "--timeout-reason": "timeoutReason", "--separate-reason": "separateReason", "--retry-from": "retryFrom", "--retry-reason": "retryReason" };
   const seen = new Set();
   for (let i = 1; i < argv.length; i++) {
@@ -1800,6 +1972,8 @@ function argsFrom(argv) {
     if (!args.backend) fail("--backend is required and has no default");
     if (!["fixture", "real"].includes(args.backend)) fail(`unsupported backend: ${args.backend}`);
     if (!args.packet || !args.out) fail("run requires --packet and --out");
+    if (args.materialKind !== undefined && !MATERIAL_KINDS.includes(args.materialKind)) fail("--material-kind must be " + MATERIAL_KINDS.join("|"));
+    if (args.backend === "real" && !args.retryFrom && !args.materialKind) fail("--material-kind is required for a real run");
     if (args.requireEvidence && !["goal", "change"].includes(args.requireEvidence)) fail("--require-evidence must be goal or change");
     if (args.backend === "fixture" && !args.scenario) fail("fixture requires --scenario");
     if (args.backend === "real" && args.scenario) fail("--scenario only applies to the fixture backend");
@@ -1857,20 +2031,78 @@ function runtimeReport(mmxBinDir) {
     report.checks.push(checkZcodeDefaultModel(env.zcode));
     for (const [side, proof] of Object.entries(proofs)) {
       const ok = proof.ok && /^[a-f0-9]{64}$/.test(proof.entry_sha256);
-      report.checks.push({ name: `runtime:${side}`, ...proof, ok, cli_invoked: false });
+      report.checks.push({ name: `runtime:${side}`, ...proof, ok, cli_invoked: false,
+        ...(!ok ? { reason: proof.reason || "missing_entry_fingerprint" } : {}) });
     }
     report.timeouts = {
       standalone: { zcode: zcodeDefaultTimeout, mmx_request: mmxProfile.request_timeout_seconds, mmx_wrapper: mmxProfile.wrapper_timeout_seconds },
       unified: { zcode: LIMITS.defaultTimeout, mmx_request: LIMITS.defaultTimeout,
-        mmx_wrapper: LIMITS.defaultTimeout + mmxWrapperMargin, parent_seconds: deadlineMs / 1000 },
+        mmx_wrapper: LIMITS.defaultTimeout + MMX_WRAPPER_MARGIN_SECONDS, parent_seconds: deadlineMs / 1000 },
     };
   } catch {
     report.checks.push({ name: "runtime", ok: false, reason: "invalid_runtime_selection", cli_invoked: false });
   }
   report.mode = "runtime_preflight";
-  report.status = report.checks.every(check => check.ok) ? "ok" : "failed";
+  Object.assign(report, doctorVerdict(report.checks));
   report.note = "Verifies local launch, model selection and request-budget prerequisites without invoking either provider CLI.";
   return report;
+}
+
+function newOutputDirectory(value) {
+  const out = path.resolve(value);
+  let exists, parent;
+  try {
+    exists = fs.lstatSync(out, { throwIfNoEntry: false });
+    parent = fs.statSync(path.dirname(out));
+  } catch { fail("--out requires an accessible existing parent directory"); }
+  if (exists) fail(`--out must be a new directory: ${out} already exists`);
+  if (!parent.isDirectory()) fail("--out requires an existing parent directory");
+  return out;
+}
+
+// Run every doctor --runtime check before dispatch, so a doctor failure is
+// always recorded by run with the same top-level reason.
+function requireRuntime(mmxBinDir) {
+  const report = runtimeReport(mmxBinDir);
+  const failed = report.checks.filter(check => !check.ok);
+  if (!failed.length) return;
+  const first = failed[0];
+  const model = first.name === "zcode:default_model";
+  const side = model ? "zcode" : first.name.startsWith("runtime:") ? first.name.slice(8) : null;
+  throw new PreflightError({ ...(model ? first : {}), side, reason: report.reason,
+    failed_checks: failed.map(({ name, reason }) => ({ name, reason })) });
+}
+
+function savePreflight(out, materialKind, error) {
+  const report = { status: "preflight_failed", round_status: "NOT_EVALUATED", review_gate: "NOT_EVALUATED",
+    native_requests: 0, side: error.side ?? null, reason: error.reason ?? "runtime_unavailable",
+    material_kind: materialKind, exit_code: 2 };
+  for (const field of ["dependency", "detail", "expected", "observed", "remediation", "version_probe", "failed_checks"]) {
+    if (error[field] !== undefined) report[field] = error[field];
+  }
+  fs.mkdirSync(out, { mode: 0o700 });
+  saveNew(path.join(out, "preflight.json"), JSON.stringify(report, null, 2) + "\n");
+  process.stdout.write(JSON.stringify(report) + "\n");
+  return report;
+}
+
+// Do not depend on argument parsing, shard planning or a partially loaded
+// wrapper when the install is broken. Never write into an existing directory.
+function dependencyFailure(argv) {
+  process.stderr.write(`error: dependency_missing: ${loadSibling.missing}\n`);
+  const single = flag => {
+    const i = argv.indexOf(flag);
+    if (i > 0 && i === argv.lastIndexOf(flag)) return argv[i + 1];
+  };
+  const out = single("--out");
+  if (argv[0] === "run" && single("--backend") === "real" && out && !out.startsWith("--")) {
+    const kind = single("--material-kind");
+    try {
+      savePreflight(newOutputDirectory(out), MATERIAL_KINDS.includes(kind) ? kind : null,
+        { reason: "dependency_missing", dependency: loadSibling.missing });
+    } catch { /* An unsafe path, a race or a failed write must not expose the path. */ }
+  }
+  return 2;
 }
 
 async function main(argv) {
@@ -1896,6 +2128,7 @@ async function main(argv) {
         process.stdout.write(`${check.ok ? "ok" : "FAIL"}  ${check.name}${detail ? "  " + detail : ""}\n`);
       }
       process.stdout.write(`profiles (seconds): default=${report.profiles.default} video=${report.profiles.video}\n`);
+      for (const warning of report.warnings) process.stdout.write(`WARN ${warning.name} ${JSON.stringify(warning)}\n`);
       process.stdout.write(`doctor: ${report.status} (${report.mode})\n`);
     }
     return report.status === "ok" ? 0 : 1;
@@ -1913,21 +2146,27 @@ async function main(argv) {
   }
   if (args.action === "run") {
     const real = args.backend === "real";
+    const out = newOutputDirectory(args.out);
     if (!real) {
       checkFixtureFile(SCENARIOS_FILE, path.dirname(SCENARIOS_FILE));
       const scenarios = readJsonFile(SCENARIOS_FILE);
       if (!Object.hasOwn(scenarios, args.scenario)) fail(`--scenario must name a key of tests/fixtures/backends/scenarios.json; got ${JSON.stringify(args.scenario)}`);
     }
-    const packetBytes = fs.readFileSync(args.packet);
-    const plan = real ? planRealReview(packetBytes, args.maxShards) : null;
-    const inputs = plan ? plan.input : buildRunPacket(packetBytes);
+    let packetBytes, plan, inputs, operation, materialKind;
+    try {
+      packetBytes = fs.readFileSync(args.packet);
+      plan = real ? planRealReview(packetBytes, args.maxShards) : null;
+      inputs = plan ? plan.input : buildRunPacket(packetBytes);
+    } catch (error) { fail(error.message); }
     if (args.requireEvidence) {
       const required = args.requireEvidence === "change" ? ["no_goal", "no_changes", "no_execution"] : ["no_goal"];
       const missing = inputs.warnings.filter(warning => required.includes(warning));
       if (missing.length) fail(`missing required v2 review evidence: ${missing.join(", ")}`);
     }
-    const out = path.resolve(args.out);
-    if (fs.existsSync(out)) fail(`--out must be a new directory: ${out} already exists`);
+    try {
+      operation = runOperation(args);
+      materialKind = resolveMaterialKind(args);
+    } catch (error) { fail(error.message); }
     const assembled = assembleInputs({
       materialPath: path.join(out, "material.txt"), idsPath: path.join(out, "evidence-ids.json"),
       promptPath: path.join(out, "prompt.txt"), timeoutSeconds: args.timeout, maxTokens: args.maxTokens,
@@ -1935,31 +2174,26 @@ async function main(argv) {
       zcodeOutputDir: real ? path.join(out, "zcode-artifacts") : undefined,
     });
     const argvBySide = { zcode: assembled.zcode.argv, mmx: assembled.mmx.argv };
-    const operation = runOperation(args);
-    const options = { backend: args.backend, out, scenario: args.scenario, timeoutSeconds: args.timeout,
+    const options = { backend: args.backend, out, scenario: args.scenario, materialKind, timeoutSeconds: args.timeout,
       maxTokens: args.maxTokens, argv: argvBySide, envBase: assembled.zcode.env, operation };
     let realBackend = null;
     if (real) {
       try {
         require("./release-lease.js").acquire(SKILLS);
+        requireRuntime(args.mmxBinDir);
         realBackend = require("./real-round.js").createRealBackend({ ...options, mmxBinDir: args.mmxBinDir }, requireModelSelection);
       } catch (error) {
-        const report = { status: "preflight_failed", round_status: "NOT_EVALUATED",
-          review_gate: "NOT_EVALUATED", native_requests: 0, side: error.side ?? null,
-          reason: error.reason ?? "runtime_unavailable",
-          ...(error.observed ? { observed: error.observed } : {}),
-          ...(error.version_probe ? { version_probe: error.version_probe } : {}), exit_code: 2 };
-        fs.mkdirSync(out, { mode: 0o700 });
-        saveNew(path.join(out, "preflight.json"), JSON.stringify(report, null, 2) + "\n");
-        process.stderr.write(`error: ${error.message}\n`);
-        process.stdout.write(JSON.stringify(report) + "\n");
+        const report = savePreflight(out, materialKind, error);
+        const prefix = report.side === "zcode" ? "ZCode preflight failed" : "preflight failed";
+        const detail = report.detail ? ` (${report.detail})` : "";
+        process.stderr.write(`error: ${prefix}: ${report.reason}${detail}. No model request dispatched.\n`);
         return report.exit_code;
       }
     }
     if (plan?.sharded) {
       const result = await require("./sharded-review.js").runShardedReview({
         packetBytes, out, maxShards: args.maxShards, timeoutSeconds: args.timeout, maxTokens: args.maxTokens, mmxBinDir: args.mmxBinDir,
-        nativeEntries: realBackend.nativeEntries, operation, modelSelection: realBackend.modelSelection,
+        nativeEntries: realBackend.nativeEntries, operation, materialKind, modelSelection: realBackend.modelSelection,
       });
       process.stdout.write(JSON.stringify(result) + "\n");
       return result.exit_code;
@@ -1994,6 +2228,7 @@ async function main(argv) {
 
 module.exports = {
   ENTRY_VERSION, ENTRY_COMPAT, LIMITS, USAGE, SKILLS, runtimeReport, checkZcodeDefaultModel,
+  MATERIAL_KINDS, resolveMaterialKind, readRunStatus,
   packetFrom, materialFrom, evidenceIdsFrom, buildRunPacket, assembleInputs,
   materialWarnings, tailUtf8, parsePatch, diffstatText, verifyChanges, coverageDeclared,
   family, evaluateSide, tally, runFixtureRound: runReviewRound, verifyRun, doctorOffline, argsFrom, ADJUDICATION_FILES,
@@ -2008,8 +2243,17 @@ if (require.main === module) {
     process.stderr.write(`error: ${String(error?.message ?? error)}\n`);
     process.exitCode = 2;
   });
-  main(process.argv.slice(2)).then(code => { process.exitCode = code ?? 0; })
+  const argv = process.argv.slice(2);
+  // sharded-review imports this entry, so resolve it only after exporting.
+  if (argv[0] === "run") {
+    for (const file of ["shard-coverage.js", "sharded-review.js", "real-round.js", "release-lease.js"]) {
+      loadSibling("zcode-mmx-review/scripts/" + file);
+    }
+  }
+  if (loadSibling.missing) process.exitCode = dependencyFailure(argv);
+  else main(argv).then(code => { process.exitCode = code ?? 0; })
     .catch(error => {
+      if (loadSibling.missing) { process.exitCode = dependencyFailure(argv); return; }
       process.stderr.write(`${error.usage ? "usage error: " : "error: "}${String(error?.message ?? error)}\n`);
       process.exitCode = error.usage ? 2 : 2;
     });

@@ -48,9 +48,14 @@ function setup(scenario, renderedBytes, entrypoint = runner) {
   const env = cleanEnv({ PATH: bin, HOME: home, USERPROFILE: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp, LANG: "C" });
   const provider = providerFixture(home);
   env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = provider.file;
-  const args = [...prefix, entrypoint, "run", "--backend", "real", "--packet", packet, "--out", out,
+  const args = [...prefix, entrypoint, "run", "--backend", "real", "--material-kind", "plan", "--packet", packet, "--out", out,
     "--timeout-seconds", "20", "--timeout-reason", "Bounded local fixture"];
   return { bin, out, env, args, entrypoint, provider };
+}
+
+function runtimeDoctor(box, extra = []) {
+  return spawnSync(process.execPath, [...box.args.slice(0, box.args.indexOf(box.entrypoint) + 1),
+    "doctor", "--runtime", "--json", ...extra], { env: box.env, encoding: "utf8", timeout: 30000 });
 }
 
 function attempts(bin, side) {
@@ -59,7 +64,10 @@ function attempts(bin, side) {
 }
 
 function assertPrivate(run, child) {
-  const absent = bytes => assert.equal(bytes.includes(run.provider.secret), false, "provider secret escaped");
+  const absent = bytes => {
+    assert.equal(bytes.includes(run.provider.secret), false, "provider secret escaped");
+    assert.equal(bytes.includes(run.provider.file), false, "provider path escaped");
+  };
   absent(child.stdout);
   absent(child.stderr);
   function walk(dir) {
@@ -194,7 +202,7 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
 }, () => {
   test("default, video and explicit overrides preserve the effective timeout and reason", () => {
     const { argsFrom } = require(runner);
-    const options = ["run", "--backend", "real", "--packet", "fixture", "--out", "unused"];
+    const options = ["run", "--backend", "real", "--material-kind", "plan", "--packet", "fixture", "--out", "unused"];
     assert.deepEqual(argsFrom(options), argsFrom([...options, "--profile", "default"]));
     assert.equal(argsFrom(options).timeout, 500);
     assert.throws(() => argsFrom([...options, "--profile", "unknown"]), /--profile/);
@@ -229,28 +237,58 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     const box = setup({});
     const { file, selection, config } = box.provider;
     const env = { ...box.env, ZCODE_DATA_BASE_DIR: box.bin };
-    for (const value of ["low", undefined]) {
-      selection.options.reasoningLevel = value;
+    for (const options of [{ reasoningLevel: "none" }, { reasoningLevel: "minimal" }, { reasoningLevel: "low" },
+      { reasoningLevel: "medium" }, { reasoningLevel: "high" }, { reasoningLevel: "xhigh" },
+      { reasoningLevel: undefined }, { reasoningLevel: null }, undefined]) {
+      selection.options = options;
       fs.writeFileSync(file, JSON.stringify(config));
       const check = checkZcodeDefaultModel(env);
       assert.equal(check.ok, true);
+      assert.equal(check.reason, undefined);
+      assert.equal(check.detail, undefined);
       assert.equal(check.warning, "zcode_reasoning_level_not_max");
-      assert.equal(check.observed.reasoning_level, value ?? null);
+      assert.deepEqual(check.expected, { model_id: "GLM-5.4", reasoning_level: "max" });
+      assert.equal(check.observed.reasoning_level, options?.reasoningLevel ?? null);
+      assert.ok(check.remediation.length);
       assert.equal(check.observed.source, "env");
     }
+    selection.options = { reasoningLevel: "max" };
+    fs.writeFileSync(file, JSON.stringify(config));
+    const best = checkZcodeDefaultModel(env);
+    assert.equal(best.ok, true);
+    assert.equal(best.warning, undefined);
+    assert.equal(best.remediation, undefined);
     const fallback = checkZcodeDefaultModel({ ZCODE_DATA_BASE_DIR: box.env.HOME });
     assert.equal(fallback.observed.source, "default");
     assert.equal(fallback.ok, true);
   });
 
-  for (const fault of ["mismatch", "missing model", "missing provider", "nested object", "invalid JSON",
-    "duplicate key", "bad UTF-8", "oversize", "unavailable"]) {
-    test("selection fails before even a native --version invocation: " + fault, () => {
+  for (const [fault, detail] of [
+    ["mismatch"], ["secret model"], ["prefixed secret model"], ["secret provider"], ["secret reasoning"],
+    ["missing model", "invalid_selection"], ["missing provider", "invalid_selection"], ["scalar options", "invalid_selection"],
+    ["array options", "invalid_selection"], ["empty reasoning", "invalid_selection"],
+    ["missing selection", "invalid_selection"], ["nested object", "invalid_selection"], ["invalid JSON", "invalid_json"],
+    ["duplicate key", "invalid_json"], ["bad UTF-8", "invalid_utf8"], ["oversize", "too_large"], ["unavailable", "not_found"],
+    ["non-directory parent", "not_found"], ["directory", "not_regular_file"], ["empty", "empty"],
+    ["permission", "permission_denied"], ["read error", "io_error"], ["short read", "changed_during_read"],
+    ["size change", "changed_during_read"],
+  ]) {
+    test("selection fails before even a native --version invocation: " + fault, {
+      skip: fault === "permission" && process.getuid?.() === 0 && "root can read mode 000",
+    }, () => {
       const box = setup({});
       const { file, config, selection, secret } = box.provider;
-      if (fault === "mismatch") selection.modelId = "GLM-5.3-Flash";
+      if (!detail) selection.modelId = "GLM-5.3-Flash";
+      if (fault === "secret model") selection.modelId = secret;
+      if (fault === "prefixed secret model") selection.modelId = "GLM-" + secret;
+      if (fault === "secret provider") selection.providerId = secret;
+      if (fault === "secret reasoning") selection.options.reasoningLevel = secret;
       if (fault === "missing model") delete selection.modelId;
       if (fault === "missing provider") delete selection.providerId;
+      if (fault === "scalar options") selection.options = "max";
+      if (fault === "array options") selection.options = ["max"];
+      if (fault === "empty reasoning") selection.options.reasoningLevel = " ";
+      if (fault === "missing selection") delete config.config.defaultModelSelection;
       if (fault === "nested object") selection.options.reasoningLevel = { apiKey: secret };
       let bytes = JSON.stringify(config);
       if (fault === "invalid JSON") bytes = '{"bad":' + secret + '!';
@@ -258,18 +296,57 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
       if (fault === "bad UTF-8") bytes = Buffer.concat([Buffer.from(bytes), Buffer.from([255])]);
       if (fault === "oversize") bytes = bytes.padEnd(1024 * 1024 + 1, " ");
       if (fault === "unavailable") box.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = file + ".absent";
+      if (fault === "non-directory parent") box.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = path.join(file, "child");
+      if (fault === "directory") box.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = path.dirname(file);
+      if (fault === "empty") bytes = "";
       fs.writeFileSync(file, bytes);
+      if (fault === "permission") fs.chmodSync(file, 0);
+      if (["read error", "short read", "size change"].includes(fault)) {
+        const preload = path.join(box.bin, "read-fault.cjs");
+        fs.writeFileSync(preload, [
+          'const fs = require("node:fs"), { openSync, readSync, fstatSync } = fs;',
+          'let selected, read = false;',
+          'fs.openSync = (name, ...args) => { const fd = openSync(name, ...args);',
+          '  if (name === process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE) selected = fd; return fd; };',
+          'fs.readSync = (fd, ...args) => {',
+          '  if (fd === selected) { read = true;',
+          fault === "read error" ? '    throw { code: "EIO", get message() { throw Error("message accessed"); } };' : '',
+          fault === "short read" ? '    return 0;' : '',
+          '  } return readSync(fd, ...args); };',
+          fault === "size change" ? 'fs.fstatSync = fd => { const s = fstatSync(fd); if (fd === selected && read) s.size++; return s; };' : '',
+        ].join("\n"));
+        box.args.unshift("--require", preload);
+      }
       const flag = path.join(box.bin, "invoked");
       const stub = path.join(box.bin, "zcode");
       fs.writeFileSync(stub, fs.readFileSync(stub, "utf8").replace(/^require\(/m,
         "require('node:fs').writeFileSync(" + JSON.stringify(flag) + ",'started'); require("));
+      const doctor = runtimeDoctor(box);
+      assert.equal(doctor.status, 1);
+      const check = JSON.parse(doctor.stdout).checks.find(check => check.name === "zcode:default_model");
       const child = spawnSync(process.execPath, box.args, { env: box.env, encoding: "utf8", timeout: 30000 });
       assertPrivate(box, child);
+      assertPrivate(box, doctor);
       assert.equal(child.status, 2);
       const report = JSON.parse(child.stdout);
       assert.deepEqual(report, json(path.join(box.out, "preflight.json")));
       assert.equal(report.status, "preflight_failed");
-      assert.equal(report.reason, fault === "mismatch" ? "zcode_default_model_mismatch" : "zcode_model_selection_unreadable");
+      assert.equal(report.reason, !detail ? "zcode_default_model_mismatch" : "zcode_model_selection_unreadable");
+      assert.equal(JSON.parse(doctor.stdout).reason, report.reason);
+      assert.equal(report.detail, detail);
+      assert.deepEqual(report.expected, { model_id: "GLM-5.4", reasoning_level: "max" });
+      assert.ok(Array.isArray(report.remediation) && report.remediation.length);
+      for (const key of ["reason", "detail", "observed", "expected", "remediation"]) assert.deepEqual(report[key], check[key]);
+      assert.equal(child.stderr, "error: ZCode preflight failed: " + report.reason +
+        (detail ? " (" + detail + ")" : "") + ". No model request dispatched.\n");
+      if (fault.endsWith("secret model")) assert.equal(report.observed.model_id, "unlisted");
+      if (fault === "secret provider") assert.equal(report.observed.provider_id, "unlisted");
+      if (fault === "secret reasoning") assert.equal(report.observed.reasoning_level, "unlisted");
+      // An unreadable selection was never observed, so nothing is reported for it.
+      if (detail) {
+        assert.deepEqual([report.observed.provider_id, report.observed.model_id, report.observed.reasoning_level],
+          [null, null, null]);
+      }
       assert.equal(report.observed.source, "env");
       if (fault === "mismatch") assert.equal(report.observed.model_id, "GLM-5.3-Flash");
       assert.equal(report.native_requests, 0);
@@ -300,6 +377,121 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     fs.renameSync(dir, dir + "-moved");
     fs.symlinkSync("zcode-artifacts-moved", dir);
     assert.equal(JSON.parse(verify(run).stdout).integrity, "corrupt");
+  });
+
+  test("unlisted provider and reasoning stay masked in a successful selection record", () => {
+    const box = setup({});
+    const { file, config, selection, secret } = box.provider;
+    selection.providerId = selection.options.reasoningLevel = secret;
+    fs.writeFileSync(file, JSON.stringify(config));
+    const doctor = runtimeDoctor(box);
+    assert.equal(doctor.status, 0);
+    const check = JSON.parse(doctor.stdout).checks.find(c => c.name === "zcode:default_model");
+    assert.equal(check.ok, true);
+    assert.equal(check.warning, "zcode_reasoning_level_not_max");
+    assert.ok(check.remediation.length);
+    assert.deepEqual(check.observed, { source: "env", provider_id: "unlisted", model_id: "GLM-5.4", reasoning_level: "unlisted" });
+    const child = spawnSync(process.execPath, box.args, { env: box.env, encoding: "utf8", timeout: 30000 });
+    assertPrivate(box, doctor);
+    assertPrivate(box, child);
+    const { checked_at, ...observed } = json(path.join(box.out, "zcode-model-selection.json"));
+    assert.ok(Number.isFinite(Date.parse(checked_at)));
+    assert.deepEqual(observed, check.observed);
+    assert.equal(child.status, 0);
+  });
+
+  for (const [reason, first] of [
+    ["dependency_missing", "file:zcode-mmx-review/scripts/goal-check.js"],
+    ["review_schema_mismatch", "review_schema_byte_equal"],
+    ["zcode_release_version_mismatch", "zcode_release_version_matches_wrapper"],
+    ["zcode_install_mismatch", "zcode_check_install"],
+    ["zcode_default_model_mismatch", "zcode:default_model"],
+    ["zcode_model_selection_unreadable", "zcode:default_model"],
+    ["cli_missing", "runtime:zcode"],
+    ["invalid_runtime_selection", "runtime"],
+  ]) {
+    test("doctor and real preflight agree before native dispatch: " + reason, () => {
+      const skills = fs.mkdtempSync(path.join(os.tmpdir(), "zmx-checks-"));
+      for (const skill of ["zcode", "mmx", "zcode-mmx-review"]) {
+        fs.cpSync(path.join(SKILLS, skill), path.join(skills, skill), {
+          recursive: true, filter: file => reason !== "dependency_missing" || file !== path.join(SKILLS, first.slice(5)),
+        });
+      }
+      const box = setup({}, undefined, path.join(skills, "zcode-mmx-review/scripts/review-run.js"));
+      const marker = path.join(skills, "zcode/.zcode-release.json");
+      const extra = [];
+      switch (reason) {
+        case "review_schema_mismatch": fs.appendFileSync(path.join(skills, "mmx/references/review-v1.schema.json"), "\n"); break;
+        case "zcode_release_version_mismatch": fs.writeFileSync(marker, JSON.stringify({ ...json(marker), version: "9.9.9" })); break;
+        case "zcode_install_mismatch": fs.appendFileSync(path.join(skills, "zcode/SKILL.md"), "changed"); break;
+        case "zcode_default_model_mismatch":
+          box.provider.selection.modelId = "GLM-5.3";
+          fs.writeFileSync(box.provider.file, JSON.stringify(box.provider.config));
+          break;
+        case "zcode_model_selection_unreadable": fs.writeFileSync(box.provider.file, "{"); break;
+        case "cli_missing": box.env.PATH = ""; break;
+        case "invalid_runtime_selection": extra.push("--mmx-bin-dir", box.env.HOME); break;
+      }
+      const doctor = runtimeDoctor(box, extra);
+      assert.equal(doctor.status, 1, doctor.stderr);
+      const report = JSON.parse(doctor.stdout);
+      assert.equal(report.reason, reason);
+      const failed = report.checks.filter(c => !c.ok).map(({ name, reason }) => ({ name, reason }));
+      assert.deepEqual(failed[0], { name: first, reason });
+      assert.ok(failed.every(c => c.reason));
+      const child = spawnSync(process.execPath, [...box.args, ...extra], { env: box.env, encoding: "utf8", timeout: 30000 });
+      assert.equal(child.status, 2, child.stderr);
+      assert.equal(child.stdout.trim().split("\n").length, 1);
+      const record = JSON.parse(child.stdout);
+      assert.deepEqual(record, json(path.join(box.out, "preflight.json")));
+      assert.deepEqual(fs.readdirSync(box.out), ["preflight.json"]);
+      assert.equal(fs.statSync(box.out).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(path.join(box.out, "preflight.json")).mode & 0o777, 0o600);
+      assert.equal(record.reason, reason);
+      assert.equal(record.status, "preflight_failed");
+      assert.equal(record.native_requests, 0);
+      assert.equal(record.exit_code, 2);
+      assert.equal(record.material_kind, "plan");
+      assert.deepEqual(record.failed_checks, failed);
+      assert.ok(!child.stdout.includes(skills) && !child.stdout.includes(box.bin));
+      assertPrivate(box, child);
+      for (const side of ["zcode", "mmx"]) assert.equal(attempts(box.bin, side).length, 0);
+    });
+  }
+
+  for (const fault of ["absent", "invalid", "duplicate"]) {
+    test("material kind usage rejection before dispatch: " + fault, () => {
+      const box = setup({});
+      const i = box.args.indexOf("--material-kind");
+      if (fault === "absent") box.args.splice(i, 2);
+      if (fault === "invalid") box.args[i + 1] = "Video";
+      if (fault === "duplicate") box.args.push("--material-kind", "other");
+      const child = spawnSync(process.execPath, box.args, { env: box.env, encoding: "utf8", timeout: 30000 });
+      assert.equal(child.status, 2);
+      assert.match(child.stderr, /^usage error: .*--material-kind/);
+      assert.equal(fs.existsSync(box.out), false);
+      for (const side of ["zcode", "mmx"]) assert.equal(attempts(box.bin, side).length, 0);
+    });
+  }
+
+  test("a current real request must replay with a valid material_kind even when resealed", () => {
+    const { run, result } = runCase({}, 0, "PASS", "COMPLETED");
+    const file = path.join(run.out, "request.json");
+    const request = json(file);
+    assert.equal(request.material_kind, "plan");
+    assert.equal(request.operation.material_kind, undefined);
+    assert.equal(result.material_kind, undefined);
+    const manifest = path.join(run.out, "record-manifest.json");
+    const records = json(manifest);
+    for (const material_kind of [undefined, "invalid"]) {
+      const bytes = JSON.stringify({ ...request, material_kind });
+      fs.writeFileSync(file, bytes);
+      records.files["request.json"] = createHash("sha256").update(bytes).digest("hex");
+      fs.writeFileSync(manifest, JSON.stringify(records));
+      const replay = verifyRun(run.out);
+      assert.equal(replay.replay, "mismatch");
+      assert.ok(replay.problems.some(problem => problem.includes("material_kind")));
+    }
   });
 
   function archivedRun(run, version, code, withSelection = version === "0.5.0") {
@@ -386,6 +578,7 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     assert.deepEqual(report.profiles, { default: 500, video: 900 });
     assert.deepEqual(report.checks.find(c => c.name === "zcode:default_model"), {
       name: "zcode:default_model", ok: true,
+      expected: { model_id: "GLM-5.4", reasoning_level: "max" },
       observed: { source: "env", provider_id: "bigmodel-api", model_id: "GLM-5.4", reasoning_level: "max" },
     });
     assert.ok(!(checked.stdout + checked.stderr).includes(box.provider.secret));
@@ -478,7 +671,9 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
       let clock = 0;
       cp.spawnSync = (file, args, opts) => {
         const result = sync(file, args, isolated(opts));
-        if (args.includes("--version")) { clock += 45000; append(["version", clock]); }
+        if (args.includes("--version") && !args.some(arg => arg.endsWith("zcode-chat.js"))) {
+          clock += 45000; append(["version", clock]);
+        }
         return result;
       };
       cp.spawn = (file, args, opts) => {
@@ -614,6 +809,13 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     const next = run.out + "-next";
     const args = [...run.args];
     args[args.indexOf("--out") + 1] = next;
+    args.splice(args.indexOf("--material-kind"), 2);
+    const conflict = spawnSync(process.execPath, [...args, "--material-kind", "other",
+      "--retry-from", run.out, "--retry-reason", "Offline conflict"], { env: run.env, encoding: "utf8", timeout: 30000 });
+    assert.equal(conflict.status, 2);
+    assert.match(conflict.stderr, /--material-kind differs from the retried run/);
+    assert.equal(fs.existsSync(next), false);
+    for (const side of ["zcode", "mmx"]) assert.equal(attempts(run.bin, side).length, 1);
     const packetFile = args[args.indexOf("--packet") + 1];
     fs.writeFileSync(packetFile, JSON.stringify({ facts: [{ id: "F1", text: "revised evidence F1" }] }));
     const child = spawnSync(process.execPath, [...args, "--retry-from", run.out, "--retry-reason", "Reviewed new evidence"], {
@@ -621,6 +823,7 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     });
     assert.equal(child.status, 0, child.stdout + child.stderr);
     const operation = json(path.join(next, "result.json")).operation;
+    assert.equal(json(path.join(next, "request.json")).material_kind, "plan");
     assert.deepEqual(operation.retry, {
       reason: "Reviewed new evidence",
       previous_manifest_sha256: createHash("sha256").update(originals[0]).digest("hex"),

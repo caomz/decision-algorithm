@@ -13,7 +13,7 @@ const { createHash } = require("node:crypto");
 const { once } = require("node:events");
 const { setTimeout: delay } = require("node:timers/promises");
 const { prepareShardedReview, verifyShardedReview } = require("../scripts/sharded-review.js");
-const { buildRunPacket, ENTRY_COMPAT, runOperation, verifyRun } = require("../scripts/review-run.js");
+const { buildRunPacket, ENTRY_COMPAT, runOperation, verifyRun, resolveMaterialKind } = require("../scripts/review-run.js");
 const mmxFixture = require("../../mmx/tests/fixtures/native-budget-fixture.cjs");
 
 const runner = path.resolve(__dirname, "../scripts/review-run.js");
@@ -88,7 +88,7 @@ function setup(action = "pass", maxShards = 2, input = raw) {
   env.ZCODE_DATA_BASE_DIR = home;
   const packet = path.join(root, "input.json"), out = path.join(root, "审核 归档");
   fs.writeFileSync(packet, input);
-  const args = [runner, "run", "--backend", "real", "--packet", packet, "--out", out,
+  const args = [runner, "run", "--backend", "real", "--material-kind", "video", "--packet", packet, "--out", out,
     "--timeout-seconds", "20", "--timeout-reason", "Bounded local fixture", "--max-shards", String(maxShards)];
   return { root, bin, out, env, args };
 }
@@ -207,6 +207,9 @@ describe("shard orchestration with isolated native CLI fixtures", {
     const review = result(box, 0);
     count(box, ["S-0001", "S-0002"]);
     const parent = json(path.join(box.out, "sharded-request.json"));
+    assert.equal(parent.material_kind, "video");
+    assert.equal(review.material_kind, undefined);
+    assert.equal(parent.operation.material_kind, undefined);
     assert.equal(parent.timeout_seconds, 900);
     assert.match(parent.operation.timeout_reason, /^profile=video/);
     assert.equal(review.operation.timeout_reason, parent.operation.timeout_reason);
@@ -214,6 +217,7 @@ describe("shard orchestration with isolated native CLI fixtures", {
     for (const shard of review.shards) {
       const root = path.join(box.out, "parts", shard.id, "run");
       const request = json(path.join(root, "request.json"));
+      assert.equal(request.material_kind, parent.material_kind);
       assert.equal(request.timeout_seconds, 900);
       assert.equal(request.operation.timeout_reason, parent.operation.timeout_reason);
       assert.equal(request.argv.mmx[request.argv.mmx.indexOf("--wrap-timeout") + 1], "930");
@@ -225,6 +229,27 @@ describe("shard orchestration with isolated native CLI fixtures", {
     fs.appendFileSync(path.join(box.out, "parts/S-0002/run/zcode-artifacts/stderr.log"), "change");
     assert.equal(verifyShardedReview(box.out).integrity, "corrupt");
   });
+  test("sharded retries inherit the kind and resealed parent removals, invalid kinds and child conflicts mismatch", () => {
+    const box = setup();
+    result(box, 0);
+    const retry = { backend: "real", retryFrom: box.out, retryReason: "local fixture" };
+    assert.ok(runOperation(retry).retry);
+    assert.equal(resolveMaterialKind(retry), "video");
+    assert.throws(() => resolveMaterialKind({ ...retry, materialKind: "plan" }), /--material-kind differs/);
+    const file = path.join(box.out, "sharded-request.json"), parent = json(file);
+    const manifest = path.join(box.out, "record-manifest.json"), record = json(manifest);
+    for (const material_kind of [undefined, "invalid", "plan"]) {
+      const bytes = JSON.stringify({ ...parent, material_kind });
+      fs.writeFileSync(file, bytes);
+      record.files["sharded-request.json"] = createHash("sha256").update(bytes).digest("hex");
+      fs.writeFileSync(manifest, JSON.stringify(record));
+      const verified = verifyShardedReview(box.out);
+      assert.equal(verified.replay, "mismatch");
+      assert.ok(verified.problems.some(p => p.includes("material_kind")));
+    }
+    count(box, ["S-0001", "S-0002"]);
+  });
+
   test("all children replay, preserve proofs and never resubmit an existing directory", () => {
     const box = setup();
     const pass = result(box, 0);
