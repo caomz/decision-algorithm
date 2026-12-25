@@ -88,7 +88,9 @@ node <ZCODE_SKILL_DIR>/scripts/zcode-batch.js --prompt-file <f1> [--prompt-file 
 
 ## 执行与结果
 
-独立 ZCode wrapper 默认 1200 秒，回执记录生效的 `timeout_seconds`。统一 Mac 入口默认给两侧各 500 秒，`--profile video` 给两侧各 900 秒，MMX wrapper 再保留 30 秒。评审规模请求可用持久后台 job 或 batch。`--output-dir` 指向尚不存在的目录，用于保存输入、原始运行流、stderr、启动指纹和 `receipt.json`。省略时创建私有临时目录。统一入口固定审核模型，真实派发前检查对应的 provider 是否可用，单轮证据存入 `<out>/zcode-artifacts/`。
+独立 ZCode wrapper 默认 1200 秒，回执记录生效的 `timeout_seconds`。统一 Mac 入口默认给两侧各 500 秒，`--profile video` 给两侧各 900 秒，MMX wrapper 再保留 30 秒。评审规模请求可用持久后台 job 或 batch。`--output-dir` 指向尚不存在的目录，用于保存输入、`stdout.ndjson.gz`、`stderr.log`、启动指纹和 `receipt.json`。省略时创建私有临时目录。统一入口固定审核模型，真实派发前检查对应的 provider 是否可用，单轮证据存入 `<out>/zcode-artifacts/`。
+
+在证据目录用 `gzip -dc stdout.ndjson.gz` 查看 CLI 原始输出。每 1 MiB 或 5 秒刷出一次，包装器被强杀时可取回到最后一次刷出的内容。回执的 `raw_stdout` 记录文件名 `file`、原始字节数 `bytes`、原文摘要 `sha256`、压缩字节数 `compressed_bytes` 和严格读回校验结果 `complete`。
 
 1.7.0 将 CLI 的 HOME 放在系统临时目录下的私有 `zcode-home-*`，路径记入 `launch.json` 的 `scratch_home`。子进程退出后，包装器核对并移除本轮创建的 macOS 钥匙串链接。`auth_link_removed` 为 `true` 表示已移除，`false` 表示未能安全移除，`null` 表示未建链接。其余 HOME 内容留给存储生命周期管理。回执的 `requested_reasoning_level` 和 `effective_reasoning_level` 仅取自主回合请求事件，缺失记 `null`。
 
@@ -98,6 +100,6 @@ node <ZCODE_SKILL_DIR>/scripts/zcode-batch.js --prompt-file <f1> [--prompt-file 
 - `--prompt-file` 是 wrapper 接口。CLI 接收固定短 `--prompt` 与完整私有 `--attach`，不再把正文写进子进程参数；仍仅传获准的非敏感材料。包装器直接启动原生进程。模型身份来自原生事件；输出预算由包装器在传输边界核对。
 - `status=ok` 要求实际模型请求事件、成功回合、唯一末尾 result、身份一致、零工具调用、完整结束及零 CLI 退出码。缺失模型或结束原因不能由配置推断。`usage` 缺失保持 `null`。
 - `review_gate=PASS|FAIL|NOT_EVALUATED` 独立于传输状态；有效返回可能发现 P1 缺陷而给出 `FAIL`。呈现外部发现、证据缺口、本地处置及原文链接。
-- 截断、未知终态、工具违规、超时、认证/额度错误或协议错误如实报告，原始流留在私有目录。失败不自动重试。stderr 不原样复制到公开错误提示。
+- 截断、未知终态、工具违规、超时、认证/额度错误或协议错误如实报告，`stdout.ndjson.gz` 留在私有目录。失败不自动重试。stderr 不原样复制到公开错误提示。
 
 当前适配 ZCode `0.17.1`（本机 `zcode --version` 输出两行，取其中的 `zcode-runtime` 版本）。真实验收结论以对应完整回执为准。其他版本先按参考文档重新验收，不降级权限继续调用。独立安装清单存在时调用前核对文件哈希；清单按 LF 归一化内容计算，Mac 与 Windows 共用同一份。安装到新会话后，Codex 使用 `$zcode`，Claude 使用 `/zcode`。

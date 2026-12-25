@@ -4,6 +4,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const zlib = require("node:zlib");
 const { createHash } = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 const { buildPrompt, validateReview, validateIds, strictJson } = require("./review.js");
@@ -20,6 +21,7 @@ const DEFAULT_TIMEOUT_SECONDS = 1200;
 const CLI_MODES = Object.freeze(["plan", "guarded"]);
 const DEFAULT_MODE = Object.freeze({ win32: "guarded" });
 const MAX_BYTES = 64 * 1024 * 1024;
+const RAW_STDOUT = "stdout.ndjson.gz";
 // MAC-08: argv contains only a fixed short instruction. The COMPLETE rendered
 // prompt (including review rules, schema and evidence IDs) always travels via
 // one private UTF-8 attachment, regardless of its size.
@@ -49,6 +51,80 @@ function atomicJson(file, value) {
   privateWrite(temporary, JSON.stringify(value, null, 2) + "\n");
   fs.renameSync(temporary, file);
 }
+
+function readRawStream(file) {
+  const compressed = fs.readFileSync(file);
+  const options = { maxOutputLength: MAX_BYTES };
+  try {
+    return { complete: true, data: zlib.gunzipSync(compressed, options), compressed_bytes: compressed.length };
+  } catch {
+    // A killed writer can leave a readable prefix without a gzip trailer.
+    let data;
+    try { data = zlib.gunzipSync(compressed, { ...options, finishFlush: zlib.constants.Z_SYNC_FLUSH }); }
+    catch { data = Buffer.alloc(0); }
+    return { complete: false, data, compressed_bytes: compressed.length };
+  }
+}
+
+function openRawStream(file, { flushBytes = 1024 * 1024, flushMs = 5000, onError } = {}) {
+  const fd = fs.openSync(file, "wx", 0o600);
+  const gzip = zlib.createGzip();
+  const output = fs.createWriteStream(null, { fd });
+  const closed = new Promise(resolve => output.once("close", resolve));
+  const hash = createHash("sha256");
+  let bytes = 0, pending = 0, failed = false, result;
+  const timer = setInterval(flush, flushMs);
+  timer.unref();
+
+  function failStream(error) {
+    if (failed) return;
+    failed = true;
+    clearInterval(timer);
+    gzip.destroy();
+    output.destroy();
+    onError?.(error);
+  }
+  gzip.on("error", failStream);
+  output.on("error", failStream);
+  gzip.pipe(output);
+
+  function flush() {
+    if (!pending || failed || result) return;
+    pending = 0;
+    gzip.flush(zlib.constants.Z_SYNC_FLUSH);
+  }
+  function write(buffer) {
+    if (failed || result) return;
+    bytes += buffer.length;
+    hash.update(buffer);
+    for (let offset = 0; offset < buffer.length;) {
+      const size = Math.min(flushBytes - pending, buffer.length - offset);
+      gzip.write(buffer.subarray(offset, offset + size));
+      offset += size;
+      pending += size;
+      if (pending === flushBytes) flush();
+    }
+  }
+  function finish() {
+    if (result) return result;
+    clearInterval(timer);
+    result = closed.then(() => {
+      const sha256 = hash.digest("hex");
+      const record = { file: RAW_STDOUT, bytes, sha256, compressed_bytes: output.bytesWritten, complete: false };
+      try {
+        const read = readRawStream(file);
+        record.compressed_bytes = read.compressed_bytes;
+        record.complete = !failed && read.complete && read.data.length === bytes &&
+          createHash("sha256").update(read.data).digest("hex") === sha256;
+      } catch (error) { failStream(error); }
+      return record;
+    });
+    if (!failed) gzip.end();
+    return result;
+  }
+  return { write, finish };
+}
+
 function decodeInputBytes(bytes) {
   if (!bytes.length || bytes.includes(0)) fail("input_error");
   try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
@@ -497,7 +573,7 @@ async function main(argv, deps = {}) {
     try { return await terminateTree(child); }
     finally { mark("cleanup_finished"); }
   };
-  let child;
+  let child, finishStreams;
   let directory, authLink;
   let budgetDir, budgetPolicy, parser;
   let signalCancelled = false;
@@ -586,8 +662,31 @@ async function main(argv, deps = {}) {
         delivery: { method: "attachment", prompt_sha256: createHash("sha256").update(attachmentBytes).digest("hex") },
       }) + "\n");
     }
-    const stdoutFd = fs.openSync(path.join(directory, "stdout.ndjson"), "wx", 0o600);
-    const stderrFd = fs.openSync(path.join(directory, "stderr.log"), "wx", 0o600);
+    let pending = "", bytes = 0, limitReached = false, problem = null, termination, stderrFd;
+    const stop = status => {
+      if (problem) return;
+      problem = status;
+      if (child) termination = observeCleanup(child);
+    };
+    const reserve = data => {
+      if (limitReached) return false;
+      if (bytes + data.length > MAX_BYTES) {
+        limitReached = true;
+        stop("output_limit");
+        return false;
+      }
+      bytes += data.length;
+      return true;
+    };
+    const raw = openRawStream(path.join(directory, RAW_STDOUT), { onError: () => stop("io_error") });
+    finishStreams = async () => {
+      receipt.raw_stdout = await raw.finish();
+      if (!receipt.raw_stdout.complete) stop("io_error");
+      if (stderrFd !== undefined) {
+        try { fs.closeSync(stderrFd); } catch { stop("io_error"); }
+      }
+    };
+    stderrFd = fs.openSync(path.join(directory, "stderr.log"), "wx", 0o600);
     parser = new EventParser();
     const accept = line => {
       parser.accept(line);
@@ -595,7 +694,6 @@ async function main(argv, deps = {}) {
       if (parser.result) mark("result_event_parsed");
     };
     const decoder = new TextDecoder("utf-8", { fatal: true });
-    let pending = "", bytes = 0, problem = null, termination;
     budgetDir = path.join(directory, "request-budget");
     fs.mkdirSync(budgetDir, { mode: 0o700 });
     const cliArgs = ["--require", budgetPolicy.preload, ...launch.prefix, "--prompt", args.mode === "chat" ? ATTACHED_PROMPT : ATTACHED_REVIEW, "--attach", attachedFile,
@@ -613,15 +711,14 @@ async function main(argv, deps = {}) {
     receipt.cli_invoked = Boolean(child.pid);
     child.once("exit", () => mark("child_exit"));
     progress("running");
-    const stop = status => { if (!problem) { problem = status; termination = observeCleanup(child); } };
     const timeout = setTimeout(() => stop("timeout"), args.timeout * 1000);
     const onSignal = () => stop("cancelled");
     process.once("SIGINT", onSignal); process.once("SIGTERM", onSignal);
     child.stdout.on("data", data => {
       mark("first_stdout_data");
+      if (!reserve(data)) return;
       try {
-        fs.writeSync(stdoutFd, data); bytes += data.length;
-        if (bytes > MAX_BYTES) { stop("output_limit"); return; }
+        raw.write(data);
         if (problem) return;
         pending += decoder.decode(data, { stream: true });
         let newline;
@@ -633,7 +730,8 @@ async function main(argv, deps = {}) {
       } catch (error) { stop(error.status || (/^E[A-Z]+$/.test(error.code || "") ? "io_error" : "schema_mismatch")); }
     });
     child.stderr.on("data", data => {
-      try { fs.writeSync(stderrFd, data); bytes += data.length; if (bytes > MAX_BYTES) stop("output_limit"); }
+      if (!reserve(data)) return;
+      try { fs.writeSync(stderrFd, data); }
       catch { stop("io_error"); }
     });
     const result = await new Promise(resolve => {
@@ -645,7 +743,7 @@ async function main(argv, deps = {}) {
     });
     clearTimeout(timeout);
     process.removeListener("SIGINT", onSignal); process.removeListener("SIGTERM", onSignal);
-    fs.closeSync(stdoutFd); fs.closeSync(stderrFd);
+    await finishStreams();
     receipt.exit_code = result.code; receipt.signal = result.signal;
     receipt.cleanup_confirmed = await (termination || observeCleanup(child));
     const identities = [...new Set(parser.models.map(model => JSON.stringify(model)))];
@@ -685,6 +783,7 @@ async function main(argv, deps = {}) {
     receipt.review_gate = "NOT_EVALUATED";
     if (child?.pid && child.exitCode === null && child.signalCode === null) receipt.cleanup_confirmed = await observeCleanup(child);
   } finally {
+    if (finishStreams && !receipt.raw_stdout) await finishStreams();
     receipt.auth_link_removed = removeAuthLink(authLink);
   }
   Object.assign(receipt, parser?.reasoningLevels() ?? { requested_reasoning_level: null, effective_reasoning_level: null });
@@ -711,4 +810,4 @@ if (require.main === module) main(process.argv.slice(2)).then(result => {
 
 module.exports = { EventParser, resolveLaunch, preflightRequestBudget, probeVersion, VERSION_TIMEOUT_MS,
   SUPERVISOR_MARGIN_SECONDS, isolatedEnv, providerConfigPath, setupMacKeychain, DENIED_TOOLS, RUNTIME_CONFIG, CLI_MODES,
-  DEFAULT_TIMEOUT_SECONDS, acquireReleaseLease, checkInstall, parseArgs, resolveMode, main };
+  DEFAULT_TIMEOUT_SECONDS, acquireReleaseLease, checkInstall, parseArgs, resolveMode, openRawStream, readRawStream, main };

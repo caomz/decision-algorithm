@@ -7,6 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
+const { gunzipSync } = require("node:zlib");
 const { resolveLaunch, isolatedEnv, setupMacKeychain, resolveMode, DENIED_TOOLS } = require("../scripts/zcode-chat.js");
 const { validateReview, strictJson } = require("../scripts/review.js");
 
@@ -63,8 +64,12 @@ function run(scenario = "ok", options = {}) {
   }
   if (options.timeout) args.push("--timeout-seconds", String(options.timeout));
   if (options.args) args.push(...options.args);
-  const result = spawnSync(process.execPath, args, {
-    env: { ...process.env, ZCODE_MODEL: "must-not-reach-child", FAKE_UNTRUSTED: "must-not-reach-child", ...options.env },
+  const limited = scenario === "efbig" || scenario === "efbig_hang";
+  if (limited) args.unshift("-c", 'ulimit -f 1024; exec "$@"', "bash", process.execPath);
+  const env = { ...process.env, ZCODE_MODEL: "must-not-reach-child", FAKE_UNTRUSTED: "must-not-reach-child", ...options.env };
+  if (options.cancelOnOpen) env.ZCODE_CANCEL_REQUEST_FILE = path.join(output, "stdout.ndjson.gz");
+  const result = spawnSync(limited ? "/bin/bash" : process.execPath, args, {
+    env,
     encoding: "utf8", timeout: 15000, maxBuffer: 8 * 1024 * 1024,
   });
   assert.equal(result.stderr, "");
@@ -156,7 +161,7 @@ test("UTF-8, literal shell syntax and slash commands remain data; isolation is e
   assert.equal(receipt.complete, true);
   assert.equal(receipt.cleanup_confirmed, true);
   assert.deepEqual(receipt.usage, { inputTokens: 12, outputTokens: 4 });
-  for (const name of ["stdout.ndjson", "stderr.log", "receipt.json", "prompt.txt", "launch.json", "progress.json"]) {
+  for (const name of ["stdout.ndjson.gz", "stderr.log", "receipt.json", "prompt.txt", "launch.json", "progress.json"]) {
     assert.ok(fs.existsSync(path.join(output, name)));
     if (process.platform !== "win32") assert.equal(fs.statSync(path.join(output, name)).mode & 0o777, 0o600);
   }
@@ -381,12 +386,97 @@ test("one manifest verifies both a CRLF and an LF copy of the same file", () => 
   fs.writeFileSync(path.join(directory, "SKILL.md"), Buffer.from(lf, "utf8"));
   assert.equal(check().status, 0, "an LF checkout must pass the same manifest");
 });
+for (const [scenario, status, title] of [
+  ["efbig", "io_error", "EFBIG while recording incompressible stdout"],
+  ["over_limit", "output_limit", "stdout over 64 MiB"],
+  ["stream_sigterm", "cancelled", "SIGTERM while streaming stdout"],
+]) test(title, { timeout: 20000, skip: process.platform === "win32" && scenario !== "over_limit" }, () => {
+  const { result, receipt } = run(scenario, { timeout: 10 });
+  assert.equal(result.status, 1);
+  assert.equal(receipt.status, status);
+  assert.equal(receipt.complete, false);
+  assert.equal(receipt.cleanup_confirmed, true);
+});
 test("timeout terminates the child process group", () => {
   const { receipt } = run("hang", { timeout: 0.2 });
   assert.equal(receipt.status, "timeout");
   assert.equal(receipt.complete, false);
   assert.equal(receipt.cleanup_confirmed, true);
 });
+
+function checkRaw({ receipt, output }) {
+  const file = "stdout.ndjson.gz";
+  const compressed = fs.readFileSync(path.join(output, file));
+  const data = gunzipSync(compressed);
+  assert.deepEqual(receipt.raw_stdout, { file, bytes: data.length, sha256: mac08Hash(data),
+    compressed_bytes: compressed.length, complete: true });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(output, "receipt.json"))).raw_stdout, receipt.raw_stdout);
+  return data;
+}
+
+for (const [scenario, status] of [
+  ["shard", "ok"], ["stream_timeout", "timeout"], ["stream_sigterm", "cancelled"], ["mixed_limit", "output_limit"],
+]) test("raw stdout strictly matches the receipt after " + status,
+  { timeout: 20000, skip: process.platform === "win32" && scenario === "stream_sigterm" }, t => {
+    const outcome = run(scenario, { timeout: scenario === "stream_timeout" ? 1 : 10 });
+    assert.equal(outcome.receipt.status, status);
+    const data = checkRaw(outcome);
+    assert.ok(data.length > 0);
+    if (status === "ok") {
+      assert.ok(data.equals(fs.readFileSync(path.join(outcome.output, "expected.bin"))));
+      const { bytes, compressed_bytes } = outcome.receipt.raw_stdout;
+      t.diagnostic(`synthetic NDJSON shard: ${bytes} bytes -> ${compressed_bytes} bytes`);
+      assert.ok(bytes >= 11e6 && bytes <= 14e6);
+      assert.ok(compressed_bytes <= 1.5e6);
+    }
+    if (status === "output_limit") {
+      const log = fs.readFileSync(path.join(outcome.output, "stderr.log"));
+      assert.equal(log.toString(), "before");
+      assert.equal(data.includes("late"), false);
+      assert.ok(data.length >= 63 * 1024 * 1024 && data.length + log.length <= 64 * 1024 * 1024);
+    }
+  });
+
+test("cancellation after opening stdout but before spawn closes a valid empty gzip", { timeout: 20000 }, () => {
+  const outcome = run("ok", { cancelOnOpen: true });
+  assert.equal(outcome.receipt.status, "cancelled");
+  assert.equal(outcome.receipt.cli_invoked, false);
+  assert.equal(checkRaw(outcome).length, 0);
+});
+
+test("EFBIG leaves an incomplete raw stream receipt", { timeout: 20000, skip: process.platform === "win32" }, () => {
+  const { receipt, output } = run("efbig", { timeout: 10 });
+  assert.equal(receipt.raw_stdout.complete, false);
+  assert.equal(receipt.raw_stdout.compressed_bytes, fs.statSync(path.join(output, "stdout.ndjson.gz")).size);
+});
+
+test("EFBIG stops a live CLI well before the request deadline", { timeout: 20000, skip: process.platform === "win32" }, () => {
+  const timeout = 10;
+  const started = performance.now();
+  const { receipt, result } = run("efbig_hang", { timeout });
+  const elapsed = performance.now() - started;
+  assert.equal(receipt.status, "io_error");
+  assert.equal(receipt.cleanup_confirmed, true);
+  assert.equal(receipt.raw_stdout.complete, false);
+  assert.equal(result.status, 1);
+  assert.ok(elapsed < timeout * 1000 / 2, `CLI stopped after ${elapsed} ms`);
+});
+
+test("a successful CLI with a substituted valid gzip fails readback", { timeout: 20000 }, () => {
+  const { receipt, result, output } = run("replace_raw", { timeout: 10 });
+  assert.equal(receipt.exit_code, 0);
+  assert.equal(receipt.status, "io_error");
+  assert.equal(receipt.complete, false);
+  assert.equal(receipt.raw_stdout.complete, false);
+  assert.equal(result.status, 1);
+  const file = path.join(output, "stdout.ndjson.gz");
+  const original = gunzipSync(fs.readFileSync(file + ".original"));
+  const replacement = gunzipSync(fs.readFileSync(file));
+  assert.equal(original.length, replacement.length);
+  assert.equal(mac08Hash(original), receipt.raw_stdout.sha256);
+  assert.notEqual(mac08Hash(replacement), receipt.raw_stdout.sha256);
+});
+
 test("timeout also kills a descendant ignoring SIGTERM", { skip: process.platform === "win32" }, () => {
   const { receipt, output } = run("tree", { timeout: 0.4 });
   assert.equal(receipt.status, "timeout");
@@ -621,8 +711,12 @@ function pinnedRun(scenario, { schemaVersion = 1, env = {}, args = pinArgs } = {
   const outcome = run(scenario, { args, env: { ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: file, ...env } });
   assert.deepEqual(fs.readFileSync(file), before);
   // Neither the credential nor the path of the file may reach any evidence.
-  const scan = target => fs.statSync(target).isDirectory() ? fs.readdirSync(target).forEach(name => scan(path.join(target, name)))
-    : [secret, file].forEach(text => assert.equal(fs.readFileSync(target).includes(text), false, path.basename(target)));
+  const scan = target => {
+    if (fs.statSync(target).isDirectory()) return fs.readdirSync(target).forEach(name => scan(path.join(target, name)));
+    const bytes = fs.readFileSync(target);
+    const data = target.endsWith(".gz") ? gunzipSync(bytes) : bytes;
+    for (const text of [secret, file]) assert.equal(data.includes(text), false, path.basename(target));
+  };
   scan(outcome.output);
   for (const text of [secret, file]) assert.equal(outcome.result.stdout.includes(text), false);
   return outcome;

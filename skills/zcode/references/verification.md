@@ -59,7 +59,9 @@ NDJSON 逐行解析并检查唯一末尾 result、匹配的会话/回合和成�
 
 主回合 `session.updated` 中的 `model_request_started` 提供 `modelCall.reasoning.requestedLevel` 与 `effectiveLevel`，分别写入回执的 `requested_reasoning_level`、`effective_reasoning_level`。缺失记 `null`，原生的 `unknown` 原样保留。
 
-输出流总量超过 64 MiB 会终止并报告 `output_limit`，终止缓冲可能使原始文件略超过该阈值。POSIX 使用独立进程组，先 SIGTERM，再 SIGKILL。`cleanup_confirmed` 不为 true 时如实保留清理缺口。证据目录保留 `work/`、`prompt.txt`、原始流和回执。独立 HOME 位于 `os.tmpdir()/zcode-home-*`（0700），路径见 `launch.json` 的 `scratch_home`。除上述链接外，暂存内容留给 WorkSSD 生命周期回收。失败不自动重试。
+CLI 的 stdout 和 stderr 按原始字节合计，写入前检查 64 MiB 上限。超限时整块跳过，停止记录两路输出并报告 `output_limit`。POSIX 使用独立进程组，先 SIGTERM，再 SIGKILL。`cleanup_confirmed` 不为 true 时如实保留清理缺口。证据目录保留 `work/`、`prompt.txt`、`stdout.ndjson.gz`、`stderr.log` 和回执。独立 HOME 位于 `os.tmpdir()/zcode-home-*`（0700），路径见 `launch.json` 的 `scratch_home`。除上述链接外，暂存内容留给 WorkSSD 生命周期回收。失败不自动重试。
+
+用 `gzip -dc stdout.ndjson.gz` 查看原始事件。每 1 MiB 或 5 秒刷出一次，包装器被强杀时可取回到最后一次刷出的内容，宽松解压仅供诊断。`raw_stdout` 记录文件名 `file`、原始字节数 `bytes`、原文摘要 `sha256` 和压缩字节数 `compressed_bytes`。只有写入无误、严格解压后长度和摘要均吻合，`raw_stdout.complete` 才为 `true`。
 
 ## 分片批量（zcode-batch.js）
 
@@ -97,7 +99,7 @@ node scripts/zcode-chat.js --version
 node scripts/zcode-batch.js --version
 ```
 
-测试使用独立 fake CLI，覆盖隔离配置、参数数组、UTF-8/BOM/畸形输入、原始流保留、分块中文、大回复、缺失用量、模型与终态缺失、重复/不匹配终态、工具违规、结构化错误、非零退出、超时进程树和 review-v1 语义。
+测试使用独立 fake CLI，覆盖隔离配置、参数数组、UTF-8/BOM/畸形输入、`stdout.ndjson.gz` 写入与恢复、分块中文、大回复、缺失用量、模型与终态缺失、重复/不匹配终态、工具违规、结构化错误、非零退出、超时进程树和 review-v1 语义。
 
 批量测试通过测试专属 preload 注入假 wrapper，覆盖参数拒绝、mode/evidence 组合、透传、双 gate 聚合（含内容 FAIL 与传输失败并存）、已授权 quota 重试与 timeout 保留原请求、坏 stdout、自然序与落盘一致性，以及实际并发不超过设定值。
 

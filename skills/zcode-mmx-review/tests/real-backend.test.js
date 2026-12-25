@@ -11,6 +11,7 @@ const { once } = require("node:events");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { gzipSync, gunzipSync } = require("node:zlib");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const runner = path.resolve(__dirname, "../scripts/review-run.js");
@@ -76,7 +77,8 @@ function assertPrivate(run, child) {
       if (entry.isDirectory()) walk(file);
       else {
         assert.ok(entry.isFile(), "only regular files in archive");
-        absent(fs.readFileSync(file));
+        const bytes = fs.readFileSync(file);
+        absent(entry.name === "stdout.ndjson.gz" ? gunzipSync(bytes) : bytes);
       }
     }
   }
@@ -88,7 +90,7 @@ function assertArtifacts(out) {
   const dir = path.join(out, "zcode-artifacts");
   const request = json(path.join(out, "request.json"));
   assert.equal(request.argv.zcode[request.argv.zcode.indexOf("--output-dir") + 1], dir);
-  for (const name of ["receipt.json", "launch.json", "progress.json", "stdout.ndjson", "stderr.log"]) {
+  for (const name of ["receipt.json", "launch.json", "progress.json", "stdout.ndjson.gz", "stderr.log"]) {
     const digest = createHash("sha256").update(fs.readFileSync(path.join(dir, name))).digest("hex");
     assert.equal(files["zcode-artifacts/" + name], digest);
   }
@@ -408,6 +410,70 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     assert.equal(JSON.parse(verify(run).stdout).integrity, "corrupt");
   });
 
+  function rawArchive() {
+    const { run } = runCase({}, 0, "PASS", "COMPLETED");
+    const manifest = path.join(run.out, "record-manifest.json");
+    const records = json(manifest);
+    const name = "zcode-artifacts/stdout.ndjson.gz", receiptName = "zcode-artifacts/receipt.json";
+    assert.ok(records.files[name]);
+    const file = key => path.join(run.out, key);
+    function replace(key, bytes) {
+      fs.writeFileSync(file(key), bytes);
+      records.files[key] = createHash("sha256").update(bytes).digest("hex");
+      fs.writeFileSync(manifest, JSON.stringify(records));
+    }
+    const receipt = json(file(receiptName));
+    const compressed = fs.readFileSync(file(name));
+    return { receipt, compressed, verify: () => verifyRun(run.out),
+      stream: bytes => replace(name, bytes),
+      save: () => replace(receiptName, JSON.stringify(receipt)),
+      omitReceipt() {
+        fs.renameSync(file(receiptName), run.out + "-receipt.json");
+        delete records.files[receiptName];
+        fs.writeFileSync(manifest, JSON.stringify(records));
+      } };
+  }
+
+  test("a resealed raw gzip still needs strict decompression and matching receipt fields", { timeout: 80000 }, () => {
+    const archive = rawArchive();
+    assert.deepEqual(archive.verify().raw_stream, { complete: true });
+    const { receipt, compressed } = archive;
+    const raw = receipt.raw_stdout;
+    for (const patch of [{ bytes: raw.bytes + 1 }, { sha256: "0".repeat(64) }, { compressed_bytes: compressed.length + 1 }, null]) {
+      receipt.raw_stdout = patch ? { ...raw, ...patch } : undefined;
+      archive.save();
+      const report = archive.verify();
+      assert.equal(report.integrity, "corrupt");
+      assert.equal(report.problems.length, 1);
+      assert.match(report.problems[0], /raw_stdout/);
+    }
+    receipt.raw_stdout = raw;
+    archive.save();
+    const changed = gunzipSync(compressed);
+    changed[0] ^= 1;
+    archive.stream(gzipSync(changed));
+    assert.equal(archive.verify().integrity, "corrupt");
+    archive.stream(compressed.subarray(0, -1));
+    receipt.raw_stdout.compressed_bytes--;
+    archive.save();
+    assert.equal(archive.verify().integrity, "corrupt");
+  });
+
+  test("truncated raw stdout is diagnostic with an incomplete or absent receipt", { timeout: 80000 }, () => {
+    const archive = rawArchive();
+    const prefix = gunzipSync(archive.compressed).subarray(0, -20);
+    archive.stream(gzipSync(prefix).subarray(0, -8));
+    archive.receipt.raw_stdout.complete = false;
+    archive.save();
+    for (const missing_bytes of [20, null]) {
+      if (missing_bytes === null) archive.omitReceipt();
+      const report = archive.verify();
+      assert.equal(report.integrity, "ok");
+      assert.deepEqual(report.problems, []);
+      assert.deepEqual(report.raw_stream, { complete: false, recovered_bytes: prefix.length, missing_bytes });
+    }
+  });
+
   test("a round keeps its model when the host switched to another one, and leaves the host file alone", () => {
     const box = setup({});
     Object.assign(box.provider.selection, { modelId: "GLM-5.3-Flash", options: { reasoningLevel: "low" } });
@@ -611,6 +677,7 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
       assert.equal(verified.status, 0, verified.stdout + verified.stderr);
       const replay = JSON.parse(verified.stdout);
       assert.equal(replay.replay, "match");
+      if (version === "0.4.7") assert.equal(Object.hasOwn(replay, "raw_stream"), false);
       assert.equal(replay.compatible_entry_version, version);
 
       const next = run.out + "-retry";

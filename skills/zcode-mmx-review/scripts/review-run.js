@@ -13,7 +13,7 @@ const loadedRelease = releaseMark(); // before any sibling is loaded
 const { buildPrompt, validateReview, validateIds, strictJson } = loadSibling("zcode/scripts/review.js", () => require("../../zcode/scripts/review.js"));
 const mmxProfile = loadSibling("mmx/profiles/local.json", () => require("../../mmx/profiles/local.json"));
 const { keySwitchReason } = loadSibling("mmx/scripts/mmx-native-budget.js", () => require("../../mmx/scripts/mmx-native-budget.js"));
-const { DEFAULT_TIMEOUT_SECONDS: zcodeDefaultTimeout, SUPERVISOR_MARGIN_SECONDS, providerConfigPath } = loadSibling("zcode/scripts/zcode-chat.js", () => require("../../zcode/scripts/zcode-chat.js"));
+const { DEFAULT_TIMEOUT_SECONDS: zcodeDefaultTimeout, SUPERVISOR_MARGIN_SECONDS, providerConfigPath, readRawStream } = loadSibling("zcode/scripts/zcode-chat.js", () => require("../../zcode/scripts/zcode-chat.js"));
 // Keep the CLI usable for zero-request accounting even with a broken install:
 // a failed sibling load is remembered by its skills-relative name and never
 // rethrown. Library callers still get the original load error. The function
@@ -1373,7 +1373,7 @@ const REQUIRED_RECORDS = Object.freeze([
   "mmx-execution.json", "mmx-stdout.json", "mmx-stderr.log",
   "result.json",
 ]);
-const ZCODE_RECORDS = ["receipt.json", "launch.json", "progress.json", "stdout.ndjson", "stderr.log", "prompt.txt"]
+const ZCODE_RECORDS = ["receipt.json", "launch.json", "progress.json", "stdout.ndjson.gz", "stderr.log", "prompt.txt"]
   .map(name => "zcode-artifacts/" + name);
 
 // Check every component, including links pointing back inside the archive.
@@ -1506,6 +1506,28 @@ function writeRunRecords(out, { backend = "fixture", scenario, materialKind, tim
 // verify：只读运行，不跟随外链，不调用任何 wrapper
 // ---------------------------------------------------------------------------
 
+function verifyRawStream(directory, listed, problem) {
+  const name = "zcode-artifacts/stdout.ndjson.gz";
+  const receipt = "zcode-artifacts/receipt.json";
+  if (!listed.has(name)) return {};
+  try {
+    const raw = listed.has(receipt) ? readJsonFile(archiveFile(directory, receipt))?.raw_stdout : null;
+    if (listed.has(receipt) && typeof raw?.complete !== "boolean") {
+      problem(receipt + ": missing or invalid raw_stdout");
+      return {};
+    }
+    const { complete, data, compressed_bytes } = readRawStream(archiveFile(directory, name));
+    if (!raw?.complete) {
+      return { raw_stream: { complete: false, recovered_bytes: data.length, missing_bytes: raw ? raw.bytes - data.length : null } };
+    }
+    if (!complete || data.length !== raw.bytes || hash(data) !== raw.sha256 || compressed_bytes !== raw.compressed_bytes) {
+      problem(name + ": strict decompression failed or stream disagrees with receipt.raw_stdout");
+      return {};
+    }
+    return { raw_stream: { complete: true } };
+  } catch { problem(name + ": cannot read stream or receipt"); return {}; }
+}
+
 function verifyRun(directory) {
   const problems = [];
   const problem = message => problems.push(message);
@@ -1537,6 +1559,7 @@ function verifyRun(directory) {
   }
   if (problems.length) return { integrity: "corrupt", problems, replay: null, exit_code: 2 };
   const backend = manifest.format === 2 ? "real" : "fixture";
+  const stream = backend === "real" ? verifyRawStream(directory, listed, problem) : {};
   const read = name => { try { return fs.readFileSync(path.join(directory, name)); } catch { problem(`cannot read ${name}`); return null; } };
   const executions = {};
   for (const side of ["zcode", "mmx"]) {
@@ -1602,11 +1625,11 @@ function verifyRun(directory) {
     // Replay uses the installed judge and schema even for a pinned entry.
     return archived !== row[name] || (name !== "review-run.js" && sha256File(file) !== row[name]);
   }).map(([name]) => name);
-  if (drift.length) return { integrity: "ok", replay: "version_drift", drifted: drift, exit_code: 2 };
+  if (drift.length) return { integrity: "ok", ...stream, replay: "version_drift", drifted: drift, exit_code: 2 };
   // After the exact adjudicator hashes match, a real archive may not omit,
   // override or partially record this executable's policy.
   if (backend === "real" && !matchesRealModelPolicy(request.model_policy)) {
-    return { integrity: "ok", replay: "mismatch", problems: ["request.json model_policy differs from the installed real review contract"], exit_code: 2 };
+    return { integrity: "ok", ...stream, replay: "mismatch", problems: ["request.json model_policy differs from the installed real review contract"], exit_code: 2 };
   }
   if (backend === "fixture" && request.model_policy !== undefined) {
     return { integrity: "ok", replay: "mismatch", problems: ["fixture request.json must not declare a real model_policy"], exit_code: 2 };
@@ -1715,6 +1738,7 @@ function verifyRun(directory) {
   }
   return {
     integrity: "ok",
+    ...stream,
     replay: replayProblems.length ? "mismatch" : "match",
     ...(compatible ? { compatible_entry_version: request.entry_version } : {}),
     backend,

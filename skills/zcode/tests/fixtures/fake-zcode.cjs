@@ -88,6 +88,50 @@ exports.run = scenario => {
       modelId: scenario === "pin_other_model" ? "GLM-5.3-Flash" : pin.modelId,
       ...(scenario === "pin_no_level" ? {} : { modelCall: { reasoning: { requestedLevel: scenario === "pin_other_level" ? "low" : pin.reasoningLevel } } }) });
   } else if (scenario !== "missing_model") output += emit("session.updated", { messageCount: 3, iteration: 1, providerId: "fake-provider", modelId: "GLM-test", toolCount: scenario === "exposed_tools" ? 1 : 0 });
+  if (scenario === "efbig" || scenario === "efbig_hang") {
+    // Repeated payloads would fit under the file limit after compression.
+    let seed = 42;
+    const bytes = Buffer.alloc(48 * 1024);
+    for (let n = 0; n < 64; n++) {
+      for (let i = 0; i < bytes.length; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        bytes[i] = seed >>> 24;
+      }
+      process.stdout.write(emit("session.updated", { delta: bytes.toString("base64") }));
+    }
+    if (scenario === "efbig_hang") { setInterval(() => {}, 1000); return; }
+  }
+  if (scenario === "mixed_limit") {
+    process.stderr.write("before");
+    process.once("SIGTERM", () => {
+      process.stderr.write("late");
+      process.stdout.write(emit("session.updated", { delta: "late" }));
+    });
+    setInterval(() => {}, 1000);
+  }
+  if (scenario === "over_limit" || scenario === "mixed_limit") {
+    const event = Buffer.from(emit("session.updated", { delta: "x".repeat(64 * 1024) }));
+    for (let i = 0; i < 1024; i++) process.stdout.write(event);
+  }
+  if (scenario === "shard") {
+    let response = "";
+    for (let i = 0; i < 1600; i++) {
+      response += "片段" + i + " ";
+      output += emit("session.updated", { response });
+    }
+  }
+  if (scenario === "stream_sigterm" || scenario === "stream_timeout") {
+    process.stdout.write(output);
+    setInterval(() => process.stdout.write(emit("session.updated")), 50);
+    if (scenario === "stream_timeout") return;
+    const progress = path.join(path.dirname(work), "progress.json");
+    const timer = setInterval(() => {
+      if (JSON.parse(fs.readFileSync(progress)).phase !== "streaming") return;
+      clearInterval(timer);
+      process.kill(process.ppid, "SIGTERM");
+    }, 10);
+    return;
+  }
   if (scenario === "network_events") {
     output += emit("session.updated", { providerId: "fake-provider", modelId: "GLM-test", querySource: "main_turn", type: "request_start", requestHeaderCount: 0 });
     output += emit("session.updated", { providerId: "fake-provider", modelId: "GLM-test", querySource: "main_turn", type: "response_headers", responseHeaderCount: 0 });
@@ -116,6 +160,14 @@ exports.run = scenario => {
   if (scenario === "duplicate_turn") output += completed;
   const result = JSON.stringify({ ...id, type: "result", response: text, projection: { status: "idle" }, ...(scenario === "missing_usage" ? {} : { usage: { inputTokens: 12, outputTokens: 4 } }) }) + "\n";
   if (scenario !== "missing_result") output += result;
+  if (scenario === "replace_raw") {
+    const file = path.join(path.dirname(work), "stdout.ndjson.gz");
+    // Keep the writer's descriptor valid and change only the bytes read back.
+    fs.renameSync(file, file + ".original");
+    const replacement = require("node:zlib").gzipSync(output.replaceAll("sess_fake", "sess_swap"));
+    fs.writeFileSync(file, replacement, { flag: "wx", mode: 0o600 });
+  }
+  if (scenario === "shard") fs.writeFileSync(path.join(path.dirname(work), "expected.bin"), output, { flag: "wx", mode: 0o600 });
   if (scenario === "duplicate_result") output += result;
   if (scenario === "trailing") output += emit("session.updated", {});
   if (scenario === "mismatch") output = output.replace('"type":"result"', '"type":"result","turnId":"other"');
