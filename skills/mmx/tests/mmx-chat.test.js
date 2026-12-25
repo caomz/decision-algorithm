@@ -209,7 +209,7 @@ after(() => {
 test("version remains a plain-text compatibility exception", () => {
   const run = runWrapper(["--version"]);
   assert.equal(run.status, 0);
-  assert.equal(run.stdout, "mmx-chat 2.8.6\n");
+  assert.equal(run.stdout, "mmx-chat 2.8.7\n");
 });
 
 test("the version constant and the SKILL.md frontmatter stay in sync", () => {

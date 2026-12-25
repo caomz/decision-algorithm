@@ -9,7 +9,7 @@ const { spawn, spawnSync } = require("node:child_process");
 const { buildPrompt, validateReview, validateIds, strictJson } = require("./review.js");
 const { modelPin } = require("./request-budget.js");
 
-const VERSION = "1.7.0";
+const VERSION = "1.8.0";
 const SUPPORTED_CLI = "0.17.1";
 const VERSION_TIMEOUT_MS = 45000;
 const SUPERVISOR_MARGIN_SECONDS = VERSION_TIMEOUT_MS / 1000 + 35;

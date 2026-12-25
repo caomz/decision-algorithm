@@ -14,7 +14,7 @@ const { TextDecoder } = require("util");
 const { setTimeout: delay } = require("node:timers/promises");
 const { auditedEntryVersion, providerCode, validTransportDiagnostic, parseKeyPool, keySwitchReason } = require("./mmx-native-budget.js");
 
-const VERSION = "2.8.6";
+const VERSION = "2.8.7";
 const FETCH_GUARD = path.join(__dirname, "fetch-timeout-guard.js");
 const PROXY_VARIABLES = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
 const FETCH_LIMIT_MS = 300000;

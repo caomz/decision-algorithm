@@ -1,7 +1,7 @@
 ---
 name: mmx
 description: Use when a request names MMX, MiniMax or /mmx for chat, review, challenge, or an authorized second opinion. Also use for interpreting existing mmx-batch.js, mmx-chat.js or mmx-job.js receipts, including 分片回执、批量 JSON、传输 gate 和审核判定. 支持用 MMX 问一下、用 MiniMax 交叉验证、生成图片/视频/语音、转录及 MiniMax 搜索。Use the matching CLI reference for media and search. AGY/MMX 摘要复核由 cross-validation 协调。
-version: 2.8.6
+version: 2.8.7
 ---
 
 # /mmx — MiniMax 文本复核
@@ -20,15 +20,14 @@ version: 2.8.6
 
 ZCode 与 MMX 共同复核时，只用同级 [统一入口](../zcode-mmx-review/README.md)。下文的单方命令和批处理只用于单方任务。
 
-确认外发与额度授权，准备脱敏 v2 包 `$PACKET`、全新私有目录路径 `$OUT`。从技能父目录 `$SKILLS` 定位脚本。代码变更用 `change`，交付目标用 `goal`。单片省略分片参数，多片按已授权片数设置 `N`。
+确认外发与额度授权，准备脱敏 v2 包 `$PACKET`、全新私有目录路径 `$OUT`。从技能父目录 `$SKILLS` 定位脚本。材料分类用 `--material-kind`（video、change、plan、content、other）。证据要求用 `--require-evidence`，代码变更用 `change`，交付目标用 `goal`。单片省略分片参数，多片按已授权片数设置 `N`。
 
 ```sh
 runner="$SKILLS/zcode-mmx-review/scripts/review-run.js"
-node "$runner" doctor --runtime --json &&
-  node "$runner" run --backend real --packet "$PACKET" --out "$OUT" --require-evidence change --max-shards "${N:-1}"
+node "$runner" run --backend real --material-kind change --require-evidence change --packet "$PACKET" --out "$OUT" --max-shards "${N:-1}"
 ```
 
-预检失败即停。每轮只派发一次。等待或断线后查原目录 `node "$runner" status --run "$OUT"`，终态未知禁止重发。运行结束即使非零也执行 `node "$runner" verify --run "$OUT"`。分列 `round_status` 和 `review_gate`，双方独立有效且覆盖相同材料时可同时为 `COMPLETED` 和 `FAIL`。
+`run` 自带与 `doctor --runtime` 相同的预检，失败时退出 2，只留 `preflight.json`。`doctor` 只作人工诊断。每轮只派发一次，一律后台运行。等待或断线后查原目录 `node "$runner" status --run "$OUT"`，终态未知禁止重发。运行结束即使非零也执行 `node "$runner" verify --run "$OUT"`。分列 `round_status` 和 `review_gate`，双方独立有效且覆盖相同材料时可同时为 `COMPLETED` 和 `FAIL`。
 
 ## 单方范围（MUST / NEVER）
 

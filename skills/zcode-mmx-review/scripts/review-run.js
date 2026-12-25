@@ -36,7 +36,7 @@ function releaseMark() {
   catch (error) { return error.code === "ENOENT" ? "" : null; }
 }
 
-const ENTRY_VERSION = "0.5.0";
+const ENTRY_VERSION = "0.5.1";
 // Pinned archive inputs for local verification only. A compatible replay never authorizes a retry.
 const ENTRY_COMPAT = Object.freeze({
   "0.5.0": Object.freeze({
