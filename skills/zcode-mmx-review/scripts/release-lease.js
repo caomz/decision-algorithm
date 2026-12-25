@@ -31,13 +31,49 @@ function processStamp(pid) {
   return result.status === 0 ? result.stdout.trim() : "";
 }
 
-function acquire(skillsRoot) {
+// The private state directory of a managed root, or null for a plain checkout.
+function stateDirectory(skillsRoot) {
   const state = path.join(skillsRoot, ".zmx-release");
   const info = exists(state);
-  if (!info) return;
+  if (!info) return null;
   if (!info.isDirectory() || (info.mode & 0o077) !== 0 || info.uid !== process.getuid?.()) {
     throw Object.assign(new Error("Invalid managed review release state directory."), { reason: "release_state_invalid" });
   }
+  return state;
+}
+
+// "live", "gone" or "unknown". Two things prove that a process is gone: ESRCH,
+// or a start time that belongs to a later process with the same pid. Any other
+// answer, including a ps that could not run, is unknown.
+function processState(pid, recordedStamp) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return "unknown";
+  try { process.kill(pid, 0); }
+  catch (error) { if (error.code === "ESRCH") return "gone"; }
+  const recorded = Date.parse(recordedStamp);
+  const started = Date.parse(processStamp(pid));
+  if (Number.isNaN(recorded) || Number.isNaN(started)) return "unknown";
+  // Linux derives the start time from the uptime, so it can be off by a second.
+  return Math.abs(started - recorded) <= 2000 ? "live" : "gone";
+}
+
+// What a publisher has to wait for. An unknown reader counts as a live one.
+function liveReaders(skillsRoot) {
+  const state = stateDirectory(skillsRoot);
+  if (state === null) return [];
+  const readers = [];
+  for (const name of fs.readdirSync(state).filter(entry => entry.startsWith("reader-"))) {
+    const pid = Number(leasePattern.exec(name)?.[1]);
+    let answer = "unknown";
+    try { answer = processState(pid, fs.readFileSync(path.join(state, name), "utf8").trim()); }
+    catch (error) { if (error.code === "ENOENT") answer = "gone"; }
+    if (answer !== "gone") readers.push({ name, state: answer });
+  }
+  return readers;
+}
+
+function acquire(skillsRoot) {
+  const state = stateDirectory(skillsRoot);
+  if (state === null) return;
   const inherited = process.env[LEASE_ENV];
   if (inherited?.startsWith(`reader-${process.pid}-`) && liveParent(state, inherited)) return;
   const lease = `reader-${process.pid}-${randomUUID()}`;
@@ -60,4 +96,4 @@ function acquire(skillsRoot) {
   process.once("exit", release);
 }
 
-module.exports = { acquire };
+module.exports = { acquire, liveReaders, processState, processStamp, stateDirectory };

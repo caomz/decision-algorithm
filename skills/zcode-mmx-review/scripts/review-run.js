@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 "use strict";
-
 // zcode-mmx-review · 统一入口。只有显式选择 real 才会调用供应商。
 // 让 ZCode 与 MMX 两侧拿到同一个逻辑审核包 P，并用同一个校验器
 // （skills/zcode/scripts/review.js 的 validateReview）判定有效票。
@@ -10,6 +9,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
+const loadedRelease = releaseMark(); // before any sibling is loaded
 const { buildPrompt, validateReview, validateIds, strictJson } = loadSibling("zcode/scripts/review.js", () => require("../../zcode/scripts/review.js"));
 const mmxProfile = loadSibling("mmx/profiles/local.json", () => require("../../mmx/profiles/local.json"));
 const { keySwitchReason } = loadSibling("mmx/scripts/mmx-native-budget.js", () => require("../../mmx/scripts/mmx-native-budget.js"));
@@ -26,6 +26,14 @@ function loadSibling(relative, load = () => require("../../" + relative)) {
     loadSibling.missing = relative;
     return {};
   }
+}
+
+// Every finished release or rollback replaces this file. A real run reads it
+// again under its lease: a different mark means that this process may have
+// loaded modules of two releases. An unreadable mark (null) is never accepted.
+function releaseMark() {
+  try { return fs.readFileSync(path.resolve(__dirname, "../../.zmx-release/release.json"), "utf8"); }
+  catch (error) { return error.code === "ENOENT" ? "" : null; }
 }
 
 const ENTRY_VERSION = "0.5.0";
@@ -2216,6 +2224,9 @@ async function main(argv) {
     if (real) {
       try {
         require("./release-lease.js").acquire(SKILLS);
+        if (loadedRelease === null || releaseMark() !== loadedRelease) {
+          throw new PreflightError({ reason: "release_changed", remediation: ["A release finished while this run was starting. Run the same command again with a new --out."] });
+        }
         requireRuntime(args.mmxBinDir);
         realBackend = require("./real-round.js").createRealBackend({ ...options, mmxBinDir: args.mmxBinDir }, requireModelSelection);
       } catch (error) {
@@ -2266,7 +2277,7 @@ async function main(argv) {
 }
 
 module.exports = {
-  ENTRY_VERSION, ENTRY_COMPAT, LIMITS, USAGE, SKILLS, runtimeReport, checkZcodeDefaultModel,
+  ENTRY_VERSION, ENTRY_COMPAT, LIMITS, TIMEOUT_PROFILES, USAGE, SKILLS, runtimeReport, checkZcodeDefaultModel,
   MATERIAL_KINDS, resolveMaterialKind, readRunStatus,
   packetFrom, materialFrom, evidenceIdsFrom, buildRunPacket, assembleInputs,
   materialWarnings, tailUtf8, parsePatch, diffstatText, verifyChanges, coverageDeclared,

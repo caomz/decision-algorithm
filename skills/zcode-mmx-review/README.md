@@ -65,7 +65,7 @@ node scripts/review-run.js status --run <运行目录>
 node scripts/review-run.js verify --run <运行目录>
 ```
 
-真实派发前，入口先获取发布读锁，再执行 `doctor --runtime` 的全部检查，包括本地文件、清单、schema、审核用的 provider 和运行环境。随后再次核对实际环境中的 provider、原生预算和指纹，运行一次 ZCode 原生 `--version`，限时 45 秒。ZCode 包装器在请求前独立核验版本。诊断失败时顶层 `reason` 取首个失败检查的原因。`doctor --offline` 不读取 provider 配置。两种诊断均不调用供应方原生 CLI，均列出 `profiles` 和 `parent_deadline` 警告，警告不改变退出码。`validate-mmx` 只读本地文件并给出单方判定，不能证明原始输入或两方独立性。
+真实派发前，入口先获取发布读锁。发布进行中返回 `release_in_progress`。启动期间恰好有一次发布或回滚完成时返回 `release_changed`，换新的 `--out` 重跑同一命令即可。随后执行 `doctor --runtime` 的全部检查，包括本地文件、清单、schema、审核用的 provider 和运行环境。随后再次核对实际环境中的 provider、原生预算和指纹，运行一次 ZCode 原生 `--version`，限时 45 秒。ZCode 包装器在请求前独立核验版本。诊断失败时顶层 `reason` 取首个失败检查的原因。`doctor --offline` 不读取 provider 配置。两种诊断均不调用供应方原生 CLI，均列出 `profiles` 和 `parent_deadline` 警告，警告不改变退出码。`validate-mmx` 只读本地文件并给出单方判定，不能证明原始输入或两方独立性。
 
 真实轮次固定使用 `GLM-5.4 / max` 和 `MiniMax-M4`，与你在 ZCode 里日常选的默认模型无关。入口给 ZCode 包装器传 `--provider`、`--model` 和 `--reasoning-level`，由它在内存中替换这一次请求的默认选择，用户的配置文件不改、不复制。provider 默认为 `bigmodel-api`，可用环境变量 `ZCODE_REVIEW_PROVIDER_ID` 换成另一个 provider ID（小写字母、数字和连字符，内置账号 provider 带 `account:` 前缀）。
 
@@ -181,15 +181,39 @@ DIFFSTAT 的补丁解析规则：同一文件段内文本 hunk 与二进制标�
 | `mmx` skill | 各 harness 的 `skills/mmx/`（同上布局） |
 | 本规则文档 | `~/.agents/harness/docs/` |
 
-三个目录由发布流程安装，不再链接到本仓库。要更新本目录的两份记录副本，从正本复制：
-
-```bash
-cp ~/.agents/harness/docs/zcode-mmx-review.md \
-   ~/.agents/harness/docs/provider-agent-review.md \
-   <仓库根>/skills/zcode-mmx-review/
-```
+三个目录由发布流程安装，不再链接到本仓库。合同正本是唯一权威，本目录的两份是它的副本。改合同时先在副本上写候选稿，随发布一起写入各安装根和正本。
 
 调用前核对实际安装根与合同版本。旧入口不识别 `--material-kind`，新入口要求首次真实运行带此参数。统一入口、合同副本和调用模板须在同一批发布中切换。
+
+## 发布与回滚（macOS、Linux）
+
+`scripts/publish.js` 把一个提交里的三个 skill 和两份合同一起发布到各安装根。从仓库或批次目录运行，不能从安装根运行。它靠 `/bin/ps` 判断审核是否仍在进行，须在沙箱外执行。`publish` 和 `rollback` 不带 `--apply` 时只报告计划。
+
+```bash
+# 备好一批：从提交取文件，记录各目标的现状。路径都用真实目录，不用链接。
+# 合同有改动时，用 --replaces 写明所替换版本的 sha256，正本后来被人改过就会拒绝
+node scripts/publish.js stage --out <新批次目录> --root <安装根> [--root <另一安装根>] --contract-dir <合同目录> \
+  [--replaces zcode-mmx-review.md=<sha256>] [--replaces provider-agent-review.md=<sha256>]
+# 演练无误后加 --apply 执行
+node scripts/publish.js publish --stage <批次目录> --backup <新备份目录>
+node scripts/publish.js publish --stage <批次目录> --backup <新备份目录> --apply
+# 回滚到这份备份
+node scripts/publish.js rollback --backup <备份目录> --apply
+```
+
+`cross-validation/SKILL.md` 由另一个仓库维护，但写有本入口的命令。需要同批替换时，备批加 `--extra cross-validation/SKILL.md=<新文件>`，同样要用 `--replaces` 写明原版本。
+
+执行顺序：
+
+1. 关准入。`.zmx-release/pending.json` 只能由一个发布者建成，后来者退出。
+2. 等正在运行的审核结束，最多 1100 秒，超时即放弃。只有进程不存在，或同一 PID 的启动时刻不符，才算已退出，查不清的都算仍在运行。
+3. 逐个文件原子替换，再核对全部文件、联合清单和 `doctor --offline`。
+4. 替换合同正本，更新发布标记 `.zmx-release/release.json`。
+5. 准入再关 60 秒后重开，让启动时载入了旧模块的入口都碰到关闭的准入。
+
+第 3 步开始前的任何失败都不改文件，并重开准入。之后失败则准入保持关闭，按打印的命令回滚。
+
+回滚让每个目标各自回到发布前的内容和权限，不强求几处一致。本批新增的文件移到 `.zmx-release/set-aside-*/`，不删除。目标文件被别人改过时，发布和回滚都会停下并列出文件。
 
 ## 校验
 
