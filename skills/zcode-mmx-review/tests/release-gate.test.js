@@ -4,113 +4,28 @@ const { cleanEnv } = require("./support/env.js");
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const cp = require("node:child_process");
-const { createHash } = require("node:crypto");
-const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const runner = require("../scripts/review-run.js");
-const pass = require("./fixtures/backends/scenarios.json")["both-pass"];
+const { currentArchive, currentShardedArchive, pinArchive, digest, json, write, snapshot } = require("./fixtures/real-archive.js");
 
 const gate = require.resolve("./release/real-samples-gate.js");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "release-gate-"));
-const hash = bytes => createHash("sha256").update(bytes).digest("hex");
-const digest = file => hash(fs.readFileSync(file));
-const json = file => JSON.parse(fs.readFileSync(file, "utf8"));
-const write = (file, record) => {
-  const bytes = JSON.stringify(record, null, 2) + "\n";
-  fs.writeFileSync(file, bytes);
-  return hash(bytes);
-};
-const model = { zcode: "GLM-5.4", mmx: "MiniMax-M4" };
-const nativeEntries = { zcode: hash("synthetic zcode"), mmx: hash("synthetic mmx") };
-const version = "0.5.0";
+const version = "0.5.1";
 const compat = runner.ENTRY_COMPAT[version];
 
-// Build a current, replayable format-2 archive entirely from fixture bytes.
-// No native process, login, network, provider or real sample is involved.
-function currentArchive(out, packetBytes) {
-  fs.mkdirSync(out);
-  const inputs = runner.buildRunPacket(packetBytes);
-  runner.writeRunInputs(out, { packetBytes, inputs });
-  const promptBytes = Buffer.from(inputs.prompt);
-  const request = {
-    backend: "real", material_kind: "content", entry_version: runner.ENTRY_VERSION, model_policy: model, native_entries: nativeEntries,
-    timeout_seconds: 20, max_tokens: 1024, packet_sha256: hash(packetBytes), material_sha256: hash(inputs.materialBytes),
-    evidence_ids_sha256: hash(inputs.idsBytes), prompt_sha256: hash(promptBytes),
-    argv: { zcode: ["--max-output-tokens", "1024"], mmx: ["--max-tokens", "1024"] },
-    provenance_code: { "real-round.js": digest(require.resolve("../scripts/real-round.js")) },
-    adjudication_code: Object.fromEntries(Object.entries(runner.ADJUDICATION_FILES).map(([k, file]) => [k, digest(file)])),
-  };
-  write(path.join(out, "request.json"), request);
-  write(path.join(out, "zcode-model-selection.json"), { model_id: model.zcode, source: "fixture" });
-  const executions = {}, evaluated = {};
-  const line = inputs.prompt.match(/Shard coverage S-\d+: AC-1/)?.[0];
-  const review = { version: 1, summary: "Checked: fixture; Not checkable: none." + (line ? "\n" + line : ""), findings: [] };
-  for (const side of ["zcode", "mmx"]) {
-    const zcode = side === "zcode";
-    const file = suffix => path.join(out, side + "-" + suffix);
-    const argv = request.argv[side];
-    const observed = {
-      argv, delivery: { method: zcode ? "attachment" : "messages-file", prompt_sha256: hash(promptBytes) },
-      prompt_file_b64: (zcode ? inputs.materialBytes : promptBytes).toString("base64"),
-      ...(zcode ? { evidence_ids_file_b64: inputs.idsBytes.toString("base64") } : {}),
-    };
-    const receipt = { ...pass[side].receipt, model: model[side], text: JSON.stringify(review),
-      ...(zcode ? { review, review_gate: "PASS" } : {}),
-      native_request_budget: { verified: true, blocked: false, attempts: 1, limit: 1, model_request_events: 1,
-        output_limit_verified: true, max_output_tokens: 1024, entry_sha256: nativeEntries[side] } };
-    const stdoutBytes = Buffer.from(JSON.stringify(receipt)), stderrBytes = Buffer.alloc(0);
-    fs.writeFileSync(file("stdout.json"), stdoutBytes);
-    fs.writeFileSync(file("stderr.log"), stderrBytes);
-    const execution = { backend: "real", wrapper: side + "/scripts/" + side + "-chat.js", state: "completed",
-      exit_code: 0, signal: null, started_at: "2025-01-01T00:00:00Z", ended_at: "2025-01-01T00:00:01Z",
-      argv, env_keys: [], stdout_sha256: hash(stdoutBytes), stderr_sha256: hash(stderrBytes),
-      observed_input: write(file("observed-input.json"), observed) };
-    write(file("execution.json"), execution);
-    executions[side] = { execution, stdoutBytes, stderrBytes };
-    evaluated[side] = runner.evaluateSide(side, { execution, stdoutBytes, observed,
-      expected: { ...inputs, backend: "real", promptBytes, argv, requiredModel: model[side], nativeEntry: nativeEntries[side] } });
-  }
-  const outcome = runner.tally({ cancelled: false, sides: evaluated });
-  assert.equal(outcome.review_gate, "PASS", JSON.stringify(evaluated));
-  runner.writeRunRecords(out, { backend: "real", timeoutSeconds: 20, maxTokens: 1024, request,
-    round: { cancelled: false, outcome, evaluated, executions } });
-  const verified = runner.verifyRun(out);
-  assert.equal(verified.replay, "match", JSON.stringify(verified));
-}
-
-// As in the compatibility suite, change the entry fingerprint and re-seal
-// every affected record, so code drift is distinct from a broken file digest.
-function pinArchive(out, fingerprint = compat["review-run.js"]) {
-  const manifest = path.join(out, "record-manifest.json");
-  const records = json(manifest);
-  for (const name of ["request.json", "result.json"]) {
-    const file = path.join(out, name);
-    const record = json(file);
-    record.entry_version = version;
-    if (name === "request.json") {
-      record.adjudication_code["review-run.js"] = fingerprint;
-      delete record.material_kind;
-    } else {
-      for (const side of Object.values(record.providers)) delete side.failure;
-    }
-    records.files[name] = write(file, record);
-  }
-  return write(manifest, records);
-}
-
-function sample(id, dir, sharded = false) {
-  return { id, path: dir, entry_version: version, sharded,
+function sample(id, dir, sharded = false, entry_version = version) {
+  return { id, path: dir, entry_version, sharded,
     record_manifest_sha256: digest(path.join(dir, "record-manifest.json")) };
 }
 const current = path.join(root, "current");
 currentArchive(current, Buffer.from(JSON.stringify({ facts: [{ id: "F1", text: "offline release fixture" }] })));
-function variant(id, fingerprint) {
+function variant(id, entry = version, fingerprint) {
   const dir = path.join(root, id);
   fs.cpSync(current, dir, { recursive: true });
-  pinArchive(dir, fingerprint);
-  return sample(id, dir);
+  pinArchive(dir, entry, fingerprint);
+  return sample(id, dir, false, entry);
 }
 const compatible = variant("compatible");
 
@@ -133,50 +48,33 @@ function check(samples, status, format = 1) {
   return invoke(file, status);
 }
 
-test("a pinned sample replays, refuses retry and stays byte-identical", () => {
-  const snapshot = () => fs.readdirSync(compatible.path).sort().map(name => [name, digest(path.join(compatible.path, name))]);
-  const before = snapshot();
-  const [report] = check([compatible], 0).samples;
-  assert.equal(report.id, compatible.id);
-  assert.equal(report.checks.retry_refused, true);
-  assert.ok(Object.values(report.checks).every(Boolean));
-  assert.deepEqual(snapshot(), before);
+test("pinned samples replay, refuse retry and stay byte-identical", () => {
+  const samples = [compatible, variant("previous", "0.5.0")];
+  const before = samples.map(item => snapshot(item.path));
+  for (const [i, report] of check(samples, 0).samples.entries()) {
+    assert.equal(report.id, samples[i].id);
+    assert.equal(report.checks.retry_refused, true);
+    assert.ok(Object.values(report.checks).every(Boolean));
+    assert.deepEqual(snapshot(samples[i].path), before[i]);
+  }
 });
 
 test("a real-format sharded archive is checked together with a single archive", async t => {
-  // Let the real shard writer seal the parent. Replace its only launcher
-  // before loading it, and supply each child's records in process.
-  const modulePath = require.resolve("../scripts/sharded-review.js");
-  assert.equal(require.cache[modulePath], undefined, "the launcher must be intercepted before module load");
-  const stub = t.mock.method(cp, "spawn", (file, args) => {
-    assert.equal(file, process.execPath);
-    assert.equal(args[args.indexOf("--material-kind") + 1], "content");
-    const out = args[args.indexOf("--out") + 1];
-    currentArchive(out, fs.readFileSync(args[args.indexOf("--packet") + 1]));
-    const child = new EventEmitter();
-    queueMicrotask(() => child.emit("close", 0, null));
-    return child;
-  });
-  const { runShardedReview } = require(modulePath);
   const out = path.join(root, "sharded");
-  const packetBytes = Buffer.from(JSON.stringify({ facts: [{ id: "F1", text: "x".repeat(27000) }],
-    goal: { request: "Check text", acceptance: ["Only x"], acceptance_scope: "per_shard" } }));
-  const result = await runShardedReview({ out, packetBytes, maxShards: 2, timeoutSeconds: 20, maxTokens: 1024,
-    nativeEntries, materialKind: "content" });
-  assert.equal(stub.mock.callCount(), 2);
-  stub.mock.restore();
-  assert.equal(result.review_gate, "PASS");
+  const result = await currentShardedArchive(t, out);
   const manifest = path.join(out, "record-manifest.json");
   const records = json(manifest);
   for (const { id, providers } of result.shards) {
     for (const side of Object.values(providers)) delete side.failure;
     const prefix = "parts/" + id + "/run/";
-    records.files[prefix + "record-manifest.json"] = pinArchive(path.join(out, prefix));
+    records.files[prefix + "record-manifest.json"] = pinArchive(path.join(out, prefix), version);
   }
   records.files["result.json"] = write(path.join(out, "result.json"), result);
   const file = path.join(out, "sharded-request.json");
   const request = json(file);
   delete request.material_kind;
+  delete request.entry_version;
+  delete request.planning;
   request.code.sharding = compat.sharding;
   records.files["sharded-request.json"] = write(file, request);
   write(manifest, records);
@@ -214,7 +112,7 @@ test("unavailable samples, links, missing records and digest mismatches fail ind
 
 test("neither a matching current replay nor a shifted fingerprint is a compatible archive", () => {
   const now = sample("current", current);
-  const drift = variant("drift", "0".repeat(64));
+  const drift = variant("drift", version, "0".repeat(64));
   const [a, b, c, d] = check([now, drift, { ...compatible, id: "wrong-version", entry_version: "0.4.7" },
     { ...compatible, id: "wrong-shape", sharded: true }], 1).samples;
   assert.equal(a.observed.replay, "match");

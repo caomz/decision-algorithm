@@ -15,7 +15,7 @@ const { gzipSync, gunzipSync } = require("node:zlib");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const runner = path.resolve(__dirname, "../scripts/review-run.js");
-const { SKILLS, ENTRY_COMPAT, buildRunPacket, evaluateSide, tally, verifyRun } = require(runner);
+const { SKILLS, ENTRY_COMPAT, PLANNING, buildRunPacket, evaluateSide, tally, verifyRun } = require(runner);
 const fixture = path.join(__dirname, "fixtures/native/round-cli.cjs");
 const { providerFixture } = require("./fixtures/native/provider-config.cjs");
 const mmxBudget = require.resolve("../../mmx/tests/fixtures/native-budget-fixture.cjs");
@@ -623,38 +623,43 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     });
   }
 
-  test("a current real request must replay with a valid material_kind even when resealed", () => {
+  test("a current real request requires a valid material_kind and exact planning even when resealed", () => {
     const { run, result } = runCase({}, 0, "PASS", "COMPLETED");
     const file = path.join(run.out, "request.json");
     const request = json(file);
     assert.equal(request.material_kind, "plan");
+    assert.deepEqual(request.planning, PLANNING);
     assert.equal(request.operation.material_kind, undefined);
     assert.equal(result.material_kind, undefined);
     const manifest = path.join(run.out, "record-manifest.json");
     const records = json(manifest);
-    for (const material_kind of [undefined, "invalid"]) {
-      const bytes = JSON.stringify({ ...request, material_kind });
+    for (const [key, value] of [["material_kind", undefined], ["material_kind", "invalid"], ["planning", undefined],
+      ["planning", { ...PLANNING, attachment_budget_bytes: 8192 }], ["planning", { ...PLANNING, extra: 1 }]]) {
+      const bytes = JSON.stringify({ ...request, [key]: value });
       fs.writeFileSync(file, bytes);
       records.files["request.json"] = createHash("sha256").update(bytes).digest("hex");
       fs.writeFileSync(manifest, JSON.stringify(records));
       const replay = verifyRun(run.out);
       assert.equal(replay.replay, "mismatch");
-      assert.ok(replay.problems.some(problem => problem.includes("material_kind")));
+      assert.ok(replay.problems.some(problem => problem.includes(key)));
     }
   });
 
-  function archivedRun(run, version, code, withSelection = version === "0.5.0") {
+  function archivedRun(run, version, code, withSelection = version !== "0.4.7") {
     const legacy = fs.mkdtempSync(run.out + "-legacy-");
     const manifest = json(path.join(run.out, "record-manifest.json"));
     const files = {};
     for (const name of Object.keys(manifest.files)) {
       if (!withSelection && name === "zcode-model-selection.json") continue;
-      if (version !== "0.5.0" && name.startsWith("zcode-artifacts/")) continue;
+      if (version === "0.4.7" && name.startsWith("zcode-artifacts/")) continue;
       let bytes = fs.readFileSync(path.join(run.out, name));
       if (name === "request.json" || name === "result.json") {
         const record = JSON.parse(bytes);
         record.entry_version = version;
-        if (name === "request.json") Object.assign(record.adjudication_code, code);
+        if (name === "request.json") {
+          Object.assign(record.adjudication_code, code);
+          delete record.planning;
+        }
         bytes = JSON.stringify(record);
       }
       const file = path.join(legacy, name);
@@ -666,13 +671,14 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     return legacy;
   }
 
-  for (const version of ["0.4.7", "0.5.0"]) {
+  for (const version of ["0.4.7", "0.5.0", "0.5.1"]) {
     test(`verified ${version} records replay but cannot authorize a retry`, () => {
       const { run } = runCase({}, 0, "PASS", "COMPLETED");
       assert.equal(verifyRun(run.out).compatible_entry_version, undefined);
       const legacy = archivedRun(run, version, { "review-run.js": ENTRY_COMPAT[version]["review-run.js"] });
       const files = json(path.join(legacy, "record-manifest.json")).files;
-      assert.equal(Object.hasOwn(files, "zcode-model-selection.json"), version === "0.5.0");
+      assert.equal(Object.hasOwn(files, "zcode-model-selection.json"), version !== "0.4.7");
+      assert.equal(Object.hasOwn(files, "zcode-artifacts/receipt.json"), version !== "0.4.7");
       const verified = verify({ ...run, out: legacy });
       assert.equal(verified.status, 0, verified.stdout + verified.stderr);
       const replay = JSON.parse(verified.stdout);
@@ -695,9 +701,10 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     const { run } = runCase({}, 0, "PASS", "COMPLETED");
     const v047 = ENTRY_COMPAT["0.4.7"]["review-run.js"];
     const v050 = ENTRY_COMPAT["0.5.0"]["review-run.js"];
+    const v051 = ENTRY_COMPAT["0.5.1"]["review-run.js"];
     const changed = hash => (hash[0] === "0" ? "1" : "0") + hash.slice(1);
     for (const [version, entry, withSelection] of [
-      ["0.4.7", changed(v047)], ["0.5.0", changed(v050)], ["0.4.6", v047],
+      ["0.4.7", changed(v047)], ["0.5.0", changed(v050)], ["0.5.1", changed(v051)], ["0.4.6", v047],
       ["0.4.7", v050], ["0.5.0", v047, false], ["0.4.7", v047, true], [["0.4.7"], v047],
     ]) {
       const dir = archivedRun(run, version, { "review-run.js": entry }, withSelection);

@@ -495,7 +495,7 @@ def test_core_contract_matches_doctor_and_imports():
     required = re.findall(r'"([^"]+)"', literals)
     assert len(required) == len(set(required)) == 25
     assert tuple(required) == MODULE.CORE_FILES
-    imports = re.findall(r'require\("\.\./\.\./([^"]+)"\)', "\n".join(js.splitlines()[12:16]))
+    imports = re.findall(r'require\("\.\./\.\./([^"]+)"\)', js)
     assert len(imports) == 4
     assert set(imports).issubset(required)
 

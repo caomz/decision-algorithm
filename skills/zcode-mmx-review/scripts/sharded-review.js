@@ -7,7 +7,8 @@ const { spawn } = require("node:child_process");
 const { isDeepStrictEqual } = require("node:util");
 const { strictJson } = require("../../zcode/scripts/review.js");
 const { buildCoveragePlan, writePlan, verifyPlan, evaluateCoverage, MAX_SHARDS } = require("./shard-coverage.js");
-const { buildRunPacket, packetFrom, verifyRun, recordRunOwner, LIMITS, ENTRY_COMPAT, MATERIAL_KINDS } = require("./review-run.js");
+const { buildRunPacket, packetFrom, verifyRun, recordRunOwner, LIMITS, PLANNING,
+  ENTRY_COMPAT, ENTRY_VERSION, MATERIAL_KINDS } = require("./review-run.js");
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const encoded = value => Buffer.from(JSON.stringify(value) + "\n", "utf8");
@@ -65,10 +66,10 @@ function makePacket(source, plan, segment, materialBytes, rows, roundId) {
 function prepareShardedReview(packetBytes, { maxShards = 1, roundId = "0".repeat(32), planning } = {}) {
   assert(typeof roundId === "string" && /^[a-f0-9]{32}$/.test(roundId), "invalid shard review round ID");
   assert(Number.isSafeInteger(maxShards) && maxShards >= 1 && maxShards <= MAX_SHARDS, "invalid maximum shard count");
-  const limit = planning?.attachmentBudgetBytes ?? LIMITS.realAttachmentMaxBytes;
+  const limit = planning?.attachment_budget_bytes ?? LIMITS.realAttachmentMaxBytes;
   // Start with the largest possible payload, then find the largest tested
   // fragment size that fits actual rendering (including JSON escaping).
-  let low = 1024, high = planning?.maxShardBytes ?? limit;
+  let low = 1024, high = planning?.max_shard_bytes ?? limit;
   const first = buildCoveragePlan(packetBytes, { chunkBytes: high });
   const source = packetFrom(packetBytes.toString("utf8"));
   const rows = sourceRows(first.materialBytes);
@@ -97,7 +98,7 @@ function prepareShardedReview(packetBytes, { maxShards = 1, roundId = "0".repeat
       high = size - 1;
     }
   }
-  assert(best, "the complete goal, context and fragments cannot fit the 24 KiB limit within the authorized --max-shards budget");
+  assert(best, `the complete goal, context and fragments cannot fit the ${limit / 1024} KiB limit within the authorized --max-shards budget`);
   return best;
 }
 
@@ -111,7 +112,7 @@ function requestRecord(prepared, maxShards, timeoutSeconds, maxTokens, nativeEnt
   const { plan, shardCount } = prepared;
   assert(["zcode", "mmx"].every(side => /^[a-f0-9]{64}$/.test(nativeEntries?.[side])), "missing native entry fingerprints");
   return { format: 1, backend: "real", sharded: true, round_id: prepared.roundId, packet_sha256: plan.packet_sha256,
-    native_entries: nativeEntries,
+    entry_version: ENTRY_VERSION, planning: PLANNING, native_entries: nativeEntries,
     ...(materialKind !== undefined ? { material_kind: materialKind } : {}),
     max_shards: maxShards, shard_count: shardCount, max_requests: 2 * shardCount,
     max_total_output_tokens: 2 * shardCount * maxTokens,
@@ -122,7 +123,7 @@ function requestRecord(prepared, maxShards, timeoutSeconds, maxTokens, nativeEnt
 }
 function childBudgetMatches(request, parent) {
   return request.backend === "real" && request.timeout_seconds === parent.timeout_seconds &&
-    request.material_kind === parent.material_kind &&
+    request.material_kind === parent.material_kind && isDeepStrictEqual(request.planning, parent.planning) &&
     request.max_tokens === parent.max_tokens && isDeepStrictEqual(request.native_entries, parent.native_entries) &&
     request.operation?.timeout_reason === parent.operation?.timeout_reason &&
     request.operation?.separate_reason === parent.operation?.separate_reason;
@@ -189,7 +190,8 @@ function aggregate(prepared, parts, stop, operation) {
       : "Whole-document acceptance requires a full-document review. Shard results and complete delivery are recorded independently." };
 }
 
-function replay(dir, childVerifications = new Map(), compat) {
+function replay(dir, childVerifications = new Map(), version) {
+  const compat = version && ENTRY_COMPAT[version];
   dir = realDir(dir);
   const coverageDir = realDir(path.join(dir, "coverage"));
   assert(verifyPlan(coverageDir).integrity === "match", "coverage plan or source material is corrupt");
@@ -203,7 +205,16 @@ function replay(dir, childVerifications = new Map(), compat) {
   assert(isDeepStrictEqual(prepared.plan, json(path.join(coverageDir, "coverage-plan.json"))), "coverage plan differs from the authorized partition");
   const expectedRequest = requestRecord(prepared, request.max_shards, request.timeout_seconds, request.max_tokens,
     request.native_entries, request.operation, request.material_kind);
-  if (compat) expectedRequest.code = { sharding: compat.sharding, coverage: compat.coverage };
+  if (compat) {
+    expectedRequest.code = { sharding: compat.sharding, coverage: compat.coverage };
+    if (Object.hasOwn(request, "entry_version")) {
+      expectedRequest.entry_version = version;
+      expectedRequest.planning = compat.planning;
+    } else {
+      delete expectedRequest.entry_version;
+      delete expectedRequest.planning;
+    }
+  }
   assert(isDeepStrictEqual(request, expectedRequest), "request differs from the packet, budget or sharding code");
   const runs = realDir(path.join(dir, "parts"));
   const names = fs.readdirSync(runs).sort();
@@ -225,6 +236,18 @@ function topDigests(dir, result) {
     if (part.state === "verified") files.push(prefix + "run/record-manifest.json");
   }
   return Object.fromEntries(files.map(name => [name, hash(read(path.join(dir, name)))]));
+}
+
+// An entry-only release shares the previous release's sharding code.
+// Without child archives, only the parent's entry_version distinguishes the two.
+function archivedVersion(request, files, children, table = ENTRY_COMPAT) {
+  return Object.keys(table).find(key => {
+    const row = table[key];
+    return request.code.sharding === row.sharding &&
+      (!Object.hasOwn(request, "entry_version") || request.entry_version === key) &&
+      (!row.forbiddenRecord || !Object.hasOwn(files, row.forbiddenRecord)) &&
+      children.every(child => child.compatible_entry_version === key);
+  });
 }
 function verifyShardedReview(dir) {
   try {
@@ -264,12 +287,7 @@ function verifyShardedReview(dir) {
       assert(/^[a-f0-9]{64}$/.test(request.code?.[name]), "missing sharding code fingerprint");
     }
     const children = [...childVerifications.values()];
-    const version = request.code.sharding === current.sharding ? undefined : Object.keys(ENTRY_COMPAT).find(key => {
-      const row = ENTRY_COMPAT[key];
-      return request.code.sharding === row.sharding &&
-        (!row.forbiddenRecord || !Object.hasOwn(manifest.files, row.forbiddenRecord)) &&
-        children.every(child => child.compatible_entry_version === key);
-    });
+    const version = archivedVersion(request, manifest.files, children);
     const compat = version && ENTRY_COMPAT[version];
     if (!compat && children.some(child => child.compatible_entry_version)) drift.add("review-run.js");
     const expected = compat ?? current;
@@ -277,12 +295,17 @@ function verifyShardedReview(dir) {
     if (request.code.coverage !== expected.coverage || current.coverage !== expected.coverage) drift.add("coverage");
     if (drift.size) return { integrity: "ok", replay: "version_drift", drifted: Array.from(drift),
       exit_code: 2, backend: "real", sharded: true };
-    if (!compat && (!MATERIAL_KINDS.includes(request.material_kind) ||
-        [...childVerifications.keys()].some(id => json(path.join(partsDir, id, "run/request.json")).material_kind !== request.material_kind))) {
-      return { integrity: "ok", replay: "mismatch", exit_code: 2, backend: "real", sharded: true,
-        problems: ["sharded-request.json material_kind missing, invalid or different from child"] };
+    const requests = [...childVerifications.keys()].map(id => json(path.join(partsDir, id, "run/request.json")));
+    const problems = [];
+    if (!compat && (!MATERIAL_KINDS.includes(request.material_kind) || requests.some(child => child.material_kind !== request.material_kind))) {
+      problems.push("sharded-request.json material_kind missing, invalid or different from child");
     }
-    const replayed = replay(dir, childVerifications, compat);
+    const planning = compat && !Object.hasOwn(request, "entry_version") ? undefined : compat?.planning ?? PLANNING;
+    if (!isDeepStrictEqual(request.planning, planning) || requests.some(child => !isDeepStrictEqual(child.planning, planning))) {
+      problems.push("sharded-request.json planning missing, invalid or different from child");
+    }
+    if (problems.length) return { integrity: "ok", replay: "mismatch", exit_code: 2, backend: "real", sharded: true, problems };
+    const replayed = replay(dir, childVerifications, version);
     assert(isDeepStrictEqual(saved, replayed), "sharded verdict differs from verified children");
     return { integrity: "ok", replay: "match", exit_code: 0, backend: "real", sharded: true,
       ...(compat ? { compatible_entry_version: version } : {}),
@@ -377,4 +400,4 @@ async function runShardedReview({ packetBytes, out, maxShards = 1, timeoutSecond
   }
 }
 
-module.exports = { prepareShardedReview, runShardedReview, verifyShardedReview };
+module.exports = { prepareShardedReview, runShardedReview, verifyShardedReview, archivedVersion };

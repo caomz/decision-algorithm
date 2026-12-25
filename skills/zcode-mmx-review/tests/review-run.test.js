@@ -94,14 +94,20 @@ function copyArchive(source, name, { skip = [], edits = {} } = {}) {
 const verifyCli = dir => runCli(["verify", "--run", dir]);
 const reportOf = result => JSON.parse(result.stdout);
 
-test("ENTRY_COMPAT pins exactly two immutable archive baselines", () => {
+test("ENTRY_COMPAT pins exactly three immutable archive baselines", () => {
   const shared = {
     "review.js": "39f8297d5b1f7d37093d1ba1d2947f5940cbd66c4839042f9557ba157c7569c7",
     "review-v1.schema.json": "f269a080098ecb4ab34ed8fd5aa4e76206ba662a6358be7fbd5451e9392bc546",
     coverage: "8a079204305a08ccd2d4031f5fb3593efe3fd5c4be973494882866caf43796d4",
-    planning: { attachmentBudgetBytes: 24576, maxShardBytes: 24576 },
+    planning: { attachment_budget_bytes: 24576, max_shard_bytes: 24576 },
   };
   assert.deepEqual(runner.ENTRY_COMPAT, {
+    "0.5.1": {
+      ...shared,
+      "review-run.js": "01ebbcbe84c0964e79820d26619cbddefa2b01acbd03679c3ab771072f3c7f17",
+      sharding: "a6645f688c65ccd7bd91309ffe423d3e00c20df53a1655f0ed9add1688d7f025",
+      forbiddenRecord: null,
+    },
     "0.5.0": {
       ...shared,
       "review-run.js": "4ced29b2ef2e799b4c22e850ae5b845ab735fa3846a8c862cdc39005c6be2ca8",
@@ -116,7 +122,8 @@ test("ENTRY_COMPAT pins exactly two immutable archive baselines", () => {
     },
   });
   const rows = Object.values(runner.ENTRY_COMPAT);
-  for (const level of [runner.ENTRY_COMPAT, ...rows, ...rows.map(row => row.planning)]) {
+  assert.deepEqual(runner.PLANNING, { attachment_budget_bytes: runner.LIMITS.realAttachmentMaxBytes, max_shard_bytes: runner.LIMITS.realAttachmentMaxBytes });
+  for (const level of [runner.PLANNING, runner.ENTRY_COMPAT, ...rows, ...rows.map(row => row.planning)]) {
     assert.ok(Object.isFrozen(level));
     assert.throws(() => { level[Object.keys(level)[0]] = null; }, TypeError);
   }
@@ -371,6 +378,7 @@ describe("cli run smoke", () => {
     }
     const request = JSON.parse(fs.readFileSync(path.join(out, "request.json"), "utf8"));
     assert.equal(Object.hasOwn(request, "material_kind"), false);
+    assert.equal(Object.hasOwn(request, "planning"), false);
     for (const side of ["zcode", "mmx"]) assert.equal(record.providers[side].failure, null);
     assert.equal(request.argv.mmx.includes("--mode"), false);
     assert.equal(request.argv.mmx.includes("--evidence-ids-file"), false);
@@ -735,8 +743,8 @@ describe("verify", () => {
 
   test("fixture archives cannot use a pinned real entry fingerprint", () => {
     const request = JSON.parse(fs.readFileSync(path.join(baseBoth, "request.json")));
-    request.entry_version = "0.5.0";
-    request.adjudication_code["review-run.js"] = runner.ENTRY_COMPAT["0.5.0"]["review-run.js"];
+    request.entry_version = "0.5.1";
+    request.adjudication_code["review-run.js"] = runner.ENTRY_COMPAT["0.5.1"]["review-run.js"];
     const dir = copyArchive(baseBoth, "verify-fixture-entry", { edits: { "request.json": JSON.stringify(request) } });
     const replay = runner.verifyRun(dir);
     assert.equal(replay.exit_code, 2);

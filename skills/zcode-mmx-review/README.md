@@ -127,7 +127,7 @@ Mac 的材料审查会显示“用户目标未验收”。需要验证交付文�
 
 输入、证据、重试及输出位置检查都先于预检。参数或材料错误退出 2，不建目录。`--out` 须不存在且父目录已存在。真实预检失败退出 2，新目录只保存 `preflight.json`，与 stdout 的一行 JSON 相同，含 `reason`、`material_kind`、`native_requests=0` 和两项未评估状态。若入口依赖无法加载，仅当真实后端和新输出路径唯一明确时记账，未能确定的分类记为 `null`。
 
-真实运行在派发前写入 `request.json`。分类写在请求顶层，分片父级的 `sharded-request.json` 与每个子轮一致，不写入 `operation` 或结果顶层。每侧 wrapper 从实际交给原生 CLI 的附件或消息文件读回正文并记录摘要。每侧退出后立即保存原始 stdout/stderr。
+真实运行在派发前写入 `request.json`。单包和每个子轮的 `request.json`、分片父级的 `sharded-request.json` 都在顶层记录材料分类和 `planning`。其中 `attachment_budget_bytes` 是渲染后附件的字节上限，`max_shard_bytes` 是原始分片的字节上限。父级另记 `entry_version`，没有已复验子轮时也能区分入口版本。分类不写入 `operation` 或结果顶层。每侧 wrapper 从实际交给原生 CLI 的附件或消息文件读回正文并记录摘要。每侧退出后立即保存原始 stdout/stderr。
 
 单包完成后，`--out` 下有输入组原字节（`packet.json`、`material.txt`、`evidence-ids.json`、`prompt.txt`）、`request.json`（预计哈希、两侧 argv、判定代码与溯源文件的 sha256）、每侧的 `*-execution.json`、`*-observed-input.json`（实收 argv、环境键名、原字节 Base64，未捕获记 `unobserved`）、原始 stdout/stderr、`result.json`，最后写入 `record-manifest.json`。
 
@@ -137,7 +137,7 @@ Mac 的材料审查会显示“用户目标未验收”。需要验证交付文�
 
 在 ZCode 证据目录用 `gzip -dc stdout.ndjson.gz` 查看 CLI 原始输出。包装器每 1 MiB 或 5 秒刷出一次，被强杀时可取回到最后一次刷出的内容。`raw_stdout` 记录文件名 `file`、原始字节数 `bytes`、原文摘要 `sha256`、压缩字节数 `compressed_bytes` 和完整性 `complete`。`verify` 对完整流严格解压并核对长度和摘要。缺回执或 `complete=false` 时，`raw_stream` 报告可恢复字节数 `recovered_bytes` 和缺失字节数 `missing_bytes`，缺回执时后者为 `null`。
 
-`verify --run` 先核对清单摘要，再复算材料绑定、投票资格和结果。入口代码更新后，仍兼容指纹与冻结表 `ENTRY_COMPAT` 精确匹配的既有 0.5.0 和 0.4.7 归档，单包与分片都可复算，并标出 `compatible_entry_version`。这两类兼容档都不能用作 `--retry-from` 的来源，需要重试时用新目录重新运行。其他代码指纹漂移仍报告 `integrity=ok`、`replay=version_drift` 并退出 2，可用归档对应版本复算。只有 `replay=match` 且完整性通过才退出 0。回执诊断包含包装器和原生 CLI 的退出码、生效时限、协议错误及可核验的供应方 HTTP 状态、错误码和 `Retry-After`。Mac MMX 同时记录尝试次数和 Key 序号，可用 `MMX_KEY_POOL=0` 临时使用保存的登录。已知终态的新一轮可以关联前次归档清单及结果的指纹。
+`verify --run` 先核对清单摘要，再复算材料绑定、投票资格和结果。0.5.1、0.5.0 和 0.4.7 的归档指纹须与冻结表 `ENTRY_COMPAT` 精确匹配。单包和分片都可复算，结果标出 `compatible_entry_version`。这三种兼容档都不能用作 `--retry-from` 的来源。需要重试时用新目录重新运行。其他代码指纹漂移仍报告 `integrity=ok`、`replay=version_drift` 并退出 2，可用归档对应版本复算。只有 `replay=match` 且完整性通过才退出 0。回执诊断包含包装器和原生 CLI 的退出码、生效时限、协议错误及可核验的供应方 HTTP 状态、错误码和 `Retry-After`。Mac MMX 同时记录尝试次数和 Key 序号，可用 `MMX_KEY_POOL=0` 临时使用保存的登录。已知终态的新一轮可以关联前次归档清单及结果的指纹。
 
 ### 材料合同
 
@@ -188,6 +188,8 @@ DIFFSTAT 的补丁解析规则：同一文件段内文本 hunk 与二进制标�
 调用前核对实际安装根与合同版本。旧入口不识别 `--material-kind`，新入口要求首次真实运行带此参数。统一入口、合同副本和调用模板须在同一批发布中切换。
 
 ## 发布与回滚（macOS、Linux）
+
+64 KiB 真实探针跑完后，用写入归档的版本执行 `node tests/release/probe-judge.js <运行目录绝对路径>`，只读核验单包能否放宽到 64 KiB。第一层 `delivery` 检查传输和容量，第二层 `structure` 核对型号和每条验收条件，第三层 `decision` 只记录两侧和整轮的审核结果。两侧前两层都通过时退出 0（PASS），未通过时退出 1（FAIL），参数有误或归档不符合探针条件时退出 2（ERROR）。
 
 `scripts/publish.js` 把一个提交里的三个 skill 和两份合同一起发布到各安装根。从仓库或批次目录运行，不能从安装根运行。它靠 `/bin/ps` 判断审核是否仍在进行，须在沙箱外执行。`publish` 和 `rollback` 不带 `--apply` 时只报告计划。
 

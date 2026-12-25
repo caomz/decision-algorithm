@@ -286,9 +286,14 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     const env = cleanEnv({ ZMX_TEST_TMP_ROOT: base });
     const child = track(spawn(process.execPath, [entry, file], { env, shell: false, stdio: "ignore" }));
     const closed = once(child, "close");
-    for (let i = 0; i < 500 && !fs.existsSync(ready) && child.exitCode === null; i++) await delay(10);
-    assert.ok(fs.existsSync(ready), "nested runner did not start");
-    assert.ok(fs.existsSync(fs.readFileSync(ready, "utf8")));
+    let runRoot = "";
+    for (let i = 0; i < 500 && child.exitCode === null && child.signalCode === null; i++) {
+      if (fs.existsSync(ready)) runRoot = fs.readFileSync(ready, "utf8");
+      if (runRoot) break;
+      await delay(10);
+    }
+    assert.ok(runRoot, "nested runner did not start");
+    assert.ok(fs.existsSync(runRoot));
     assert.equal(child.kill(signal), true);
     const [code, killed] = await closed;
     assert.equal(killed, null, "entry must survive long enough to clean up");

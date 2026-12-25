@@ -9,6 +9,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
+const { isDeepStrictEqual } = require("node:util");
 const loadedRelease = releaseMark(); // before any sibling is loaded
 const { buildPrompt, validateReview, validateIds, strictJson } = loadSibling("zcode/scripts/review.js", () => require("../../zcode/scripts/review.js"));
 const mmxProfile = loadSibling("mmx/profiles/local.json", () => require("../../mmx/profiles/local.json"));
@@ -39,13 +40,22 @@ function releaseMark() {
 const ENTRY_VERSION = "0.5.1";
 // Pinned archive inputs for local verification only. A compatible replay never authorizes a retry.
 const ENTRY_COMPAT = Object.freeze({
+  "0.5.1": Object.freeze({
+    "review-run.js": "01ebbcbe84c0964e79820d26619cbddefa2b01acbd03679c3ab771072f3c7f17",
+    "review.js": "39f8297d5b1f7d37093d1ba1d2947f5940cbd66c4839042f9557ba157c7569c7",
+    "review-v1.schema.json": "f269a080098ecb4ab34ed8fd5aa4e76206ba662a6358be7fbd5451e9392bc546",
+    sharding: "a6645f688c65ccd7bd91309ffe423d3e00c20df53a1655f0ed9add1688d7f025",
+    coverage: "8a079204305a08ccd2d4031f5fb3593efe3fd5c4be973494882866caf43796d4",
+    planning: Object.freeze({ attachment_budget_bytes: 24576, max_shard_bytes: 24576 }),
+    forbiddenRecord: null,
+  }),
   "0.5.0": Object.freeze({
     "review-run.js": "4ced29b2ef2e799b4c22e850ae5b845ab735fa3846a8c862cdc39005c6be2ca8",
     "review.js": "39f8297d5b1f7d37093d1ba1d2947f5940cbd66c4839042f9557ba157c7569c7",
     "review-v1.schema.json": "f269a080098ecb4ab34ed8fd5aa4e76206ba662a6358be7fbd5451e9392bc546",
     sharding: "f10fb7464edc07002eabe230651f125dcac1e9b5714ed49e52789f96e8605333",
     coverage: "8a079204305a08ccd2d4031f5fb3593efe3fd5c4be973494882866caf43796d4",
-    planning: Object.freeze({ attachmentBudgetBytes: 24576, maxShardBytes: 24576 }),
+    planning: Object.freeze({ attachment_budget_bytes: 24576, max_shard_bytes: 24576 }),
     forbiddenRecord: null,
   }),
   "0.4.7": Object.freeze({
@@ -54,7 +64,7 @@ const ENTRY_COMPAT = Object.freeze({
     "review-v1.schema.json": "f269a080098ecb4ab34ed8fd5aa4e76206ba662a6358be7fbd5451e9392bc546",
     sharding: "a26f9e1643bd4604cf09ded474960a48d4ea6332102405b881f4d786dc761de6",
     coverage: "8a079204305a08ccd2d4031f5fb3593efe3fd5c4be973494882866caf43796d4",
-    planning: Object.freeze({ attachmentBudgetBytes: 24576, maxShardBytes: 24576 }),
+    planning: Object.freeze({ attachment_budget_bytes: 24576, max_shard_bytes: 24576 }),
     forbiddenRecord: "zcode-model-selection.json",
   }),
 });
@@ -89,6 +99,9 @@ const LIMITS = Object.freeze({
   timeoutMax: 3600 - MMX_WRAPPER_MARGIN_SECONDS,
   defaultTimeout: DEFAULT_TIMEOUT_SECONDS,
   defaultMaxTokens: 524288,
+});
+const PLANNING = Object.freeze({
+  attachment_budget_bytes: LIMITS.realAttachmentMaxBytes, max_shard_bytes: LIMITS.realAttachmentMaxBytes,
 });
 const TIMEOUT_PROFILES = Object.freeze({ default: DEFAULT_TIMEOUT_SECONDS, video: 900 });
 const VIDEO_TIMEOUT_REASON = "profile=video: GLM-5.4 max video reviews observed p50 452s, p90 >= 500s (2026-12)";
@@ -859,7 +872,7 @@ function planRealReview(bytes, maxShards = 1) {
   const input = buildRunPacket(bytes, { forShardPlanning: true });
   const promptBytes = Buffer.byteLength(input.prompt, "utf8");
   if (promptBytes <= LIMITS.realAttachmentMaxBytes) return { input, promptBytes, shardCount: 1 };
-  if (maxShards === 1) fail("rendered prompt exceeds 24 KiB; use --max-shards with an explicit multi-shard budget");
+  if (maxShards === 1) fail(`rendered prompt exceeds ${LIMITS.realAttachmentMaxBytes / 1024} KiB; use --max-shards with an explicit multi-shard budget`);
   const plan = require("./sharded-review.js").prepareShardedReview(bytes, { maxShards });
   return { input, promptBytes, shardCount: plan.shardCount, sharded: true };
 }
@@ -1423,7 +1436,7 @@ function writeRunRequest(out, { backend = "fixture", scenario, materialKind, tim
     backend, scenario, timeout_seconds: timeoutSeconds, max_tokens: maxTokens,
     ...(materialKind !== undefined ? { material_kind: materialKind } : {}),
     ...(operation ? { operation } : {}),
-    ...(backend === "real" ? { native_entries: nativeEntries, model_policy: REAL_MODEL_POLICY } : {}),
+    ...(backend === "real" ? { native_entries: nativeEntries, model_policy: REAL_MODEL_POLICY, planning: PLANNING } : {}),
     ...(versionProbe ? { zcode_version_probe: versionProbe } : {}),
     argv,
     // 组装时的基础环境键名（不含 fixture 机制注入的 TMPDIR/TMP/TEMP/REVIEW_*）；
@@ -1649,6 +1662,9 @@ function verifyRun(directory) {
   const replayProblems = [];
   if (!compatible && (backend === "real" || request.material_kind !== undefined) && !MATERIAL_KINDS.includes(request.material_kind)) {
     replayProblems.push("request.json material_kind missing or invalid");
+  }
+  if (!compatible && backend === "real" && !isDeepStrictEqual(request.planning, PLANNING)) {
+    replayProblems.push("request.json planning missing or invalid");
   }
   let inputs = null;
   try {
@@ -2301,7 +2317,7 @@ async function main(argv) {
 }
 
 module.exports = {
-  ENTRY_VERSION, ENTRY_COMPAT, LIMITS, TIMEOUT_PROFILES, USAGE, SKILLS, runtimeReport, checkZcodeDefaultModel,
+  ENTRY_VERSION, ENTRY_COMPAT, LIMITS, PLANNING, TIMEOUT_PROFILES, USAGE, SKILLS, runtimeReport, checkZcodeDefaultModel,
   MATERIAL_KINDS, resolveMaterialKind, readRunStatus,
   packetFrom, materialFrom, evidenceIdsFrom, buildRunPacket, assembleInputs,
   materialWarnings, tailUtf8, parsePatch, diffstatText, verifyChanges, coverageDeclared,
