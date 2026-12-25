@@ -1,7 +1,7 @@
 "use strict";
 const { cleanEnv, sentinelEnv, baseDirectories } = require("./support/env.js");
 
-const { track, teardown } = require("./support/teardown.js");
+const { track, untrack, teardown, presence } = require("./support/teardown.js");
 const { test, after } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -199,7 +199,65 @@ test("cleanup refuses a different directory at the original run path", () => {
   assert.equal(fs.readFileSync(path.join(base, original, "unowned"), "utf8"), "intact");
 });
 
-for (const signal of ["SIGINT", "SIGTERM"]) {
+// Each case leaves one child behind. It exits by itself after 20 s, so even a
+// broken entry cannot leave it running for good.
+const writer = 'const fs = require("node:fs"), late = require("node:path").join(process.env.TMPDIR, "late");' +
+  'setInterval(() => { try { fs.mkdirSync(late, { recursive: true }); fs.writeFileSync(late + "/" + Date.now(), ""); } catch {} }, 2);';
+for (const [name, body, { detached = false, tail = "", status = 2, stderr }] of [
+  ["a writer", writer, { stderr: /left processes running, stopped with SIGTERM:\n {2}\d+ .*node/ }],
+  ["a process that ignores SIGTERM", 'process.on("SIGTERM", () => {});', { stderr: /left processes running, stopped with SIGKILL:/ }],
+  ["a child of a test file that called process.exit", "", { tail: "process.exit(1);", stderr: /left processes running, stopped with SIGTERM:/ }],
+  ["a writer in its own session", writer, { detached: true, stderr: /cleanup failed, leftover / }],
+  ["a child that exits on its own shortly after the tests", "setTimeout(() => process.exit(), 300);", { status: 0, stderr: /^$/ }],
+]) {
+  test("the entry never reports success over " + name, {
+    skip: process.platform === "win32" && "requires POSIX process groups", timeout: 30000,
+  }, async () => {
+    const base = dir("leak");
+    const file = path.join(scratch, path.basename(base) + ".test.js"), pidFile = file + ".pid";
+    const code = "setTimeout(() => process.exit(), 20000);" + body;
+    fs.writeFileSync(file, [
+      'const child = require("node:child_process").spawn(process.execPath, ' + JSON.stringify(["-e", code, pidFile]) + ',',
+      '  { stdio: "ignore", detached: ' + detached + ' });',
+      'child.unref();',
+      'require("node:fs").writeFileSync(' + JSON.stringify(pidFile) + ', String(child.pid));',
+      'require("node:test").test("passes", async () => {',
+      '  await new Promise(resolve => setTimeout(resolve, 200));' + tail,
+      '});',
+    ].join("\n"));
+    const result = invoke(cleanEnv({ ZMX_TEST_TMP_ROOT: base }), file);
+    const leaked = track({ pid: Number(fs.readFileSync(pidFile, "utf8")), marker: pidFile });
+    assert.equal(result.status, status, result.stderr + result.stdout);
+    assert.match(result.stderr, stderr);
+    if (detached) return;
+    assert.equal(presence(leaked.pid), "gone");
+    untrack(leaked);
+    await delay(100);
+    assert.deepEqual(fs.readdirSync(base), []);
+  });
+}
+
+test("a zombie nobody reaps is not a leak", {
+  skip: !fs.existsSync("/usr/bin/perl") && "requires perl to leave an unreaped child", timeout: 30000,
+}, () => {
+  const base = dir("zombie");
+  const file = path.join(scratch, "zombie.test.js"), pidFile = file + ".pid";
+  // The child dies inside the runner's group. Its parent leaves that group and never waits for it.
+  const code = 'use POSIX; if (!fork) { POSIX::_exit(0) } POSIX::setsid(); sleep 20';
+  fs.writeFileSync(file, [
+    'const child = require("node:child_process").spawn("/usr/bin/perl", ' + JSON.stringify(["-e", code, pidFile]) + ', { stdio: "ignore" });',
+    'child.unref();',
+    'require("node:fs").writeFileSync(' + JSON.stringify(pidFile) + ', String(child.pid));',
+    'require("node:test").test("passes", async () => { await new Promise(resolve => setTimeout(resolve, 200)); });',
+  ].join("\n"));
+  const result = invoke(cleanEnv({ ZMX_TEST_TMP_ROOT: base }), file);
+  track({ pid: Number(fs.readFileSync(pidFile, "utf8")), marker: pidFile });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(result.stderr, "");
+  assert.deepEqual(fs.readdirSync(base), []);
+});
+
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   test("the entry forwards " + signal + " and waits for cleanup", {
     skip: process.platform === "win32" && "requires POSIX signals", timeout: 20000,
   }, async () => {
