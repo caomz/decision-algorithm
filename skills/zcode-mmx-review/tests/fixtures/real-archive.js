@@ -20,17 +20,18 @@ const write = (file, record) => {
   return hash(bytes);
 };
 const model = { zcode: "GLM-5.4", mmx: "MiniMax-M4" };
-const nativeEntries = { zcode: hash("synthetic zcode"), mmx: hash("synthetic mmx") };
+const syntheticEntries = { zcode: hash("synthetic zcode"), mmx: hash("synthetic mmx") };
 
 // Build a current, replayable format-2 archive entirely from fixture bytes.
 // No native process, login, network, provider or real sample is involved.
 function currentArchive(out, packetBytes, overrides = {}) {
   fs.mkdirSync(out);
+  const nativeEntries = { ...syntheticEntries, ...overrides.native_entries };
   const inputs = runner.buildRunPacket(packetBytes);
   runner.writeRunInputs(out, { packetBytes, inputs });
   const promptBytes = Buffer.from(inputs.prompt);
   const request = {
-    backend: "real", material_kind: "content", entry_version: runner.ENTRY_VERSION, model_policy: model, native_entries: nativeEntries,
+    backend: "real", material_kind: overrides.material_kind ?? "content", entry_version: runner.ENTRY_VERSION, model_policy: model, native_entries: nativeEntries,
     planning: runner.PLANNING, timeout_seconds: 20, max_tokens: 1024,
     packet_sha256: hash(packetBytes), material_sha256: hash(inputs.materialBytes),
     evidence_ids_sha256: hash(inputs.idsBytes), prompt_sha256: hash(promptBytes),
@@ -79,11 +80,13 @@ function currentArchive(out, packetBytes, overrides = {}) {
     evaluated[side] = runner.evaluateSide(side, { execution, stdoutBytes, observed,
       expected: { ...inputs, backend: "real", promptBytes, argv, requiredModel: model[side], nativeEntry: nativeEntries[side] } });
   }
-  const outcome = runner.tally({ cancelled: false, sides: evaluated });
-  runner.writeRunRecords(out, { backend: "real", timeoutSeconds: 20, maxTokens: 1024, request,
-    round: { cancelled: false, outcome, evaluated, executions } });
+  const cancelled = Object.values(executions).some(({ execution }) => execution.state === "cancelled");
+  const outcome = runner.tally({ cancelled, sides: evaluated });
+  const result = runner.writeRunRecords(out, { backend: "real", timeoutSeconds: 20, maxTokens: 1024, request,
+    round: { cancelled, outcome, evaluated, executions } });
   const verified = runner.verifyRun(out);
   assert.equal(verified.replay, "match", JSON.stringify(verified));
+  return result;
 }
 
 // As in the compatibility suite, change the entry fingerprint and re-seal
@@ -107,28 +110,48 @@ function pinArchive(out, version, fingerprint = runner.ENTRY_COMPAT[version]["re
   return write(manifest, records);
 }
 
-async function currentShardedArchive(t, out) {
+async function currentShardedArchive(t, out, overrides = {}) {
   // Let the real shard writer seal the parent. Replace its only launcher
   // before loading it, and supply each child's records in process.
   const modulePath = require.resolve("../../scripts/sharded-review.js");
-  assert.equal(require.cache[modulePath], undefined, "the launcher must be intercepted before module load");
+  const nativeEntries = { ...syntheticEntries, ...overrides.native_entries };
+  let index = 0;
   const stub = t.mock.method(cp, "spawn", (file, args) => {
     assert.equal(file, process.execPath);
     assert.equal(args[args.indexOf("--material-kind") + 1], "content");
     const out = args[args.indexOf("--out") + 1];
-    currentArchive(out, fs.readFileSync(args[args.indexOf("--packet") + 1]));
+    const patch = overrides.shards?.[index++] ?? {};
+    let code = 2;
+    if (patch.incomplete) {
+      fs.mkdirSync(out);
+      if (patch.preflight) write(path.join(out, "preflight.json"), patch.preflight);
+    } else {
+      code = currentArchive(out, fs.readFileSync(args[args.indexOf("--packet") + 1]),
+        { ...patch, native_entries: nativeEntries }).exit_code;
+    }
     const child = new EventEmitter();
-    queueMicrotask(() => child.emit("close", 0, null));
+    queueMicrotask(() => child.emit("close", code, null));
     return child;
   });
-  const { runShardedReview } = require(modulePath);
+  // Each invocation needs its own captured launcher, even after a previous replay.
+  const previous = require.cache[modulePath];
+  delete require.cache[modulePath];
+  let runShardedReview;
+  try { ({ runShardedReview } = require(modulePath)); }
+  finally {
+    if (previous) require.cache[modulePath] = previous;
+    else delete require.cache[modulePath];
+    stub.mock.restore();
+  }
   const packetBytes = Buffer.from(JSON.stringify({ facts: [{ id: "F1", text: "x".repeat(27000) }],
     goal: { request: "Check text", acceptance: ["Only x"], acceptance_scope: "per_shard" } }));
   const result = await runShardedReview({ out, packetBytes, maxShards: 2, timeoutSeconds: 20, maxTokens: 1024,
     nativeEntries, materialKind: "content" });
-  assert.equal(stub.mock.callCount(), 2);
-  stub.mock.restore();
-  assert.equal(result.review_gate, "PASS");
+  assert.equal(stub.mock.callCount(), result.shards.length);
+  if (!overrides.shards) {
+    assert.equal(result.shards.length, 2);
+    assert.equal(result.review_gate, "PASS");
+  }
   return result;
 }
 

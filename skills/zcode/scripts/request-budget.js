@@ -75,4 +75,4 @@ function observation(directory, policy, modelRequests) {
     ...(modelOverride ? { model_override: modelOverride } : {}) };
 }
 
-module.exports = { prepare, observation, digest, currentDispatcher, modelPin };
+module.exports = { prepare, observation, digest, currentDispatcher, modelPin, ENTRY_SHA256 };

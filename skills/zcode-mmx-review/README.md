@@ -139,6 +139,38 @@ Mac 的材料审查会显示“用户目标未验收”。需要验证交付文�
 
 `verify --run` 先核对清单摘要，再复算材料绑定、投票资格和结果。0.5.1、0.5.0 和 0.4.7 的归档指纹须与冻结表 `ENTRY_COMPAT` 精确匹配。单包和分片都可复算，结果标出 `compatible_entry_version`。这三种兼容档都不能用作 `--retry-from` 的来源。需要重试时用新目录重新运行。其他代码指纹漂移仍报告 `integrity=ok`、`replay=version_drift` 并退出 2，可用归档对应版本复算。只有 `replay=match` 且完整性通过才退出 0。回执诊断包含包装器和原生 CLI 的退出码、生效时限、协议错误及可核验的供应方 HTTP 状态、错误码和 `Retry-After`。Mac MMX 同时记录尝试次数和 Key 序号，可用 `MMX_KEY_POOL=0` 临时使用保存的登录。已知终态的新一轮可以关联前次归档清单及结果的指纹。
 
+### 台账
+
+在仓库根目录运行。每 20 轮或每两周查看一次。已结束的尝试不足 20 次时，报告会提示样本量。
+
+```bash
+node skills/zcode-mmx-review/scripts/review-ledger.js --root DIR [--root DIR ...] [--exclude DIR ...] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]
+```
+
+`--root` 要给真实目录路径，各级目录都不能是符号链接。用 `--exclude` 排除测试目录。日期按本地时间计算，含首尾两天。台账只读，不跟随链接，不联网，不派发复核。
+
+默认向 stdout 输出中文 Markdown 表格。耗时四舍五入到整秒，体积以 MB 显示，保留两位小数（1 MB = 1,000,000 字节）。加 `--json` 输出一行 JSON，含逐次记录 `rows`，保留原始秒数和字节数。两种格式都不输出材料或复核正文。
+
+1. 按 `material_kind` 统计尝试数。真实归档须能从请求记录核对 ZCode CLI 指纹。仅有预检失败记录也计一次。分片只计父轮，移入其他运行目录的独立旧档单独统计。旧档缺少分类时归入 `unlabeled`。
+2. 判决覆盖分为两侧有效、只有一侧、都没有。有效的 `FAIL` 也算一票。进行中和存活未知单列。
+3. 每次失败只归一类，另列各侧原因。两侧都失败时取先结束的一侧。时间相同或缺失取 ZCode。
+4. 分侧统计全部执行和有效票的耗时 p50、p90。耗时表的“最长”只取有效票的最大值。每片单算，预检拦下不计耗时。另列每侧请求次数和 ZCode 原始流压缩前与落盘体积。
+
+| 失败原因 | 含义 |
+| --- | --- |
+| 超时 `timeout` | 父进程或请求达到时限 |
+| 模型漂移 `model_drift` | 模型与策略或指定值不符，或模型覆写失败 |
+| 结构错误 `invalid_review` | 回执或复核结果无法解析、结构不合规或判决不一致 |
+| 分片缺证 `shard_evidence_gap` | 两侧都有有效票，分片汇总仍为 `NOT_EVALUATED` |
+| 输出截断 `output_truncated` | 输出被截断，或输出、思考预算耗尽 |
+| 原始流超限 `stream_capped` | 原始流达到采集上限，含 `output_limit` |
+| 写入失败 `io_error` | 采集或写入失败 |
+| 取消 `cancelled` | 整轮或单侧被取消，或该侧未启动 |
+| 传输或供应方错误 `provider_error` | 连接、响应、配额、鉴权或 API 报错 |
+| 宿主中断 `host_killed` | 宿主已退出且缺少最终记录，或包装器被信号终止 |
+| 预检失败 `preflight_failed` | 发请求前被拦下，含 `release_changed` 和 `dependency_missing` |
+| 其他 `other` | 记录不可读、归档损坏、重放不一致或原因未明 |
+
 ### 材料合同
 
 `packet.json` v1 只认 `facts`（非空）与可选的 `constraints/assumptions/uncovered`；v2 另加 `goal / changes / execution / claims / provenance`，证据 ID 由入口按保留名派生（`GOAL`、`AC-n`、`DIFFSTAT`、`PATCH`、`TEST-n`、`CLAIM-n`，facts 的 id 不得与它们冲突），material 里的补丁与日志正文只在 evidence 出现一次。`run` 会复核补丁的 UTF-8 sha256、可解析性、空补丁与体积上限。`material_warnings`（`no_goal` / `no_changes` / `no_execution` / `claims_without_execution`）只提示材料形状，不影响 gate。

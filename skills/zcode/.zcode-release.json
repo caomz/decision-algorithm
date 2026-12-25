@@ -9,7 +9,7 @@
     "references/verification.md": "d9f270eadc645db447a5f8837d6305ac35421239889689f6b97be4d6258e6afa",
     "scripts/repin-release.js": "3b7ffdbe60043a46858676aeb88daca905f5b00d5ba529409cdf756a4109fdbd",
     "scripts/request-budget-preload.cjs": "544e06e3fe12c72dd3a621747bb91f636d6b92a51d9b2630493a4c4be697006d",
-    "scripts/request-budget.js": "e45268f0e7c10b754a2f815a30fea122ab481db8ec2c7cbfb9fbc5d709478ec6",
+    "scripts/request-budget.js": "8233e94d96351f2c1c658a3365622be4c0ccccc459ec95bd091a898d70920d56",
     "scripts/review.js": "39f8297d5b1f7d37093d1ba1d2947f5940cbd66c4839042f9557ba157c7569c7",
     "scripts/zcode-batch.js": "792a0b90855ca3d2a242f1d97c4d3a267494577d2f335a6bcd713611e0b9fdcb",
     "scripts/zcode-chat.js": "8a9f8cb7f937b85922dff0a1a2cedb4ca301c781545b972d046f775233ee3536",
