@@ -1,4 +1,5 @@
 "use strict";
+require("./support/env.js");
 
 // 审核指令金样：chat 模式的提示词字节不变（仍等于 1.4.1 的输出），
 // review 与 challenge 两种模式在固定 material/ids 下生成 P 的 sha256 写死。

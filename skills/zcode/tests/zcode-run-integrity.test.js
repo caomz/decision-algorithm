@@ -1,4 +1,5 @@
 "use strict";
+require("./support/env.js");
 // NEW offline-only Durable Job adversarial contract tests. No provider access.
 // Every wrapper invocation is recorded independently, outside the supervisor.
 const { test, after } = require("node:test");

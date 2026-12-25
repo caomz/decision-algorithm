@@ -17,17 +17,17 @@
     "tests/fixtures/fake-zcode.cjs": "6cfa1d92a63af378d9a0258018ea853f8c695e6ce21aa667e44579bf36287d57",
     "tests/fixtures/install-budget-test.cjs": "dbfbdb4a9886cd8a7195ccb38fc0228d4f0d595c2cccc774a4b16fb22a8a53a9",
     "tests/fixtures/synthetic-budget.cjs": "c63c17701b57f99e2bb74f3ccc87695ce58da885d8c0b0ac69a11aeb468ab82f",
-    "tests/repin-release.test.js": "04c9eb364d50693732a619f3cda7c2dde58bb1f28103a40bb406301acb7e8320",
-    "tests/request-budget.test.js": "9e95b7920a4b6652c47978c53979b9fed56c51ff03ece9b3c6741fe896696199",
-    "tests/review-golden.test.js": "a16873ad9754d967a1bf844871c96bcbc6471883f69bef1f3ea46798a80ce536",
-    "tests/scratch-home.test.js": "f2fb33a54de8ebc51941f59a134da7817d83cce70ac3903d94e99ae3155f40ba",
+    "tests/repin-release.test.js": "10a583cc4534101ce57ce26a47d4549fb55617def2827e8f2f274029f5052e80",
+    "tests/request-budget.test.js": "bab0dbed938f4cad2662a2f180a4c1d4e476c6d36d4e618285f9a0b0fd5d9757",
+    "tests/review-golden.test.js": "7fa22b5ce3f2a65babba9d4d5da4b736d689d7910cdcc1607726e79fad31e10e",
+    "tests/scratch-home.test.js": "8464ecfed6f0e00c6692ea0f09d862fdfd6e2ef2dd7b806e80623c4418f5810c",
     "tests/support/env.js": "e7c31a0c31dc99eec5c67cb07428519329808e2775a36818f8a5e2d83c4a5b85",
     "tests/support/offline-test.js": "8f02e8c698546872a0b74e520a648097bd77c96ef8e90e7343bb408273ba9970",
     "tests/support/teardown.js": "3ad7a67177c43f8ee77139e0151a5f36b06042b315196d368cfe6f7130977768",
-    "tests/zcode-batch.test.js": "304559e3efd182e70ae7e18778f19b9e6d11ab72c214ea855f4855f804ffd554",
-    "tests/zcode-chat.test.js": "e17beb4fb614668650e7dfd9446ad3523a3f5914ec66083841195101155bb04f",
-    "tests/zcode-run-cli.test.js": "228345d65d584445ce381eaf1ccfe5b6dced67777fbf034824974bead487135b",
-    "tests/zcode-run-integrity.test.js": "af7a0feafd23c9e6f5980e1697b9e5666f84f9afbc64db4eca45ce4d3aa02a8d"
+    "tests/zcode-batch.test.js": "ffa3582936873877e97cb1f2a74ac3b4da973c2125511674f194dbeab301f337",
+    "tests/zcode-chat.test.js": "ef0f9704b9b2ca86ca1cf49c9fd532eb05764bef2acbfa055f314d45cdfba0d8",
+    "tests/zcode-run-cli.test.js": "9d5398aec1014da0d54c911f084ea755a1cca709e0180baaaa6c821e57efbac0",
+    "tests/zcode-run-integrity.test.js": "8ba70f8355a96d4913d206eed4e1ebd14b9fd1684e8fd49cb78a0ac8a8f58819"
   },
   "review_sha256": "39f8297d5b1f7d37093d1ba1d2947f5940cbd66c4839042f9557ba157c7569c7"
 }

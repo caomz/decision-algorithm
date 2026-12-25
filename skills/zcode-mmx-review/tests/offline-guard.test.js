@@ -127,6 +127,21 @@ test("env.js rejects direct invocation and an escaped temp symlink, and accepts 
   }
 });
 
+test("no test file of the three suites runs outside the offline entry", { timeout: 60000 }, () => {
+  const env = cleanEnv();
+  delete env.ZMX_OFFLINE_TEST;
+  delete env.ZMX_TEST_RUN_ROOT;
+  const ran = [];
+  for (const suite of ["mmx", "zcode", "zcode-mmx-review"]) {
+    const tests = path.resolve(__dirname, "../..", suite, "tests");
+    for (const name of fs.readdirSync(tests).filter(name => name.endsWith(".test.js"))) {
+      const child = invoke(env, path.join(tests, name), []);
+      if (child.status === 0 || !child.stderr.includes("offline test entry required: run node skills/" + suite + "/")) ran.push(suite + "/" + name);
+    }
+  }
+  assert.deepEqual(ran, []);
+});
+
 test("children may only add fixture bins and the fixed base directories", () => {
   const bin = dir("fixture-bin");
   assert.deepEqual(cleanEnv({ PATH: bin }).PATH.split(path.delimiter), [...new Set([bin, ...baseDirectories()])]);
@@ -238,7 +253,7 @@ for (const [name, body, { detached = false, tail = "", status = 2, stderr }] of 
 }
 
 test("a zombie nobody reaps is not a leak", {
-  skip: !fs.existsSync("/usr/bin/perl") && "requires perl to leave an unreaped child", timeout: 30000,
+  skip: (process.platform === "win32" || !fs.existsSync("/usr/bin/perl")) && "requires perl to leave an unreaped child", timeout: 30000,
 }, () => {
   const base = dir("zombie");
   const file = path.join(scratch, "zombie.test.js"), pidFile = file + ".pid";

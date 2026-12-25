@@ -1,4 +1,5 @@
 "use strict";
+require("./support/env.js");
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -75,7 +76,7 @@ const legacy = () => new Promise((ok, bad) => {
     fs.writeFileSync(file, source);
     const child = spawn(process.execPath, ["--require", preload, file,
       "http://127.0.0.1:" + server.address().port + (scenario==="unknown-path" ? "/unknown" : "/v1/chat/completions"), scenario],
-    { stdio: ["ignore", "ignore", "pipe"], env: { ZCODE_WRAPPER_BUDGET_DIR: dir, ZCODE_WRAPPER_ENTRY_SHA256: budget.digest(file), ZCODE_WRAPPER_OUTPUT_LIMIT: "8" } });
+    { stdio: ["ignore", "ignore", "pipe"], env: { HOME: dir, TMPDIR: dir, ZCODE_WRAPPER_BUDGET_DIR: dir, ZCODE_WRAPPER_ENTRY_SHA256: budget.digest(file), ZCODE_WRAPPER_OUTPUT_LIMIT: "8" } });
     let err = "";
     child.stderr.on("data", bytes => { err += bytes; });
     const [code] = await once(child, "close");
@@ -150,7 +151,7 @@ const model = () => fetch("https://fixture.invalid/v1/messages", { method: "POST
 })().catch(error => { console.error(error); process.exitCode = 1; });`);
     const hash = budget.digest(file);
     const child = spawn(process.execPath, ["--require", transport, "--require", preload, file, scenario], {
-      stdio: ["ignore", "ignore", "pipe"], env: { ZCODE_WRAPPER_BUDGET_DIR: dir,
+      stdio: ["ignore", "ignore", "pipe"], env: { HOME: dir, TMPDIR: dir, ZCODE_WRAPPER_BUDGET_DIR: dir,
         ZCODE_WRAPPER_ENTRY_SHA256: hash, ZCODE_WRAPPER_OUTPUT_LIMIT: "8" },
     });
     t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
@@ -220,7 +221,7 @@ const assert=require("node:assert/strict"), original=${JSON.stringify(original)}
     const entryHash = budget.digest(file);
     const child = spawn(process.execPath, ["--require",preload,file,
       "http://127.0.0.1:" + server.address().port + "/v1/chat/completions", scenario],
-      {stdio:["ignore","ignore","pipe"],env:{ZCODE_WRAPPER_BUDGET_DIR:dir,ZCODE_WRAPPER_ENTRY_SHA256:entryHash,ZCODE_WRAPPER_OUTPUT_LIMIT:"8"}});
+      {stdio:["ignore","ignore","pipe"],env:{HOME:dir,TMPDIR:dir,ZCODE_WRAPPER_BUDGET_DIR:dir,ZCODE_WRAPPER_ENTRY_SHA256:entryHash,ZCODE_WRAPPER_OUTPUT_LIMIT:"8"}});
     t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
     let stderr="";
     child.stderr.on("data",chunk=>{stderr+=chunk;});

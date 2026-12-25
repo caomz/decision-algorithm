@@ -1,4 +1,5 @@
 "use strict";
+require("./support/env.js");
 // Offline tests for scripts/repin-release.js: which paths a re-pin puts in the
 // manifest, and that the wrapper's install check accepts the manifest after.
 const { test, after } = require("node:test");

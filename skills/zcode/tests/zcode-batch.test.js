@@ -1,4 +1,5 @@
 "use strict";
+require("./support/env.js");
 
 // Offline contract tests for zcode-batch.js. No real model calls: every shard
 // is served by a test-injected fake wrapper that scripts replies from
