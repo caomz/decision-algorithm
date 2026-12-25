@@ -16,9 +16,27 @@ const { keySwitchReason } = require("../../mmx/scripts/mmx-native-budget.js");
 const { DEFAULT_TIMEOUT_SECONDS: zcodeDefaultTimeout, providerConfigPath } = require("../../zcode/scripts/zcode-chat.js");
 
 const ENTRY_VERSION = "0.5.0";
-// Exact 0.4.7 baseline. Its material, vote and replay rules are unchanged.
-// Compatibility is for local verification only, never authorization to retry.
-const PREVIOUS_ENTRY_SHA256 = "8a4e9a782c763985389a50defbf8a16712337eff58e3c4b70ec626d0ec21c7eb";
+// Pinned archive inputs for local verification only. A compatible replay never authorizes a retry.
+const ENTRY_COMPAT = Object.freeze({
+  "0.5.0": Object.freeze({
+    "review-run.js": "4ced29b2ef2e799b4c22e850ae5b845ab735fa3846a8c862cdc39005c6be2ca8",
+    "review.js": "39f8297d5b1f7d37093d1ba1d2947f5940cbd66c4839042f9557ba157c7569c7",
+    "review-v1.schema.json": "f269a080098ecb4ab34ed8fd5aa4e76206ba662a6358be7fbd5451e9392bc546",
+    sharding: "f10fb7464edc07002eabe230651f125dcac1e9b5714ed49e52789f96e8605333",
+    coverage: "8a079204305a08ccd2d4031f5fb3593efe3fd5c4be973494882866caf43796d4",
+    planning: Object.freeze({ attachmentBudgetBytes: 24576, maxShardBytes: 24576 }),
+    forbiddenRecord: null,
+  }),
+  "0.4.7": Object.freeze({
+    "review-run.js": "8a4e9a782c763985389a50defbf8a16712337eff58e3c4b70ec626d0ec21c7eb",
+    "review.js": "39f8297d5b1f7d37093d1ba1d2947f5940cbd66c4839042f9557ba157c7569c7",
+    "review-v1.schema.json": "f269a080098ecb4ab34ed8fd5aa4e76206ba662a6358be7fbd5451e9392bc546",
+    sharding: "a26f9e1643bd4604cf09ded474960a48d4ea6332102405b881f4d786dc761de6",
+    coverage: "8a079204305a08ccd2d4031f5fb3593efe3fd5c4be973494882866caf43796d4",
+    planning: Object.freeze({ attachmentBudgetBytes: 24576, maxShardBytes: 24576 }),
+    forbiddenRecord: "zcode-model-selection.json",
+  }),
+});
 // Only the unified real review uses this deployment's exact-pair contract.
 // Standalone wrappers and fixture adjudication retain their original behavior.
 const REAL_MODEL_POLICY = Object.freeze({ zcode: "GLM-5.4", mmx: "MiniMax-M4" });
@@ -1401,10 +1419,16 @@ function verifyRun(directory) {
   }
   if (problems.length) return { integrity: "corrupt", problems, replay: null, exit_code: 2 };
 
-  const previous = backend === "real" && ENTRY_VERSION === "0.5.0" && request.entry_version === "0.4.7" &&
-    request.adjudication_code["review-run.js"] === PREVIOUS_ENTRY_SHA256 && !listed.has("zcode-model-selection.json");
-  const drift = Object.entries(ADJUDICATION_FILES).filter(([name, file]) =>
-    !(previous && name === "review-run.js") && request.adjudication_code[name] !== sha256File(file)).map(([name]) => name);
+  const row = backend === "real" && typeof request.entry_version === "string" && Object.hasOwn(ENTRY_COMPAT, request.entry_version)
+    ? ENTRY_COMPAT[request.entry_version] : null;
+  const compatible = row && request.adjudication_code["review-run.js"] === row["review-run.js"] &&
+    (!row.forbiddenRecord || !listed.has(row.forbiddenRecord));
+  const drift = Object.entries(ADJUDICATION_FILES).filter(([name, file]) => {
+    const archived = request.adjudication_code[name];
+    if (!compatible) return archived !== sha256File(file);
+    // Replay uses the installed judge and schema even for a pinned entry.
+    return archived !== row[name] || (name !== "review-run.js" && sha256File(file) !== row[name]);
+  }).map(([name]) => name);
   if (drift.length) return { integrity: "ok", replay: "version_drift", drifted: drift, exit_code: 2 };
   // After the exact adjudicator hashes match, a real archive may not omit,
   // override or partially record this executable's policy.
@@ -1513,7 +1537,7 @@ function verifyRun(directory) {
   return {
     integrity: "ok",
     replay: replayProblems.length ? "mismatch" : "match",
-    ...(previous ? { compatible_entry_version: "0.4.7" } : {}),
+    ...(compatible ? { compatible_entry_version: request.entry_version } : {}),
     backend,
     problems: replayProblems,
     replayed: { round_status: outcome.round_status, review_gate: outcome.review_gate, cancelled },
@@ -1969,11 +1993,11 @@ async function main(argv) {
 }
 
 module.exports = {
-  ENTRY_VERSION, LIMITS, USAGE, SKILLS, runtimeReport, checkZcodeDefaultModel,
+  ENTRY_VERSION, ENTRY_COMPAT, LIMITS, USAGE, SKILLS, runtimeReport, checkZcodeDefaultModel,
   packetFrom, materialFrom, evidenceIdsFrom, buildRunPacket, assembleInputs,
   materialWarnings, tailUtf8, parsePatch, diffstatText, verifyChanges, coverageDeclared,
   family, evaluateSide, tally, runFixtureRound: runReviewRound, verifyRun, doctorOffline, argsFrom, ADJUDICATION_FILES,
-  writeRunInputs, writeRunRecords, validateMaxShards, planRealReview, verifyReviewArchive, recordRunOwner,
+  writeRunInputs, writeRunRecords, validateMaxShards, planRealReview, verifyReviewArchive, runOperation, recordRunOwner,
 };
 
 if (require.main === module) {

@@ -6,10 +6,11 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
+const { createHash } = require("node:crypto");
 const { once } = require("node:events");
 const { setTimeout: delay } = require("node:timers/promises");
 const { prepareShardedReview, verifyShardedReview } = require("../scripts/sharded-review.js");
-const { buildRunPacket } = require("../scripts/review-run.js");
+const { buildRunPacket, ENTRY_COMPAT, runOperation, verifyRun } = require("../scripts/review-run.js");
 const mmxFixture = require("../../mmx/tests/fixtures/native-budget-fixture.cjs");
 
 const runner = path.resolve(__dirname, "../scripts/review-run.js");
@@ -105,6 +106,54 @@ function result(box, code) {
   return json(path.join(box.out, "result.json"));
 }
 
+// Start each variant from the same verified fixture. The parent seals the child
+// manifests, so update them only after sealing the child requests and results.
+function archivedShards(box, parentVersion, childVersions, { selection = parentVersion !== "0.4.7", coverage } = {}) {
+  const out = fs.mkdtempSync(path.join(box.root, "archive-"));
+  const { shards } = json(path.join(box.out, "result.json"));
+  assert.equal(shards.length, childVersions.length);
+  const omitted = new Set();
+  if (!selection) omitted.add(path.join(box.out, "zcode-model-selection.json"));
+  for (const [i, { id }] of shards.entries()) {
+    if (childVersions[i] === "0.4.7") omitted.add(path.join(box.out, "parts", id, "run", "zcode-model-selection.json"));
+  }
+  fs.cpSync(box.out, out, { recursive: true, filter: file => !omitted.has(file) });
+  function write(file, record) {
+    const bytes = JSON.stringify(record) + "\n";
+    fs.writeFileSync(file, bytes);
+    return createHash("sha256").update(bytes).digest("hex");
+  }
+  const manifest = json(path.join(out, "record-manifest.json"));
+  if (!selection) delete manifest.files["zcode-model-selection.json"];
+  for (const [i, { id }] of shards.entries()) {
+    const version = childVersions[i];
+    const prefix = "parts/" + id + "/run/";
+    const run = path.join(out, prefix);
+    if (version) {
+      const child = json(path.join(run, "record-manifest.json"));
+      if (version === "0.4.7") delete child.files["zcode-model-selection.json"];
+      for (const name of ["request.json", "result.json"]) {
+        const file = path.join(run, name);
+        const record = json(file);
+        record.entry_version = version;
+        if (name === "request.json") record.adjudication_code["review-run.js"] = ENTRY_COMPAT[version]["review-run.js"];
+        child.files[name] = write(file, record);
+      }
+      manifest.files[prefix + "record-manifest.json"] = write(path.join(run, "record-manifest.json"), child);
+    }
+    const verified = verifyRun(run);
+    assert.equal(verified.replay, "match", id);
+    assert.equal(verified.compatible_entry_version, version, id);
+  }
+  const file = path.join(out, "sharded-request.json");
+  const request = json(file);
+  if (parentVersion) request.code.sharding = ENTRY_COMPAT[parentVersion].sharding;
+  if (coverage) request.code.coverage = coverage;
+  manifest.files["sharded-request.json"] = write(file, request);
+  write(path.join(out, "record-manifest.json"), manifest);
+  return out;
+}
+
 test("planning binds UTF-8 bytes, common context and the complete per-side prompt", () => {
   const p = prepareShardedReview(raw, { maxShards: 2 });
   const other = prepareShardedReview(raw, { maxShards: 2, roundId: "a".repeat(32) });
@@ -121,6 +170,17 @@ test("planning binds UTF-8 bytes, common context and the complete per-side promp
     assert.ok(!part.facts[0].text.includes("\ufffd"));
   }
   assert.throws(() => prepareShardedReview(raw, { maxShards: 1 }), /budget/);
+});
+
+test("replay planning independently bounds rendered attachments and raw shard bytes", () => {
+  const prepare = planning => prepareShardedReview(raw, { maxShards: 8, planning });
+  const live = prepare();
+  const smaller = prepare({ attachmentBudgetBytes: 16000, maxShardBytes: 24576 });
+  assert.ok(smaller.promptBytes.every(bytes => bytes <= 16000));
+  assert.ok(smaller.shardBytes < live.shardBytes);
+  const capped = prepare({ attachmentBudgetBytes: 24576, maxShardBytes: 8192 });
+  assert.equal(capped.shardBytes, 8192);
+  assert.deepEqual(prepare().plan, live.plan);
 });
 
 test("goal acceptance scope is validated and bound to canonical input bytes", () => {
@@ -175,6 +235,42 @@ describe("shard orchestration with isolated native CLI fixtures", {
     fs.renameSync(first, path.join(box.root, "first-child"));
     fs.renameSync(second, first);
     assert.equal(verifyShardedReview(box.out).exit_code, 2);
+    count(box, ["S-0001", "S-0002"]);
+  });
+  test("both pinned sharded archives replay locally and refuse retry before dispatch", () => {
+    const box = setup();
+    result(box, 0);
+    assert.equal(verifyShardedReview(box.out).compatible_entry_version, undefined);
+    for (const version of ["0.5.0", "0.4.7"]) {
+      const dir = archivedShards(box, version, [version, version]);
+      const verified = verifyShardedReview(dir);
+      assert.equal(verified.exit_code, 0, JSON.stringify(verified));
+      assert.equal(verified.replay, "match");
+      assert.equal(verified.compatible_entry_version, version);
+      assert.throws(() => runOperation({ backend: "real", retryFrom: dir, retryReason: "local fixture" }), {
+        message: "retry requires a terminal archive that replays under the matching backend and version",
+      });
+    }
+    count(box, ["S-0001", "S-0002"]);
+  });
+  test("sharded compatibility requires one matching generation, parent evidence and coverage code", () => {
+    const box = setup();
+    result(box, 0);
+    for (const [parent, children, options, drifted] of [
+      ["0.5.0", ["0.4.7", "0.5.0"], {}, "sharding"],
+      ["0.4.7", ["0.5.0", "0.5.0"], {}, "sharding"],
+      ["0.5.0", ["0.5.0", undefined], {}, "sharding"],
+      [undefined, ["0.5.0", "0.5.0"], {}, "review-run.js"],
+      ["0.4.7", ["0.4.7", "0.4.7"], { selection: true }, "sharding"],
+      ["0.5.0", ["0.5.0", "0.5.0"], { coverage: "0".repeat(64) }, "coverage"],
+    ]) {
+      const dir = archivedShards(box, parent, children, options);
+      const verified = verifyShardedReview(dir);
+      assert.equal(verified.integrity, "ok", JSON.stringify(verified));
+      assert.equal(verified.replay, "version_drift", JSON.stringify({ parent, children, options }));
+      assert.equal(verified.exit_code, 2);
+      assert.ok(verified.drifted.includes(drifted));
+    }
     count(box, ["S-0001", "S-0002"]);
   });
   test("an intact older sharded archive reports version drift and still rejects content changes", () => {

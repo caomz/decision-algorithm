@@ -91,6 +91,49 @@ function copyArchive(source, name, { skip = [], edits = {} } = {}) {
 const verifyCli = dir => runCli(["verify", "--run", dir]);
 const reportOf = result => JSON.parse(result.stdout);
 
+test("ENTRY_COMPAT pins exactly two immutable archive baselines", () => {
+  const shared = {
+    "review.js": "39f8297d5b1f7d37093d1ba1d2947f5940cbd66c4839042f9557ba157c7569c7",
+    "review-v1.schema.json": "f269a080098ecb4ab34ed8fd5aa4e76206ba662a6358be7fbd5451e9392bc546",
+    coverage: "8a079204305a08ccd2d4031f5fb3593efe3fd5c4be973494882866caf43796d4",
+    planning: { attachmentBudgetBytes: 24576, maxShardBytes: 24576 },
+  };
+  assert.deepEqual(runner.ENTRY_COMPAT, {
+    "0.5.0": {
+      ...shared,
+      "review-run.js": "4ced29b2ef2e799b4c22e850ae5b845ab735fa3846a8c862cdc39005c6be2ca8",
+      sharding: "f10fb7464edc07002eabe230651f125dcac1e9b5714ed49e52789f96e8605333",
+      forbiddenRecord: null,
+    },
+    "0.4.7": {
+      ...shared,
+      "review-run.js": "8a4e9a782c763985389a50defbf8a16712337eff58e3c4b70ec626d0ec21c7eb",
+      sharding: "a26f9e1643bd4604cf09ded474960a48d4ea6332102405b881f4d786dc761de6",
+      forbiddenRecord: "zcode-model-selection.json",
+    },
+  });
+  const rows = Object.values(runner.ENTRY_COMPAT);
+  for (const level of [runner.ENTRY_COMPAT, ...rows, ...rows.map(row => row.planning)]) {
+    assert.ok(Object.isFrozen(level));
+    assert.throws(() => { level[Object.keys(level)[0]] = null; }, TypeError);
+  }
+});
+
+test("archive baselines share the live judge, schema and coverage code but have distinct entry and sharding hashes", () => {
+  const files = {
+    ...runner.ADJUDICATION_FILES,
+    sharding: require.resolve("../scripts/sharded-review.js"),
+    coverage: require.resolve("../scripts/shard-coverage.js"),
+  };
+  for (const [name, file] of Object.entries(files)) {
+    const current = sha256(fs.readFileSync(file));
+    for (const [version, row] of Object.entries(runner.ENTRY_COMPAT)) {
+      const compare = name === "review-run.js" || name === "sharding" ? assert.notEqual : assert.equal;
+      compare(row[name], current, version + " " + name);
+    }
+  }
+});
+
 // ---------------------------------------------------------------------------
 // packet v1 解析与规范化
 // ---------------------------------------------------------------------------
@@ -625,6 +668,17 @@ describe("verify", () => {
     assert.equal(result.status, 2);
     assert.equal(report(result).replay, "version_drift");
     assert.deepEqual(report(result).drifted, ["review.js"]);
+  });
+
+  test("fixture archives cannot use a pinned real entry fingerprint", () => {
+    const request = JSON.parse(fs.readFileSync(path.join(baseBoth, "request.json")));
+    request.entry_version = "0.5.0";
+    request.adjudication_code["review-run.js"] = runner.ENTRY_COMPAT["0.5.0"]["review-run.js"];
+    const dir = copyArchive(baseBoth, "verify-fixture-entry", { edits: { "request.json": JSON.stringify(request) } });
+    const replay = runner.verifyRun(dir);
+    assert.equal(replay.exit_code, 2);
+    assert.equal(replay.replay, "version_drift");
+    assert.deepEqual(replay.drifted, ["review-run.js"]);
   });
 
   test("editing a non-adjudicating file still replays to match", () => {

@@ -11,7 +11,7 @@ const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const runner = path.resolve(__dirname, "../scripts/review-run.js");
-const { SKILLS, buildRunPacket, evaluateSide } = require(runner);
+const { SKILLS, ENTRY_COMPAT, buildRunPacket, evaluateSide, tally, verifyRun } = require(runner);
 const fixture = path.join(__dirname, "fixtures/native/round-cli.cjs");
 const { providerFixture } = require("./fixtures/native/provider-config.cjs");
 const mmxBudget = require.resolve("../../mmx/tests/fixtures/native-budget-fixture.cjs");
@@ -120,6 +120,69 @@ function runCase(scenario, code, gate, status, renderedBytes) {
     { env: run.env, encoding: "utf8", timeout: 45000 });
   assert.equal(child.status, code, JSON.stringify({ error: child.error?.message, stdout: child.stdout, stderr: child.stderr }));
   return { run, result: checkRound(run, code, gate, status) };
+}
+
+async function cancelHangingRound(t) {
+  const run = setup({ zcode: "hang", mmx: "hang" });
+  const child = spawn(process.execPath, run.args, { env: run.env, stdio: "ignore" });
+  const closed = once(child, "close");
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM"); });
+  for (let i = 0; i < 200; i++) {
+    if (attempts(run.bin, "zcode").length && attempts(run.bin, "mmx").length) break;
+    if (child.exitCode !== null || child.signalCode !== null) break;
+    await delay(50);
+  }
+  for (const side of ["zcode", "mmx"]) assert.equal(attempts(run.bin, side).length, 1, side + " started");
+  child.kill("SIGTERM");
+  const [code, signal] = await closed;
+  assert.equal(signal, null);
+  assert.equal(code, 2);
+  return run;
+}
+
+function retryPriorWith({ side: target, execution: executionPatch, receipt: receiptPatch }) {
+  const { run, result } = runCase({}, 0, "PASS", "COMPLETED");
+  const file = name => path.join(run.out, name);
+  const manifest = json(file("record-manifest.json"));
+  const request = json(file("request.json"));
+  const packet = buildRunPacket(fs.readFileSync(file("packet.json")));
+  function updateRecord(name, record) {
+    const bytes = JSON.stringify(record, null, 2) + "\n";
+    fs.writeFileSync(file(name), bytes);
+    manifest.files[name] = createHash("sha256").update(bytes).digest("hex");
+  }
+
+  const executions = {};
+  const sides = {};
+  for (const side of ["zcode", "mmx"]) {
+    const execution = json(file(side + "-execution.json"));
+    const receipt = json(file(side + "-stdout.json"));
+    // A PASS does not rule out these other retry blockers on either side.
+    for (const key of ["termination_warning", "transport_diagnostic", "stream_error_detail", "stream_failure"]) {
+      assert.ok(!receipt[key], side + " already has " + key);
+    }
+    assert.ok(!["held_for_recovery", "release_unverified"].includes(receipt.provider_slot));
+    if (side === target) {
+      if (receiptPatch) updateRecord(side + "-stdout.json", { ...receipt, ...receiptPatch });
+      Object.assign(execution, executionPatch);
+      execution.stdout_sha256 = manifest.files[side + "-stdout.json"];
+      execution.observed_input = manifest.files[side + "-observed-input.json"];
+      updateRecord(side + "-execution.json", execution);
+    }
+    executions[side] = execution;
+    sides[side] = evaluateSide(side, {
+      execution,
+      stdoutBytes: fs.readFileSync(file(side + "-stdout.json")),
+      observed: json(file(side + "-observed-input.json")),
+      expected: { ...packet, promptBytes: Buffer.from(packet.prompt), backend: "real",
+        argv: request.argv[side], nativeEntry: request.native_entries[side], requiredModel: request.model_policy[side] },
+    });
+  }
+  const cancelled = Object.values(executions).some(({ state }) => state === "cancelled" ||
+    (request.operation?.separate_reason && state === "not_started"));
+  updateRecord("result.json", { ...result, cancelled, providers: sides, ...tally({ cancelled, sides }) });
+  fs.writeFileSync(file("record-manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+  return run;
 }
 
 describe("real backend through checkout wrappers and local fake native CLIs", {
@@ -235,45 +298,75 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     assert.equal(JSON.parse(verify(run).stdout).integrity, "corrupt");
   });
 
-  test("verified 0.4.7 records without the new evidence replay but cannot authorize a retry", () => {
-    const { run } = runCase({}, 0, "PASS", "COMPLETED");
-    const legacy = run.out + "-legacy";
-    fs.mkdirSync(legacy, { mode: 0o700 });
+  function archivedRun(run, version, code, withSelection = version === "0.5.0") {
+    const legacy = fs.mkdtempSync(run.out + "-legacy-");
     const manifest = json(path.join(run.out, "record-manifest.json"));
     const files = {};
-    const write = (name, bytes) => {
-      fs.writeFileSync(path.join(legacy, name), bytes);
-      files[name] = createHash("sha256").update(bytes).digest("hex");
-    };
     for (const name of Object.keys(manifest.files)) {
-      if (name === "zcode-model-selection.json" || name.startsWith("zcode-artifacts/")) continue;
+      if (!withSelection && name === "zcode-model-selection.json") continue;
+      if (version !== "0.5.0" && name.startsWith("zcode-artifacts/")) continue;
       let bytes = fs.readFileSync(path.join(run.out, name));
       if (name === "request.json" || name === "result.json") {
         const record = JSON.parse(bytes);
-        record.entry_version = "0.4.7";
-        if (name === "request.json") {
-          record.adjudication_code["review-run.js"] = "8a4e9a782c763985389a50defbf8a16712337eff58e3c4b70ec626d0ec21c7eb";
-        }
+        record.entry_version = version;
+        if (name === "request.json") Object.assign(record.adjudication_code, code);
         bytes = JSON.stringify(record);
       }
-      write(name, bytes);
+      const file = path.join(legacy, name);
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(file, bytes);
+      files[name] = createHash("sha256").update(bytes).digest("hex");
     }
-    const seal = () => fs.writeFileSync(path.join(legacy, "record-manifest.json"), JSON.stringify({ ...manifest, files }));
-    seal();
-    const replay = () => JSON.parse(verify({ ...run, out: legacy }).stdout);
-    assert.equal(replay().replay, "match");
-    assert.equal(replay().compatible_entry_version, "0.4.7");
-    const args = [...run.args, "--retry-from", legacy, "--retry-reason", "local fixture"];
-    args[args.indexOf("--out") + 1] = run.out + "-retry";
-    const attempt = spawnSync(process.execPath, args, { env: run.env, encoding: "utf8", timeout: 30000 });
-    assert.equal(attempt.status, 2);
-    assert.match(attempt.stderr, /matching backend and version/);
-    const request = json(path.join(legacy, "request.json"));
-    request.adjudication_code["review-run.js"] = "0".repeat(64);
-    write("request.json", JSON.stringify(request));
-    seal();
-    assert.equal(replay().replay, "version_drift");
-    for (const side of ["zcode", "mmx"]) assert.equal(attempts(run.bin, side).length, 1);
+    fs.writeFileSync(path.join(legacy, "record-manifest.json"), JSON.stringify({ ...manifest, files }));
+    return legacy;
+  }
+
+  for (const version of ["0.4.7", "0.5.0"]) {
+    test(`verified ${version} records replay but cannot authorize a retry`, () => {
+      const { run } = runCase({}, 0, "PASS", "COMPLETED");
+      assert.equal(verifyRun(run.out).compatible_entry_version, undefined);
+      const legacy = archivedRun(run, version, { "review-run.js": ENTRY_COMPAT[version]["review-run.js"] });
+      const files = json(path.join(legacy, "record-manifest.json")).files;
+      assert.equal(Object.hasOwn(files, "zcode-model-selection.json"), version === "0.5.0");
+      const verified = verify({ ...run, out: legacy });
+      assert.equal(verified.status, 0, verified.stdout + verified.stderr);
+      const replay = JSON.parse(verified.stdout);
+      assert.equal(replay.replay, "match");
+      assert.equal(replay.compatible_entry_version, version);
+
+      const next = run.out + "-retry";
+      const args = [...run.args, "--retry-from", legacy, "--retry-reason", "local fixture"];
+      args[args.indexOf("--out") + 1] = next;
+      const attempt = spawnSync(process.execPath, args, { env: run.env, encoding: "utf8", timeout: 30000 });
+      assert.equal(attempt.status, 2, attempt.stdout + attempt.stderr);
+      assert.match(attempt.stderr, /retry requires a terminal archive that replays under the matching backend and version/);
+      for (const side of ["zcode", "mmx"]) assert.equal(attempts(run.bin, side).length, 1, side);
+      assert.equal(fs.existsSync(next), false);
+    });
+  }
+
+  test("old entries require the exact version, fingerprint, manifest and judge files", () => {
+    const { run } = runCase({}, 0, "PASS", "COMPLETED");
+    const v047 = ENTRY_COMPAT["0.4.7"]["review-run.js"];
+    const v050 = ENTRY_COMPAT["0.5.0"]["review-run.js"];
+    const changed = hash => (hash[0] === "0" ? "1" : "0") + hash.slice(1);
+    for (const [version, entry, withSelection] of [
+      ["0.4.7", changed(v047)], ["0.5.0", changed(v050)], ["0.4.6", v047],
+      ["0.4.7", v050], ["0.5.0", v047, false], ["0.4.7", v047, true], [["0.4.7"], v047],
+    ]) {
+      const dir = archivedRun(run, version, { "review-run.js": entry }, withSelection);
+      const replay = verifyRun(dir);
+      assert.equal(replay.exit_code, 2, JSON.stringify({ version, entry, withSelection }));
+      assert.equal(replay.replay, "version_drift");
+      assert.deepEqual(replay.drifted, ["review-run.js"]);
+    }
+    for (const name of ["review.js", "review-v1.schema.json"]) {
+      const dir = archivedRun(run, "0.5.0", { "review-run.js": v050, [name]: changed(ENTRY_COMPAT["0.5.0"][name]) });
+      const replay = verifyRun(dir);
+      assert.equal(replay.exit_code, 2);
+      assert.equal(replay.replay, "version_drift");
+      assert.deepEqual(replay.drifted, [name]);
+    }
   });
 
   test("runtime doctor validates both local launch chains without starting either CLI", () => {
@@ -529,6 +622,51 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     assertArtifacts(next);
   });
 
+  for (const row of [
+    { name: "R1718 result.cancelled", cancelled: true },
+    { name: "R1723 execution.state=timed_out", side: "zcode", execution: { state: "timed_out" } },
+    { name: "R1723 completed execution.signal=SIGTERM", side: "mmx", execution: { signal: "SIGTERM" } },
+    { name: "R1726 receipt.status=timeout", side: "zcode", receipt: { status: "timeout" } },
+    { name: "R1726 receipt.status=cancelled", side: "mmx", receipt: { status: "cancelled" } },
+    { name: "R1726 receipt.termination_warning", side: "mmx",
+      receipt: { termination_warning: "Process-tree termination could not be confirmed." } },
+    { name: "R1727 receipt.transport_diagnostic", side: "mmx",
+      receipt: { transport_diagnostic: { stage: "wrapper", classification: "wrapper_deadline" } } },
+    { name: "R1727 receipt.stream_error_detail", side: "mmx", receipt: { stream_error_detail: "upstream_error_event" } },
+    { name: "R1727 receipt.stream_failure", side: "mmx",
+      receipt: { stream_failure: { phase: "before_message", provider_error_code: 2056 } } },
+    { name: "R1728 receipt.provider_slot=held_for_recovery", side: "mmx", receipt: { provider_slot: "held_for_recovery" } },
+    { name: "R1728 receipt.provider_slot=release_unverified", side: "mmx", receipt: { provider_slot: "release_unverified" } },
+    { name: "R1729-1730 receipt.cli_invoked api_error without HTTP or provider error code", side: "zcode",
+      receipt: { cli_invoked: true, status: "api_error", provider_failure: { http_status: null, provider_error_code: null } } },
+  ]) {
+    test(`retry-from rejects ${row.name} (${row.side ?? "both"})`, { timeout: 45000 }, async t => {
+      const run = row.cancelled ? await cancelHangingRound(t) : retryPriorWith(row);
+      const verified = verify(run);
+      assert.equal(verified.status, 0, verified.stdout + verified.stderr);
+      const replay = JSON.parse(verified.stdout);
+      assert.equal(replay.backend, "real");
+      assert.equal(replay.replay, "match");
+      assert.equal(replay.compatible_entry_version, undefined);
+      assert.equal(replay.replayed.cancelled, Boolean(row.cancelled));
+
+      const fields = ["record-manifest.json", "result.json"];
+      const originals = fields.map(name => fs.readFileSync(path.join(run.out, name)));
+      const counts = () => ({ zcode: attempts(run.bin, "zcode").length, mmx: attempts(run.bin, "mmx").length });
+      const before = counts();
+      const next = run.out + "-retry";
+      const args = [...run.args, "--retry-from", run.out, "--retry-reason", "Offline retry check"];
+      args[args.indexOf("--out") + 1] = next;
+      const child = spawnSync(process.execPath, args, { env: run.env, encoding: "utf8", timeout: 45000 });
+      assert.equal(child.status, 2, child.stdout + child.stderr);
+      assert.match(child.stderr, row.cancelled ? /cancelled requests require resolution before any retry/ :
+        /prior provider request outcome is unknown/);
+      assert.deepEqual(counts(), before);
+      assert.equal(fs.existsSync(next), false);
+      for (const [i, name] of fields.entries()) assert.deepEqual(fs.readFileSync(path.join(run.out, name)), originals[i]);
+    });
+  }
+
   test("a non-retryable ZCode 429 prevents archive replay to either provider", () => {
     const { run } = runCase({ zcode: "non-retryable-quota" }, 2, "NOT_EVALUATED", "NOT_EVALUATED");
     const receipt = json(path.join(run.out, "zcode-stdout.json"));
@@ -750,20 +888,7 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
   });
 
   test("SIGTERM after both native calls leaves one attempt per side and a verifiable round", { timeout: 45000 }, async t => {
-    const run = setup({ zcode: "hang", mmx: "hang" });
-    const child = spawn(process.execPath, run.args, { env: run.env, stdio: "ignore" });
-    const closed = once(child, "close");
-    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM"); });
-    for (let i = 0; i < 200; i++) {
-      if (attempts(run.bin, "zcode").length && attempts(run.bin, "mmx").length) break;
-      if (child.exitCode !== null || child.signalCode !== null) break;
-      await delay(50);
-    }
-    for (const side of ["zcode", "mmx"]) assert.equal(attempts(run.bin, side).length, 1, side + " started");
-    child.kill("SIGTERM");
-    const [code, signal] = await closed;
-    assert.equal(signal, null);
-    assert.equal(code, 2);
-    assert.equal(checkRound(run, code, "NOT_EVALUATED", "NOT_EVALUATED").cancelled, true);
+    const run = await cancelHangingRound(t);
+    assert.equal(checkRound(run, 2, "NOT_EVALUATED", "NOT_EVALUATED").cancelled, true);
   });
 });

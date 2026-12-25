@@ -7,8 +7,7 @@ const { spawn } = require("node:child_process");
 const { isDeepStrictEqual } = require("node:util");
 const { strictJson } = require("../../zcode/scripts/review.js");
 const { buildCoveragePlan, writePlan, verifyPlan, evaluateCoverage, MAX_SHARDS } = require("./shard-coverage.js");
-const { buildRunPacket, packetFrom, verifyRun, recordRunOwner, LIMITS, ENTRY_VERSION } = require("./review-run.js");
-const PREVIOUS_SHARDING_SHA256 = "a26f9e1643bd4604cf09ded474960a48d4ea6332102405b881f4d786dc761de6";
+const { buildRunPacket, packetFrom, verifyRun, recordRunOwner, LIMITS, ENTRY_COMPAT } = require("./review-run.js");
 
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const encoded = value => Buffer.from(JSON.stringify(value) + "\n", "utf8");
@@ -63,13 +62,13 @@ function makePacket(source, plan, segment, materialBytes, rows, roundId) {
   return encoded(packet);
 }
 
-function prepareShardedReview(packetBytes, { maxShards = 1, roundId = "0".repeat(32) } = {}) {
+function prepareShardedReview(packetBytes, { maxShards = 1, roundId = "0".repeat(32), planning } = {}) {
   assert(typeof roundId === "string" && /^[a-f0-9]{32}$/.test(roundId), "invalid shard review round ID");
   assert(Number.isSafeInteger(maxShards) && maxShards >= 1 && maxShards <= MAX_SHARDS, "invalid maximum shard count");
-  const limit = LIMITS.realAttachmentMaxBytes;
+  const limit = planning?.attachmentBudgetBytes ?? LIMITS.realAttachmentMaxBytes;
   // Start with the largest possible payload, then find the largest tested
   // fragment size that fits actual rendering (including JSON escaping).
-  let low = 1024, high = limit;
+  let low = 1024, high = planning?.maxShardBytes ?? limit;
   const first = buildCoveragePlan(packetBytes, { chunkBytes: high });
   const source = packetFrom(packetBytes.toString("utf8"));
   const rows = sourceRows(first.materialBytes);
@@ -188,7 +187,7 @@ function aggregate(prepared, parts, stop, operation) {
       : "Whole-document acceptance requires a full-document review. Shard results and complete delivery are recorded independently." };
 }
 
-function replay(dir, childVerifications = new Map(), previous = false) {
+function replay(dir, childVerifications = new Map(), compat) {
   dir = realDir(dir);
   const coverageDir = realDir(path.join(dir, "coverage"));
   assert(verifyPlan(coverageDir).integrity === "match", "coverage plan or source material is corrupt");
@@ -196,11 +195,13 @@ function replay(dir, childVerifications = new Map(), previous = false) {
   checkBudget(request.timeout_seconds, request.max_tokens);
   const packetBytes = read(path.join(coverageDir, "packet.json"));
   assert(typeof request.round_id === "string", "missing shard review round ID");
-  const prepared = prepareShardedReview(packetBytes, { maxShards: request.max_shards, roundId: request.round_id });
+  const prepared = prepareShardedReview(packetBytes, {
+    maxShards: request.max_shards, roundId: request.round_id, planning: compat?.planning,
+  });
   assert(isDeepStrictEqual(prepared.plan, json(path.join(coverageDir, "coverage-plan.json"))), "coverage plan differs from the authorized partition");
   const expectedRequest = requestRecord(prepared, request.max_shards, request.timeout_seconds, request.max_tokens,
     request.native_entries, request.operation);
-  if (previous) expectedRequest.code.sharding = PREVIOUS_SHARDING_SHA256;
+  if (compat) expectedRequest.code = { sharding: compat.sharding, coverage: compat.coverage };
   assert(isDeepStrictEqual(request, expectedRequest), "request differs from the packet, budget or sharding code");
   const runs = realDir(path.join(dir, "parts"));
   const names = fs.readdirSync(runs).sort();
@@ -256,20 +257,28 @@ function verifyShardedReview(dir) {
     }
     assert(isDeepStrictEqual(manifest, { format: 3, backend: "real", sharded: true, files: topDigests(dir, saved) }),
       "sharded manifest or record digest mismatch");
-    const previous = ENTRY_VERSION === "0.5.0" && request.code?.sharding === PREVIOUS_SHARDING_SHA256 &&
-      !Object.hasOwn(manifest.files, "zcode-model-selection.json") &&
-      [...childVerifications.values()].every(child => child.compatible_entry_version === "0.4.7");
-    if (!previous && [...childVerifications.values()].some(child => child.compatible_entry_version)) drift.add("review-run.js");
-    for (const [name, hash] of Object.entries(codeHash())) {
+    const current = codeHash();
+    for (const name of Object.keys(current)) {
       assert(/^[a-f0-9]{64}$/.test(request.code?.[name]), "missing sharding code fingerprint");
-      if (request.code[name] !== hash && !(previous && name === "sharding")) drift.add(name);
     }
+    const children = [...childVerifications.values()];
+    const version = request.code.sharding === current.sharding ? undefined : Object.keys(ENTRY_COMPAT).find(key => {
+      const row = ENTRY_COMPAT[key];
+      return request.code.sharding === row.sharding &&
+        (!row.forbiddenRecord || !Object.hasOwn(manifest.files, row.forbiddenRecord)) &&
+        children.every(child => child.compatible_entry_version === key);
+    });
+    const compat = version && ENTRY_COMPAT[version];
+    if (!compat && children.some(child => child.compatible_entry_version)) drift.add("review-run.js");
+    const expected = compat ?? current;
+    if (request.code.sharding !== expected.sharding) drift.add("sharding");
+    if (request.code.coverage !== expected.coverage || current.coverage !== expected.coverage) drift.add("coverage");
     if (drift.size) return { integrity: "ok", replay: "version_drift", drifted: Array.from(drift),
       exit_code: 2, backend: "real", sharded: true };
-    const replayed = replay(dir, childVerifications, previous);
+    const replayed = replay(dir, childVerifications, compat);
     assert(isDeepStrictEqual(saved, replayed), "sharded verdict differs from verified children");
     return { integrity: "ok", replay: "match", exit_code: 0, backend: "real", sharded: true,
-      ...(previous ? { compatible_entry_version: "0.4.7" } : {}),
+      ...(compat ? { compatible_entry_version: version } : {}),
       replayed: { round_status: replayed.round_status, review_gate: replayed.review_gate, cancelled: replayed.cancelled } };
   } catch (error) {
     return { integrity: "corrupt", replay: null, exit_code: 2, problems: [error.message] };
