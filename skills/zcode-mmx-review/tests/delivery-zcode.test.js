@@ -1,4 +1,5 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
 
 // ZCode 投递验收：调用真实 zcode-chat.js（driver 子进程执行 main()），用
 // --cli-path 指向假原生 CLI，验证 P 在 24576/24577 字节均
@@ -50,7 +51,7 @@ function runDelivery(material, name) {
   args.push("--output-dir", outputDir);
   const result = spawnSync(process.execPath, args, {
     encoding: "utf8", timeout: 60000, maxBuffer: 32 * 1024 * 1024,
-    env: { ...process.env, FAKE_CLI_DUMP: dumpPath },
+    env: cleanEnv({ FAKE_CLI_DUMP: dumpPath }),
   });
   assert.equal(result.stderr, "", result.stderr);
   const receipt = JSON.parse(result.stdout);
@@ -97,7 +98,7 @@ function assertDelivery(record, P, artifactsDir = null, material = null) {
 
 test("delivery contract release matches the checkout manifest", () => {
   const manifest = JSON.parse(fs.readFileSync(path.resolve(path.dirname(zcodeChat), "../.zcode-release.json"), "utf8"));
-  const version = spawnSync(process.execPath, [zcodeChat, "--version"], { encoding: "utf8" });
+  const version = spawnSync(process.execPath, [zcodeChat, "--version"], { env: cleanEnv(), encoding: "utf8" });
   assert.equal(version.status, 0);
   assert.equal(JSON.parse(version.stdout).version, manifest.version);
 });

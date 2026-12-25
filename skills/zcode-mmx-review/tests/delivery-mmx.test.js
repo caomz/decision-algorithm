@@ -1,6 +1,7 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
 
-// MMX 投递验收：以子进程运行真实 mmx-chat.js（绝对 node 路径），PATH 只含假
+// MMX 投递验收：以子进程运行真实 mmx-chat.js（绝对 node 路径），PATH 优先使用假
 // mmx 所在目录。假 mmx 在 wrapper 清理临时文件之前把唯一那条 user 消息的
 // content 与 messages 原字节转储出来，用于和 P 做字节比较。不删文件；
 // wrapper 在受控 TMPDIR 下自建自清的临时目录按 D9=A 放行。
@@ -48,11 +49,10 @@ function runDelivery(material, name) {
   const result = spawnSync(process.execPath, ["--require", budgetFixture, mmxChat,
     "--prompt-file", promptPath, "--timeout", "30", "--wrap-timeout", "60", "--max-tokens", "1024"], {
     encoding: "utf8", timeout: 60000, maxBuffer: 32 * 1024 * 1024,
-    env: {
-      ...process.env,
+    env: cleanEnv({
       PATH: binDir, TMPDIR: wrapperTmp, TMP: wrapperTmp, TEMP: wrapperTmp,
       MMX_FAKE_DUMP: dumpPath,
-    },
+    }),
   });
   const receipt = JSON.parse(result.stdout);
   const dump = JSON.parse(fs.readFileSync(dumpPath, "utf8"));

@@ -1,6 +1,7 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
 
-const { after, test } = require("node:test");
+const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -9,7 +10,6 @@ const { spawnSync } = require("node:child_process");
 const { buildCoveragePlan, writePlan, verifyPlan, evaluateCoverage } = require("../scripts/shard-coverage.js");
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "zmx-shard-coverage-"));
-after(() => fs.rmSync(root, { recursive: true, force: true }));
 const packet = {
   goal: { request: "Verify every configured deployment gate", acceptance: [
     "Every service restart preserves the config", "Every recovery run keeps the audit trail",
@@ -186,10 +186,10 @@ test("CLI plan and verify produce machine-readable receipts", () => {
   const out = path.join(root, "cli-output");
   fs.writeFileSync(input, raw);
   const entry = path.join(__dirname, "../scripts/shard-coverage.js");
-  const run = spawnSync(process.execPath, [entry, "plan", "--packet", input, "--out", out, "--shard-bytes", "8192"], { encoding: "utf8" });
+  const run = spawnSync(process.execPath, [entry, "plan", "--packet", input, "--out", out, "--shard-bytes", "8192"], { env: cleanEnv(), encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   assert.equal(JSON.parse(run.stdout).shards, plan.shards.length);
-  const verification = spawnSync(process.execPath, [entry, "verify", "--run", out], { encoding: "utf8" });
+  const verification = spawnSync(process.execPath, [entry, "verify", "--run", out], { env: cleanEnv(), encoding: "utf8" });
   assert.equal(verification.status, 0, verification.stderr);
   assert.equal(JSON.parse(verification.stdout).integrity, "match");
 });

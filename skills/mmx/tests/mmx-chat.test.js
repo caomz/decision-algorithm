@@ -1,6 +1,9 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
+const { track, teardown, presence } = require("./support/teardown.js");
 
 const { test, after } = require("node:test");
+after(() => teardown());
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
@@ -28,10 +31,6 @@ const childPidPath = path.join(root, "child.pid");
 const fakeJsPath = path.join(root, "fake-mmx.cjs");
 // Never created: keeps the wrapper away from the real ~/.mmx/config.json.
 const absentConfigDir = path.join(root, "mmx-config-absent");
-const fixtureHome = path.join(root, "home");
-const fixtureEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-  !/^(?:(?:https?|all|no)_proxy$|minimax_|mmx_|node_options$)/i.test(key)));
-Object.assign(fixtureEnv, { HOME: fixtureHome, USERPROFILE: fixtureHome });
 const fakeMmxPath = path.join(binDir, process.platform === "win32" ? "mmx.cmd" : "mmx");
 
 fs.mkdirSync(binDir);
@@ -128,13 +127,15 @@ switch (process.env.FAKE_MODE || "success") {
     process.stdout.write(JSON.stringify(ok));
     break;
   case "tree_hang": {
-    const child = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    const child = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)", "--", process.env.FAKE_CHILD_PID],
+      { stdio: "ignore", env: ${JSON.stringify(cleanEnv())} });
     fs.writeFileSync(process.env.FAKE_CHILD_PID, String(child.pid));
     setInterval(() => {}, 1000);
     break;
   }
   case "orphan_child": {
-    const child = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    const child = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)", "--", process.env.FAKE_CHILD_PID],
+      { stdio: "ignore", env: ${JSON.stringify(cleanEnv())} });
     fs.writeFileSync(process.env.FAKE_CHILD_PID, String(child.pid));
     child.unref();
     process.stdout.write(JSON.stringify(ok));
@@ -157,9 +158,8 @@ function writeInputs(prompt = "hello", system = null) {
 
 function runWrapper(args = [], extraEnv = {}, includeFake = true) {
   fs.writeFileSync(invocationLog, "");
-  const env = {
-    ...fixtureEnv,
-    PATH: includeFake ? `${binDir}${path.delimiter}${process.env.PATH || ""}` : "",
+  const env = cleanEnv({
+    PATH: includeFake ? binDir : "",
     TMPDIR: wrapperTmp,
     TMP: wrapperTmp,
     TEMP: wrapperTmp,
@@ -168,10 +168,14 @@ function runWrapper(args = [], extraEnv = {}, includeFake = true) {
     FAKE_INVOCATIONS: invocationLog,
     FAKE_MESSAGES_DUMP: messagesDumpPath,
     ...extraEnv,
-  };
-  return spawnSync(process.execPath, ["--require", fixturePreload, wrapper, ...args], {
+  });
+  const result = spawnSync(process.execPath, ["--require", fixturePreload, wrapper, ...args], {
     env, encoding: "utf8", timeout: 15000, maxBuffer: 16 * 1024 * 1024,
   });
+  if (extraEnv.FAKE_CHILD_PID && fs.existsSync(extraEnv.FAKE_CHILD_PID)) {
+    track({ pid: Number(fs.readFileSync(extraEnv.FAKE_CHILD_PID, "utf8")), marker: extraEnv.FAKE_CHILD_PID });
+  }
+  return result;
 }
 
 function runChat(extraArgs = [], extraEnv = {}) {
@@ -500,9 +504,7 @@ test("a timed-out subprocess tree does not survive the wrapper", async () => {
   assert.equal(jsonResult(run).status, "timeout");
   const pid = Number(fs.readFileSync(childPidPath, "utf8"));
   await new Promise((resolve) => setTimeout(resolve, 100));
-  let alive = true;
-  try { process.kill(pid, 0); } catch { alive = false; }
-  assert.equal(alive, false, `descendant process ${pid} survived timeout`);
+  assert.equal(presence(pid), "gone", `descendant process ${pid} survived timeout`);
 });
 
 test("missing CLI and argument failures remain structured", () => {
@@ -597,7 +599,7 @@ test("POSIX CLI path with spaces, Chinese, and metacharacters is direct", () => 
   const cli = path.join(specialBin, "mmx");
   const { pkgRoot, pkgBin, entry } = budgetFixture.install(specialBin, fakeJsPath);
   writeInputs("special path");
-  assert.equal(jsonResult(runChat([], { PATH: `${specialBin}${path.delimiter}${process.env.PATH || ""}` })).status, "ok");
+  assert.equal(jsonResult(runChat([], { PATH: specialBin })).status, "ok");
   removeFakePackage(pkgRoot, pkgBin, entry);
 });
 
@@ -632,7 +634,7 @@ test("a PATH launcher that wraps the audited entry is bypassed and the audited e
   const launcher = withLauncher(`#!/bin/sh\ntouch "${marker}"\nexec "${process.execPath}" "${auditedEntry}" "$@"\n`, "launcher-bin");
   writeInputs("launcher bypass");
   const run = runChat([], {
-    PATH: `${launcher.dir}${path.delimiter}${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    PATH: `${launcher.dir}${path.delimiter}${binDir}`,
     MMX_NPM_GLOBAL_ROOT: binDir,
   });
   const result = jsonResult(run);
@@ -656,7 +658,7 @@ test("a launcher that injects its own arguments is still bypassed with the wrapp
     `#!/bin/sh\nexec "${process.execPath}" "${auditedEntry}" --max-tokens 128 "$@"\n`, "injecting-launcher-bin");
   writeInputs("launcher with injected defaults");
   const run = runChat([], {
-    PATH: `${launcher.dir}${path.delimiter}${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    PATH: `${launcher.dir}${path.delimiter}${binDir}`,
     MMX_NPM_GLOBAL_ROOT: binDir,
   });
   const result = jsonResult(run);
@@ -674,7 +676,7 @@ test("a PATH launcher that does not wrap the audited entry is never replaced", (
   const launcher = withLauncher("#!/bin/sh\nexec /bin/echo other-program\n", "foreign-launcher-bin");
   writeInputs("foreign launcher");
   const run = runChat([], {
-    PATH: `${launcher.dir}${path.delimiter}${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    PATH: `${launcher.dir}${path.delimiter}${binDir}`,
     MMX_NPM_GLOBAL_ROOT: binDir,
   });
   const result = jsonResult(run);
@@ -693,7 +695,7 @@ test("a launcher that only mentions the audited entry is never replaced", () => 
     `#!/bin/sh\n# this script used to call ${auditedEntry}\nexec /bin/echo other-program\n`, "mentioning-launcher-bin");
   writeInputs("mentioning launcher");
   const run = runChat([], {
-    PATH: `${launcher.dir}${path.delimiter}${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    PATH: `${launcher.dir}${path.delimiter}${binDir}`,
     MMX_NPM_GLOBAL_ROOT: binDir,
   });
   const result = jsonResult(run);
@@ -710,7 +712,7 @@ test("the bypass needs an acknowledgement when egress variables are set", () => 
   const launcher = withLauncher(`#!/bin/sh\nexec "${process.execPath}" "${auditedEntry}" "$@"\n`, "egress-launcher-bin");
   writeInputs("egress launcher");
   const env = {
-    PATH: `${launcher.dir}${path.delimiter}${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    PATH: `${launcher.dir}${path.delimiter}${binDir}`,
     MMX_NPM_GLOBAL_ROOT: binDir,
     HTTPS_PROXY: "http://127.0.0.1:9/",
   };
@@ -732,7 +734,7 @@ test("MMX_REQUIRE_PATH_LAUNCHER keeps the PATH entry authoritative", () => {
   const launcher = withLauncher(`#!/bin/sh\nexec "${process.execPath}" "${auditedEntry}" "$@"\n`, "strict-launcher-bin");
   writeInputs("strict launcher");
   const run = runChat([], {
-    PATH: `${launcher.dir}${path.delimiter}${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    PATH: `${launcher.dir}${path.delimiter}${binDir}`,
     MMX_NPM_GLOBAL_ROOT: binDir,
     MMX_REQUIRE_PATH_LAUNCHER: "1",
   });
@@ -749,7 +751,7 @@ test("--preflight reports the resolved entry without invoking the CLI", () => {
   const auditedEntry = path.join(binDir, "node_modules/mmx-cli/dist/mmx.mjs");
   const launcher = withLauncher(`#!/bin/sh\nexec "${process.execPath}" "${auditedEntry}" "$@"\n`, "preflight-launcher-bin");
   const run = runWrapper(["--preflight"], {
-    PATH: `${launcher.dir}${path.delimiter}${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    PATH: `${launcher.dir}${path.delimiter}${binDir}`,
     MMX_NPM_GLOBAL_ROOT: binDir,
   });
   const result = jsonResult(run);
@@ -810,8 +812,9 @@ test("--cli-entry accepts the audited package entry and rejects anything else", 
   if (process.platform === "win32") return;
   const auditedEntry = path.join(binDir, "node_modules/mmx-cli/dist/mmx.mjs");
   writeInputs("explicit entry");
+  const emptyBin = fs.mkdtempSync(path.join(root, "empty-path-"));
   const accepted = jsonResult(runChat(["--cli-entry", auditedEntry], {
-    PATH: `${path.join(root, "empty-path")}${path.delimiter}${process.env.PATH || ""}`,
+    PATH: emptyBin,
   }));
   assert.equal(accepted.status, "ok");
   assert.equal(accepted.launch_resolution.source, "explicit");
@@ -820,7 +823,7 @@ test("--cli-entry accepts the audited package entry and rejects anything else", 
   const other = path.join(root, "not-the-cli.cjs");
   fs.writeFileSync(other, "module.exports = {};\n");
   const rejected = jsonResult(runChat(["--cli-entry", other], {
-    PATH: `${path.join(root, "empty-path")}${path.delimiter}${process.env.PATH || ""}`,
+    PATH: emptyBin,
   }));
   assert.equal(rejected.status, "native_budget_unavailable");
   assert.equal(rejected.reason, "unverified_native_entry");
@@ -829,7 +832,7 @@ test("--cli-entry accepts the audited package entry and rejects anything else", 
 
   // A path that does not exist must not fall back to another entry.
   const missing = jsonResult(runChat(["--cli-entry", path.join(root, "no-such-entry.mjs")], {
-    PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    PATH: binDir,
   }));
   assert.equal(missing.status, "native_budget_unavailable");
   assert.equal(missing.reason, "unverified_native_entry");
@@ -846,7 +849,7 @@ test("--cli-entry rejects an entry whose content does not match the reviewed dig
   fs.writeFileSync(tamperedEntry, "// tampered content\n");
   writeInputs("tampered entry");
   const result = jsonResult(runChat(["--cli-entry", tamperedEntry], {
-    PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    PATH: binDir,
   }));
   assert.equal(result.status, "native_budget_unavailable");
   assert.equal(result.reason, "unverified_native_entry");
@@ -870,10 +873,11 @@ test("SIGTERM cancellation yields one final JSON object", async () => {
   if (process.platform === "win32") return;
   writeInputs("cancel");
   unlinkKnown(argsDumpPath);
-  const env = { ...fixtureEnv, PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`,
+  const env = cleanEnv({ PATH: binDir,
     TMPDIR: wrapperTmp, TMP: wrapperTmp, TEMP: wrapperTmp, FAKE_MODE: "hang",
-    FAKE_ARGS_DUMP: argsDumpPath, FAKE_MESSAGES_DUMP: messagesDumpPath };
+    FAKE_ARGS_DUMP: argsDumpPath, FAKE_MESSAGES_DUMP: messagesDumpPath });
   const child = spawn(process.execPath, ["--require", fixturePreload, wrapper, "--prompt-file", promptPath], { env, stdio: ["ignore", "pipe", "pipe"] });
+  track(child);
   const chunks = [];
   child.stdout.on("data", chunk => chunks.push(chunk));
   for (let i = 0; i < 40 && !fs.existsSync(argsDumpPath); i++) await new Promise(resolve => setTimeout(resolve, 50));
@@ -989,8 +993,8 @@ test("managed release rejects mixed or interrupted installation before launching
   function run(extraEnv = {}) {
     fs.writeFileSync(invocationLog, "");
     return jsonResult(spawnSync(process.execPath, ["--require", fixturePreload, installedWrapper, "--prompt-file", promptPath], {
-      env: { ...fixtureEnv, PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`, TMPDIR: wrapperTmp,
-        TMP: wrapperTmp, TEMP: wrapperTmp, FAKE_INVOCATIONS: invocationLog, ...extraEnv },
+      env: cleanEnv({ PATH: binDir, TMPDIR: wrapperTmp,
+        TMP: wrapperTmp, TEMP: wrapperTmp, FAKE_INVOCATIONS: invocationLog, ...extraEnv }),
       encoding: "utf8", timeout: 15000,
     }));
   }
@@ -1048,8 +1052,8 @@ test("a managed layout without a release marker fails closed before the CLI runs
   fs.writeFileSync(invocationLog, "");
   const run = spawnSync(process.execPath, [path.join(managed, "mmx", "scripts", "mmx-chat.js"),
     "--prompt-file", promptPath], {
-    env: { ...fixtureEnv, PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`, TMPDIR: wrapperTmp,
-      TMP: wrapperTmp, TEMP: wrapperTmp, FAKE_INVOCATIONS: invocationLog },
+    env: cleanEnv({ PATH: binDir, TMPDIR: wrapperTmp,
+      TMP: wrapperTmp, TEMP: wrapperTmp, FAKE_INVOCATIONS: invocationLog }),
     encoding: "utf8", timeout: 15000,
   });
   const result = jsonResult(run);
@@ -1079,8 +1083,8 @@ test("a plain install without siblings and without a marker is not treated as ma
   fs.writeFileSync(invocationLog, "");
   const run = spawnSync(process.execPath, ["--require", fixturePreload, path.join(plain, "mmx", "scripts", "mmx-chat.js"),
     "--prompt-file", promptPath], {
-    env: { ...fixtureEnv, PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`, TMPDIR: wrapperTmp,
-      TMP: wrapperTmp, TEMP: wrapperTmp, FAKE_INVOCATIONS: invocationLog },
+    env: cleanEnv({ PATH: binDir, TMPDIR: wrapperTmp,
+      TMP: wrapperTmp, TEMP: wrapperTmp, FAKE_INVOCATIONS: invocationLog }),
     encoding: "utf8", timeout: 15000,
   });
   assert.equal(jsonResult(run).status, "ok");
@@ -1133,7 +1137,7 @@ test("the mmx-cli package entry launches with the fetch guard preloaded and a no
   try {
     writeInputs("guard");
     const result = jsonResult(runChat([], {
-      PATH: `${pkgBin}${path.delimiter}${process.env.PATH || ""}`,
+      PATH: pkgBin,
       MINIMAX_BASE_URL: "https://api.example.com/v1/",
       FAKE_ENV_DUMP: envDumpPath,
       ...noProxy,
@@ -1161,7 +1165,7 @@ test("the mmx-cli package entry launches with the fetch guard preloaded and a no
     unlinkKnown(path.join(pkgRoot, "node_modules", "undici", "package.json"));
     unlinkKnown(envDumpPath);
     const withoutUndici = jsonResult(runChat([], {
-      PATH: `${pkgBin}${path.delimiter}${process.env.PATH || ""}`, FAKE_ENV_DUMP: envDumpPath, ...noProxy,
+      PATH: pkgBin, FAKE_ENV_DUMP: envDumpPath, ...noProxy,
     }));
     assert.equal(withoutUndici.status, "native_budget_unavailable");
     assert.equal(fs.existsSync(envDumpPath), false);
@@ -1178,7 +1182,7 @@ test("a selected fetch guard fails before invoking the CLI if initialization thr
   try {
     writeInputs("guard initialization must precede request");
     for (const failure of ["import", "dispatcher"]) {
-      const run = runChat([], { PATH: `${pkgBin}${path.delimiter}${process.env.PATH || ""}`, FAKE_GUARD_FAILURE: failure });
+      const run = runChat([], { PATH: pkgBin, FAKE_GUARD_FAILURE: failure });
       const receipt = jsonResult(run);
       assert.equal(run.status, 1);
       assert.equal(receipt.status, "guard_error");
@@ -1195,7 +1199,7 @@ test("fetch guard acknowledgement does not break inherited Worker preloads", () 
   const { pkgRoot, pkgBin, entry } = buildFakePackage();
   try {
     writeInputs("worker preload");
-    const result = jsonResult(runChat([], { FAKE_GUARD_WORKER: "1", PATH: `${pkgBin}${path.delimiter}${process.env.PATH || ""}` }));
+    const result = jsonResult(runChat([], { FAKE_GUARD_WORKER: "1", PATH: pkgBin }));
     assert.equal(result.status, "ok");
     assert.notEqual(result.fetch_timeout_guard, "preload_failed");
     assert.deepEqual(fs.readdirSync(wrapperTmp), []);
@@ -1207,7 +1211,7 @@ test("a blocked guard import preserves timeout without claiming initialization",
   try {
     writeInputs("blocked preload");
     const run = runChat(["--timeout", "1", "--wrap-timeout", "2"],
-      { FAKE_GUARD_FAILURE: "hang", PATH: `${pkgBin}${path.delimiter}${process.env.PATH || ""}` });
+      { FAKE_GUARD_FAILURE: "hang", PATH: pkgBin });
     const result = jsonResult(run);
     assert.equal(run.status, 1);
     assert.equal(result.status, "timeout");
@@ -1228,7 +1232,7 @@ test("the mmx config proxy key selects a budgeted wait without disclosing the ro
   const homeConfigDir = path.join(home, ".mmx");
   const homeConfigFile = path.join(homeConfigDir, "config.json");
   const run = extra => jsonResult(runChat([], {
-    PATH: `${pkgBin}${path.delimiter}${process.env.PATH || ""}`, FAKE_ENV_DUMP: envDumpPath, ...noProxy, ...extra,
+    PATH: pkgBin, FAKE_ENV_DUMP: envDumpPath, ...noProxy, ...extra,
   }));
   try {
     writeInputs("config proxy guard");
@@ -1264,7 +1268,7 @@ test("proxy variables retain the route with the validated request wait", () => {
   try {
     writeInputs("proxy guard");
     const result = jsonResult(runChat([], {
-      PATH: `${pkgBin}${path.delimiter}${process.env.PATH || ""}`,
+      PATH: pkgBin,
       HTTPS_PROXY: "http://127.0.0.1:7890",
       FAKE_ENV_DUMP: envDumpPath,
     }));
@@ -1420,7 +1424,6 @@ test("opt-in slot cannot report success when the CLI leaves a same-group descend
     }
   } finally {
     if (fs.existsSync(childPidPath)) {
-      try { process.kill(Number(fs.readFileSync(childPidPath, "utf8")), "SIGKILL"); } catch {}
       unlinkKnown(childPidPath);
     }
   }

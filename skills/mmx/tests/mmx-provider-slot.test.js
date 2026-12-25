@@ -1,6 +1,9 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
+const { track, teardown } = require("./support/teardown.js");
 
-const { test } = require("node:test");
+const { test, after } = require("node:test");
+after(() => teardown());
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -10,8 +13,7 @@ const { acquireMmxSlot } = require("../scripts/mmx-provider-slot.js");
 
 async function withRoot(fn) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mmx-slot-test-"));
-  try { return await fn(root); }
-  finally { fs.rmSync(root, { force: true, recursive: true }); }
+  return fn(root);
 }
 
 test("a second process cannot enter the same MMX provider slot before release", async () => {
@@ -23,7 +25,8 @@ test("a second process cannot enter the same MMX provider slot before release", 
     ].join("");
     const runner = path.resolve(__dirname, "../scripts/mmx-provider-slot.js");
     const result = await new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, ["-e", script, runner, root], { stdio: ["ignore", "pipe", "pipe"] });
+      const child = spawn(process.execPath, ["-e", script, runner, root], { env: cleanEnv(), stdio: ["ignore", "pipe", "pipe"] });
+      track(child);
       let stdout = "";
       child.stdout.on("data", chunk => { stdout += chunk; });
       child.on("error", reject);

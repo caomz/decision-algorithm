@@ -1,6 +1,9 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
+const { track, teardown } = require("./support/teardown.js");
 
-const { test, describe } = require("node:test");
+const { test, describe, after } = require("node:test");
+after(() => teardown());
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -79,8 +82,8 @@ function setup(action = "pass", maxShards = 2, input = raw) {
     JSON.stringify(driver) + ").main('zcode', __dirname, " + JSON.stringify(nativeDir) + ");\n", { mode: 0o700 });
   mmxFixture.install(bin, driver, "main", ["mmx", bin, nativeDir]);
   const preloads = [path.join(nativeDir, "offline-keychain.cjs"), require.resolve("../../mmx/tests/fixtures/native-budget-fixture.cjs")];
-  const env = { PATH: bin, HOME: home, USERPROFILE: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
-    LANG: "C", NODE_OPTIONS: preloads.map(file => "--require=" + JSON.stringify(file)).join(" ") };
+  const env = cleanEnv({ PATH: bin, HOME: home, USERPROFILE: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
+    LANG: "C", NODE_OPTIONS: preloads.map(file => "--require=" + JSON.stringify(file)).join(" ") });
   require("./fixtures/native/provider-config.cjs").providerFixture(home);
   env.ZCODE_DATA_BASE_DIR = home;
   const packet = path.join(root, "input.json"), out = path.join(root, "审核 归档");
@@ -351,7 +354,8 @@ describe("shard orchestration with isolated native CLI fixtures", {
     const box = setup("hang");
     const child = spawn(process.execPath, box.args, { env: box.env, stdio: "ignore" });
     const ended = once(child, "close");
-    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM"); });
+    track(child);
+    t.after(() => teardown());
     for (let i = 0; i < 250; i++) {
       if (attempts(box, "zcode").length && attempts(box, "mmx").length) break;
       if (child.exitCode !== null) break;

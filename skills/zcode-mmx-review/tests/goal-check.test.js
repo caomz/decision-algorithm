@@ -1,4 +1,5 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
@@ -23,7 +24,7 @@ function evaluate(request, criteria, files = {}) {
   const directory = setup(files);
   fs.writeFileSync(path.join(directory, "manifest.json"), JSON.stringify({ request, criteria }));
   const processResult = spawnSync(process.execPath, [cli, path.join(directory, "manifest.json")], {
-    encoding: "utf8", timeout: 10000, cwd: os.tmpdir(),
+    env: cleanEnv(), encoding: "utf8", timeout: 10000, cwd: os.tmpdir(),
   });
   assert.ifError(processResult.error);
   assert.equal(processResult.signal, null);
@@ -141,7 +142,7 @@ test("a separately pinned checklist tracks each mandatory condition", () => {
   function run(criteria, request = original, trustedFile = checklist, fingerprint = digest(spec)) {
     fs.writeFileSync(manifest, JSON.stringify({ request, criteria }));
     const response = spawnSync(process.execPath, [cli, manifest, "--acceptance", trustedFile,
-      "--acceptance-sha256", fingerprint], { encoding: "utf8" });
+      "--acceptance-sha256", fingerprint], { env: cleanEnv(), encoding: "utf8" });
     return { code: response.status, ...JSON.parse(response.stdout) };
   }
   const all = run(navCriteria);

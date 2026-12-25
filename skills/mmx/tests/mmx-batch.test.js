@@ -1,10 +1,13 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
+const { track, teardown } = require("./support/teardown.js");
 
 // Offline contract tests for mmx-batch.js. No real model calls: every shard
 // is served by a fake wrapper (MMX_TEST_WRAPPER) that scripts replies from
 // the prompt content and a per-shard invocation counter.
 
 const { test, after } = require("node:test");
+after(() => teardown());
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -20,16 +23,12 @@ const nativePreload = require.resolve("./fixtures/native-budget-fixture.cjs");
 const fixtureOptions = ['--require', JSON.stringify(nativePreload), '--require', JSON.stringify(fixturePreload)].join(' ');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "mmx-batch-contract-"));
 const fixtureHome = path.join(root, "home");
-const fixtureEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-  !/^(?:(?:https?|all|no)_proxy$|minimax_|mmx_|node_options$)/i.test(key)));
-Object.assign(fixtureEnv, { HOME: fixtureHome, USERPROFILE: fixtureHome });
 const fakeWrapper = path.join(root, "fake-wrapper.cjs");
 const argsDump = path.join(root, "args-dump.txt");
 const stateDir = path.join(root, "state");
 
 fs.mkdirSync(stateDir);
 fs.mkdirSync(fixtureHome, { mode: 0o700 });
-after(() => { try { fs.rmSync(root, { recursive: true, force: true }); } catch {} });
 fs.writeFileSync(fakeWrapper, `
 "use strict";
 const fs = require("node:fs");
@@ -81,11 +80,17 @@ if (prompt.includes("SLOW_CANCEL")) { setTimeout(() => emit(ok()), 750); return;
 emit(ok());
 `);
 
+function batchEnv(extra = {}) {
+  return cleanEnv({
+    HOME: fixtureHome, USERPROFILE: fixtureHome, NODE_OPTIONS: fixtureOptions,
+    MMX_TEST_WRAPPER: fakeWrapper, FAKE_STATE_DIR: stateDir, MMX_BATCH_QUOTA_RETRY_MS: "10", ...extra,
+  });
+}
+
 function runBatch(args, extraEnv = {}) {
   return spawnSync(process.execPath, [batch, ...args], {
     encoding: "utf8", windowsHide: true, shell: false,
-    env: { ...fixtureEnv, NODE_OPTIONS: fixtureOptions, MMX_TEST_WRAPPER: fakeWrapper, FAKE_STATE_DIR: stateDir,
-           FAKE_ARGS_DUMP: argsDump, MMX_BATCH_QUOTA_RETRY_MS: "10", ...extraEnv },
+    env: batchEnv({ FAKE_ARGS_DUMP: argsDump, ...extraEnv }),
   });
 }
 
@@ -145,8 +150,9 @@ test("MAC-04 double SIGINT preserves completed MMX shards and prevents queued re
     "--prompt-file", first, "--prompt-file", second, "--prompt-file", third,
     "--concurrency", "1", "--receipt-file", receipt], {
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, NODE_OPTIONS: fixtureOptions, MMX_TEST_WRAPPER: fakeWrapper, FAKE_STATE_DIR: stateDir, MMX_BATCH_QUOTA_RETRY_MS: "10" },
+    env: batchEnv(),
   });
+  track(child);
   let stdout = "";
   child.stdout.on("data", chunk => { stdout += chunk.toString(); });
   child.stderr.resume();
@@ -172,7 +178,7 @@ test("MAC-04 double SIGINT preserves completed MMX shards and prevents queued re
     assert.equal(JSON.parse(fs.readFileSync(receipt,"utf8")).status,"cancelled");
     assert.equal(fs.existsSync(path.join(receipt+".shards","000.json")),true);
   } finally {
-    if(child.exitCode===null&&child.signalCode===null)try{child.kill("SIGKILL");}catch{}
+    await teardown();
   }
 });
 
@@ -203,8 +209,7 @@ test("MAC-03 post-request EIO fails closed without replay or lost initial call c
   ].join("\n"));
   const run=spawnSync(process.execPath,["--require",preload,batch,"--prompt-file",file,"--receipt-file",archive],{
     encoding:"utf8",shell:false,windowsHide:true,
-    env:{...process.env,NODE_OPTIONS:fixtureOptions, MMX_TEST_WRAPPER:fakeWrapper,FAKE_STATE_DIR:stateDir,
-      MMX_BATCH_QUOTA_RETRY_MS:"10"},
+    env: batchEnv(),
   });
   const receipt=receiptOf(run);
   assert.equal(run.status,1);
@@ -218,9 +223,10 @@ test("MAC-03 two concurrent mmx batches cannot share the same receipt destinatio
   const file = shardFile("mmx-race-prompt.txt", "SLOW_CANCEL race");
   const destination = path.join(root, "mmx-race-output.json");
   const argv = [batch, "--prompt-file", file, "--receipt-file", destination];
-  const env = { ...process.env, NODE_OPTIONS: fixtureOptions, MMX_TEST_WRAPPER:fakeWrapper, FAKE_STATE_DIR:stateDir, MMX_BATCH_QUOTA_RETRY_MS:"10" };
+  const env = batchEnv();
   const launch = () => {
     const child = spawn(process.execPath, argv, { env, stdio: ["ignore", "pipe", "pipe"], shell: false });
+    track(child);
     let stdout = "";
     child.stdout.on("data", b => { stdout += b; });
     child.stderr.resume();
@@ -232,16 +238,7 @@ test("MAC-03 two concurrent mmx batches cannot share the same receipt destinatio
   };
   const left = launch();
   const right = launch();
-  let output;
-  try {
-    output = await Promise.all([left.closed, right.closed]);
-  } finally {
-    for (const c of [left.child, right.child]) {
-      if (c.exitCode === null && c.signalCode === null) {
-        try { c.kill("SIGKILL"); } catch {}
-      }
-    }
-  }
+  const output = await Promise.all([left.closed, right.closed]);
   const receipts = output.map(row => {
     assert.ok(row.code === 0 || row.code === 1, JSON.stringify(row));
     return JSON.parse(row.stdout.trim());
@@ -421,7 +418,7 @@ process.stdout.write(JSON.stringify(reply));
     shardFile("chain-text-max.txt", "CHAIN_TEXT_MAX shard"), shardFile("chain-think-end.txt", "CHAIN_THINK_END shard")];
   const run = runBatch([...files.flatMap(file => ["--prompt-file", file]), "--profile-file", retryProfile,
     "--max-tokens", "128", "--concurrency", "1", "--allow-paid-retry", "--retry-max-tokens", profileBudget], {
-    MMX_TEST_WRAPPER: undefined, PATH: `${bin}${path.delimiter}${process.env.PATH || ""}`,
+    MMX_TEST_WRAPPER: undefined, PATH: bin,
     TMPDIR: chainTmp, TMP: chainTmp, TEMP: chainTmp, MMX_CONFIG_DIR: path.join(root, "chain-config-absent"),
   });
   const receipt = receiptOf(run);

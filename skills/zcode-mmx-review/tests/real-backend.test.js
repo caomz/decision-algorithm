@@ -1,6 +1,9 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
+const { track, teardown } = require("./support/teardown.js");
 
-const { test, describe } = require("node:test");
+const { test, describe, after } = require("node:test");
+after(() => teardown());
 const assert = require("node:assert/strict");
 const { spawn, spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
@@ -42,7 +45,7 @@ function setup(scenario, renderedBytes, entrypoint = runner) {
   const out = path.join(dir, "run");
   const fakeKeychain = path.join(path.dirname(entrypoint), "../tests/fixtures/native/offline-keychain.cjs");
   const prefix = ["--require", fakeKeychain, "--require", mmxBudget];
-  const env = { PATH: bin, HOME: home, USERPROFILE: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp, LANG: "C" };
+  const env = cleanEnv({ PATH: bin, HOME: home, USERPROFILE: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp, LANG: "C" });
   const provider = providerFixture(home);
   env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = provider.file;
   const args = [...prefix, entrypoint, "run", "--backend", "real", "--packet", packet, "--out", out,
@@ -126,7 +129,8 @@ async function cancelHangingRound(t) {
   const run = setup({ zcode: "hang", mmx: "hang" });
   const child = spawn(process.execPath, run.args, { env: run.env, stdio: "ignore" });
   const closed = once(child, "close");
-  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM"); });
+  track(child);
+  t.after(() => teardown());
   for (let i = 0; i < 200; i++) {
     if (attempts(run.bin, "zcode").length && attempts(run.bin, "mmx").length) break;
     if (child.exitCode !== null || child.signalCode !== null) break;
@@ -467,15 +471,19 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
       const cp = require("node:child_process");
       const append = event => require("node:fs").appendFileSync(${JSON.stringify(trace)}, JSON.stringify(event) + "\\n");
       const sync = cp.spawnSync, spawn = cp.spawn, timer = global.setTimeout;
+      const isolated = opts => ({ ...opts, env: {
+        HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE,
+        TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP, ...opts?.env,
+      } });
       let clock = 0;
       cp.spawnSync = (file, args, opts) => {
-        const result = sync(file, args, opts);
+        const result = sync(file, args, isolated(opts));
         if (args.includes("--version")) { clock += 45000; append(["version", clock]); }
         return result;
       };
       cp.spawn = (file, args, opts) => {
         if (args.some(s => s.endsWith("-chat.js"))) append(["launch", clock]);
-        return spawn(file, args, opts);
+        return spawn(file, args, isolated(opts));
       };
       global.setTimeout = (callback, ms, ...args) => {
         if (ms >= 500000) append(["deadline", clock + ms]);
@@ -540,7 +548,8 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     const run = setup({ mmx: "hang" });
     const child = spawn(process.execPath, run.args, { env: run.env, stdio: "ignore" });
     const closed = once(child, "close");
-    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM"); });
+    track(child);
+    t.after(() => teardown());
     for (let i = 0; i < 200 && !fs.existsSync(path.join(run.out, "zcode-execution.json")); i++) await delay(30);
     const status = () => {
       const result = spawnSync(process.execPath, [runner, "status", "--run", run.out], {

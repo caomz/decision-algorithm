@@ -1,4 +1,6 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
+const { track, teardown, presence } = require("./support/teardown.js");
 const { test, after } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -6,16 +8,12 @@ const os = require("node:os");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { spawnSync } = require("node:child_process");
-const { start, status, cancel, verify, runtimeBinding } = require("../scripts/mmx-job.js");
+const { start: startJob, status, cancel, verify, runtimeBinding } = require("../scripts/mmx-job.js");
 const { findMmx } = require("../scripts/mmx-chat.js");
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "mmx-durable-job-"));
-after(() => { try { fs.rmSync(root, { recursive: true, force: true }); } catch {} });
 const fixtureHome = path.join(root, "home");
 fs.mkdirSync(fixtureHome, { mode: 0o700 });
-for (const key of Object.keys(process.env)) {
-  if (/^(?:(?:https?|all|no)_proxy$|minimax_|mmx_|node_options$)/i.test(key)) delete process.env[key];
-}
 process.env.HOME = fixtureHome;
 process.env.USERPROFILE = fixtureHome;
 const prompt = path.join(root, "source.txt");
@@ -73,6 +71,40 @@ async function until(predicate, timeoutMs=30000) {
   }
   throw new Error("job status timeout");
 }
+// startJob launches a detached supervisor. Its own job directory is the
+// command-line marker for both the supervisor and its batch.
+const launchedJobs = [];
+function start(...args) {
+  const launched = startJob(...args);
+  if (launched.supervisor_pid) {
+    launchedJobs.push(launched);
+    track({ pid: launched.supervisor_pid, marker: launched.job_dir });
+  }
+  return launched;
+}
+after(async () => {
+  try {
+    // The worker publishes completion before its process exits. Give Node
+    // a bounded opportunity to reap it before attempting a pid identity
+    // query or signalling it. All targets remain tracked for teardown.
+    const deadline = performance.now() + 1000;
+    for (const { job_dir, supervisor_pid } of launchedJobs) {
+      const started = path.join(job_dir, "started.json");
+      if (!fs.existsSync(started)) continue;
+      const record = JSON.parse(fs.readFileSync(started, "utf8"));
+      if (record.supervisor_pid === supervisor_pid && record.batch_pid) {
+        track({ pid: record.batch_pid, marker: job_dir });
+      }
+      if (fs.existsSync(path.join(job_dir, "completion.json"))) {
+        while (performance.now() < deadline && presence(supervisor_pid) === "alive") await wait(10);
+      }
+    }
+  } finally { await teardown(); }
+});
+function jobEnv() {
+  return cleanEnv({ PATH: process.env.PATH, HOME: fixtureHome, USERPROFILE: fixtureHome,
+    MMX_JOB_FAKE_COUNTER: counter });
+}
 function startFake(name) {
   return start(path.join(root,name),["--prompt-file",prompt,"--concurrency","1"],{batchPath:fakeBatch});
 }
@@ -95,7 +127,7 @@ test("repeat start is rejected and does not spawn or spend a second request",asy
   assert.throws(()=>startFake("duplicate"),/EEXIST/);
   await until(()=>status(first.job_dir).status==="finished");
   const count=fs.readFileSync(counter,"utf8").trim().split("\n").length;
-  const result=spawnSync(process.execPath,[script,"resume",first.job_dir],{encoding:"utf8"});
+  const result=spawnSync(process.execPath,[script,"resume",first.job_dir],{env:jobEnv(),encoding:"utf8"});
   assert.equal(result.status,0);
   assert.equal(JSON.parse(result.stdout).resume_policy,"inspect_only_no_automatic_replay");
   assert.equal(fs.readFileSync(counter,"utf8").trim().split("\n").length,count);
@@ -159,7 +191,7 @@ function preparedJob(name) {
   return job;
 }
 function runWorker(job) {
-  return spawnSync(process.execPath,[script,"worker",job],{encoding:"utf8",timeout:12000});
+  return spawnSync(process.execPath,[script,"worker",job],{env:jobEnv(),encoding:"utf8",timeout:12000});
 }
 
 
@@ -240,7 +272,7 @@ function wrapperOver(label, version) {
 }
 function withPath(value, run) {
   const saved = process.env.PATH;
-  process.env.PATH = value;
+  process.env.PATH = cleanEnv({ PATH: value }).PATH;
   try { return run(); } finally { process.env.PATH = saved; }
 }
 const POSIX_ONLY = { skip: process.platform === "win32" };
@@ -248,7 +280,7 @@ const POSIX_ONLY = { skip: process.platform === "win32" };
 // this whole file runs with the shim first on PATH, so preparedJob records a
 // resolved binding and every spawned worker agrees with it.
 const PROVABLE = provableCli("shared-cli", "9.9.9");
-process.env.PATH = PROVABLE.binDir + path.delimiter + process.env.PATH;
+process.env.PATH = cleanEnv({ PATH: PROVABLE.binDir }).PATH;
 test("MAC-10 a package-owned shim on PATH binds the executed package", () => {
   const box = provableCli("provable-shim", "9.9.9");
   withPath(box.binDir, () => {
@@ -631,14 +663,13 @@ test("ignored SIGTERM is escalated without claiming all descendants stopped",{sk
     assert.equal(verify(job).integrity,"match");
   } finally {
     for(const key of keys) if(saved[key]===undefined) delete process.env[key]; else process.env[key]=saved[key];
-    if(fs.existsSync(ready)) try { process.kill(Number(fs.readFileSync(ready,"utf8")),"SIGKILL"); } catch {}
     if(job && status(job).status!=="finished") cancel(job);
   }
 });
 
 test("importing job and batch parsers installs no process signal handlers",()=>{
   const code=`const before=["SIGTERM","SIGINT","SIGHUP"].map(s=>process.listenerCount(s));require(${JSON.stringify(script)});process.stdout.write(JSON.stringify(["SIGTERM","SIGINT","SIGHUP"].map((s,i)=>process.listenerCount(s)-before[i])));`;
-  const result=spawnSync(process.execPath,["-e",code],{encoding:"utf8"});
+  const result=spawnSync(process.execPath,["-e",code],{env:jobEnv(),encoding:"utf8"});
   assert.equal(result.status,0,result.stderr);
   assert.deepEqual(JSON.parse(result.stdout),[0,0,0]);
 });
@@ -650,7 +681,7 @@ test("verify CLI fails closed for corrupt or incomplete archives",async()=>{
   for(const [job,integrity,exitCode] of [
     [complete,"match",0], [incomplete,"incomplete",2], [path.join(root,"absent"),"corrupt",2],
   ]) {
-    const result=spawnSync(process.execPath,[script,"verify",job],{encoding:"utf8"});
+    const result=spawnSync(process.execPath,[script,"verify",job],{env:jobEnv(),encoding:"utf8"});
     assert.equal(JSON.parse(result.stdout).integrity,integrity);
     assert.equal(result.status,exitCode);
   }
@@ -698,7 +729,8 @@ test("real batch cancellation lets wrappers clean their detached CLI before exit
   fs.writeFileSync(wrapper,`
 const fs=require("node:fs");
 const {spawn}=require("node:child_process");
-const child=spawn(process.execPath,["-e","setInterval(()=>{},100)"],{detached:true,stdio:"ignore"});
+const child=spawn(process.execPath,["-e","setInterval(()=>{},100)","--",${JSON.stringify(ready)}],
+  {detached:true,stdio:"ignore",env:${JSON.stringify(cleanEnv())}});
 child.on("spawn",()=>fs.writeFileSync(${JSON.stringify(ready)},String(child.pid)));
 process.on("SIGTERM",()=>{
   try { process.kill(-child.pid,"SIGTERM"); } catch {}
@@ -724,7 +756,7 @@ setInterval(()=>{},100);
   } finally {
     if (previousOptions === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = previousOptions;
     if(saved===undefined) delete process.env.MMX_TEST_WRAPPER; else process.env.MMX_TEST_WRAPPER=saved;
-    if(fs.existsSync(ready)) try { process.kill(-Number(fs.readFileSync(ready,"utf8")),"SIGKILL"); } catch {}
+    if (fs.existsSync(ready)) track({ pid: Number(fs.readFileSync(ready, "utf8")), marker: ready });
     if(job && status(job).status!=="finished") cancel(job);
   }
 });

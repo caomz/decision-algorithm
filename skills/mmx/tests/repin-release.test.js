@@ -1,4 +1,5 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
 // Offline tests for scripts/repin-release.js: which paths a re-pin puts in the
 // managed marker, and that the wrapper accepts the marker afterwards. No MMX
 // CLI and no network: a missing prompt file stops the wrapper right after its
@@ -90,14 +91,14 @@ function makeRelease({ leftOut = true, omit = [] } = {}) {
   return managed;
 }
 function runRepin(managed, ...args) {
-  const result = spawnSync(process.execPath, [repin, "--root", managed, ...args], { encoding: "utf8", timeout: 15000 });
+  const result = spawnSync(process.execPath, [repin, "--root", managed, ...args], { env: cleanEnv(), encoding: "utf8", timeout: 15000 });
   const marker = path.join(managed, MARKER);
   if (fs.existsSync(marker)) createdFiles.add(marker);
   return { result, marker };
 }
 function installCheck(managed) {
   const run = spawnSync(process.execPath, [path.join(managed, "mmx", "scripts", "mmx-chat.js"),
-    "--prompt-file", path.join(managed, "missing-prompt.txt")], { encoding: "utf8", timeout: 15000 });
+    "--prompt-file", path.join(managed, "missing-prompt.txt")], { env: cleanEnv(), encoding: "utf8", timeout: 15000 });
   const receipt = JSON.parse(run.stdout);
   assert.equal(receipt.cli_invoked, false);
   return receipt.status;

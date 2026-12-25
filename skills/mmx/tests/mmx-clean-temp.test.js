@@ -1,10 +1,11 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
 
 // Offline tests for mmx-clean-temp.js. Every case runs the real script with
 // TEMP/TMP/TMPDIR pointed at a synthetic fixture root; the real %TEMP% is
 // never touched and --apply is only ever executed against fixtures.
 
-const { test, after } = require("node:test");
+const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -14,8 +15,6 @@ const { spawnSync } = require("node:child_process");
 const script = path.resolve(__dirname, "..", "scripts", "mmx-clean-temp.js");
 const base = fs.mkdtempSync(path.join(os.tmpdir(), "mmx-clean-contract-"));
 const OLD = new Date(Date.now() - 30 * 3600 * 1000);
-
-after(() => { try { fs.rmSync(base, { recursive: true, force: true }); } catch {} });
 
 function makeFixture(name) {
   const root = path.join(base, name);
@@ -42,7 +41,7 @@ function makeFixture(name) {
 function run(args, root) {
   return spawnSync(process.execPath, [script, ...args], {
     encoding: "utf8", windowsHide: true, shell: false,
-    env: { ...process.env, TEMP: root, TMP: root, TMPDIR: root },
+    env: cleanEnv({ TEMP: root, TMP: root, TMPDIR: root }),
   });
 }
 

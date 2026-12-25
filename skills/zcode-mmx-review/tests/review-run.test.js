@@ -1,10 +1,13 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
+const { track, teardown, presence } = require("./support/teardown.js");
 
 // review-run.js 的契约测试：命令行拒绝、packet v1 规范化、fixture 判定矩阵、
 // 取消与超时、verify 全部用例、doctor 反例。全部离线；本文件不删除任何文件，
 // 自建产物都留在 mkdtemp(os.tmpdir()) 之下（受控 TMPDIR）。
 
-const { test, describe } = require("node:test");
+const { test, describe, after } = require("node:test");
+after(() => teardown());
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -49,7 +52,7 @@ function roundFor(scenario, name, options = {}) {
   const argv = { zcode: assembled.zcode.argv, mmx: assembled.mmx.argv };
   return runner.runFixtureRound(inputs, {
     out: dir, scenario, timeoutSeconds: 600, maxTokens: 524288,
-    argv, envBase: { PATH: process.env.PATH },
+    argv, envBase: cleanEnv(), onSpawn: (_, child) => track(child),
     fakeProcessMs: options.fakeProcessMs ?? 10000,
   }).then(round => ({ round, dir, argv }));
 }
@@ -57,7 +60,7 @@ function roundFor(scenario, name, options = {}) {
 function runCli(args, extraEnv = {}) {
   return spawnSync(process.execPath, [RUNNER, ...args], {
     encoding: "utf8", timeout: 120000, maxBuffer: 16 * 1024 * 1024,
-    env: { ...process.env, ...extraEnv },
+    env: cleanEnv(extraEnv),
   });
 }
 
@@ -398,8 +401,9 @@ describe("cli run smoke", () => {
 test("SIGTERM mid-run cancels but preserves the bound FAIL", { timeout: 60000, skip: process.platform === "win32" && "POSIX signal semantics; Windows process-tree cancellation requires separate native tests" }, async () => {
   const out = path.join(root, "cli-cancel");
   const child = spawn(process.execPath, [RUNNER, "run", "--backend", "fixture", "--scenario", "zcode-fail-mmx-hang", "--packet", packetFile, "--out", out], {
-    stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ZMX_TEST_CLOSE_MARKER: "1" },
+    stdio: ["ignore", "pipe", "pipe"], env: cleanEnv({ ZMX_TEST_CLOSE_MARKER: "1" }),
   });
+  track(child);
   let stdout = "";
   child.stdout.on("data", data => { stdout += data; });
   // mmx 一侧 hang 前会先写 observed 文件；它出现即说明两侧均已启动。
@@ -430,17 +434,38 @@ test("SIGTERM mid-run cancels but preserves the bound FAIL", { timeout: 60000, s
 // 的信号只被接住；spawn 异步失败记 spawn_error、退出码 2。
 // ---------------------------------------------------------------------------
 
-describe("second signals and entry hardening (fix2)", { skip: process.platform === "win32" && "POSIX double-signal and pgrep semantics are not available on Windows" }, () => {
+describe("second signals and entry hardening (fix2)", { skip: process.platform === "win32" && "POSIX double-signal semantics are not available on Windows" }, () => {
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-  const leftoverPids = dir => {
-    const found = spawnSync("pgrep", ["-f", dir], { encoding: "utf8" });
-    assert.equal(found.error, undefined, "pgrep is required for the orphan check");
-    return found.status === 0 ? found.stdout.trim().split("\n").filter(Boolean) : [];
+  // Record just the two fixture wrappers for the orphan assertion. Their
+  // prompt paths contain this run's unique directory, also used by teardown.
+  const pidFile = path.join(root, "wrapper-pids");
+  const recorder = path.join(root, "record-wrapper-pids.cjs");
+  fs.writeFileSync(recorder, `
+    const cp = require("node:child_process"), fs = require("node:fs");
+    const launch = cp.spawn;
+    cp.spawn = (file, args, options) => {
+      const env = { ...options.env, HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+      const child = launch(file, args, { ...options, env });
+      if (child.pid) fs.appendFileSync(${JSON.stringify(pidFile)}, child.pid + "\\n");
+      return child;
+    };
+  `);
+  const wrapperPids = () => fs.readFileSync(pidFile, "utf8").trim().split("\n").map(Number);
+  const leftoverPids = () => {
+    const pids = wrapperPids();
+    assert.equal(pids.length, 2, "both wrapper launches must have been recorded");
+    return pids.filter(pid => presence(pid) !== "gone");
   };
   const spawnRun = (name, scenario, extraEnv = {}) => {
     const out = path.join(root, name);
-    const child = spawn(process.execPath, [RUNNER, "run", "--backend", "fixture", "--scenario", scenario, "--packet", packetFile, "--out", out], {
-      stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...extraEnv },
+    const record = scenario === "zcode-fail-mmx-ignore-term";
+    const prefix = record ? ["--require", recorder] : [];
+    const child = spawn(process.execPath, [...prefix, RUNNER, "run", "--backend", "fixture", "--scenario", scenario, "--packet", packetFile, "--out", out], {
+      stdio: ["ignore", "pipe", "pipe"], env: cleanEnv(extraEnv),
+    });
+    track(child);
+    if (record) child.once("close", () => {
+      if (fs.existsSync(pidFile)) for (const pid of wrapperPids()) track({ pid, marker: out });
     });
     // Record close before waiting for any markers or sending signals.
     const closed = new Promise(resolve => child.once("close", resolve));
@@ -503,9 +528,9 @@ describe("second signals and entry hardening (fix2)", { skip: process.platform =
     const mmxExecution = JSON.parse(fs.readFileSync(path.join(out, "mmx-execution.json"), "utf8"));
     assert.equal(mmxExecution.state, "cancelled");
     assert.equal(mmxExecution.signal, "SIGKILL");
-    assert.deepEqual(leftoverPids(out), [], "no wrapper process may outlive the entry");
+    assert.deepEqual(leftoverPids(), [], "no wrapper process may outlive the entry");
     await sleep(500);
-    assert.deepEqual(leftoverPids(out), [], "no wrapper process may outlive the entry (recheck)");
+    assert.deepEqual(leftoverPids(), [], "no wrapper process may outlive the entry (recheck)");
     const verify = runCli(["verify", "--run", out]);
     assert.equal(verify.status, 0, verify.stdout);
     assert.equal(JSON.parse(verify.stdout).replay, "match");
@@ -985,8 +1010,9 @@ describe("cancellation state machine", { skip: process.platform === "win32" && "
     let mmxAtSignal = null;
     const roundPromise = runner.runFixtureRound(inputs, {
       out: dir, scenario: "zcode-fail-mmx-slow", timeoutSeconds: 600, maxTokens: 524288,
-      argv: argvBySide, envBase: { PATH: process.env.PATH }, fakeProcessMs: 300, // 截止时间短于 exitMs 1500
+      argv: argvBySide, envBase: cleanEnv(), fakeProcessMs: 300, // 截止时间短于 exitMs 1500
       onSpawn: (side, child) => {
+        track(child);
         if (side !== "mmx") return;
         // 同步于 mmx spawn 之后发信号：两侧 entry 都已建、都尚未 close（U5 前置）。
         // 回调异常会被入口吞掉，状态先记录、round 后断言。
@@ -1017,7 +1043,8 @@ describe("cancellation state machine", { skip: process.platform === "win32" && "
     let signalled = false;
     const roundPromise = runner.runFixtureRound(inputs, {
       out: dir, scenario: "zcode-fail-mmx-slow", timeoutSeconds: 600, maxTokens: 524288,
-      argv: argvBySide, envBase: { PATH: process.env.PATH }, fakeProcessMs: 1200, // 仍短于 exitMs 1500
+      argv: argvBySide, envBase: cleanEnv(), fakeProcessMs: 1200, // 仍短于 exitMs 1500
+      onSpawn: (_, child) => track(child),
       onSideClosed: side => {
         if (side !== "zcode" || signalled) return;
         // 信号同步于 zcode close 处理之后：zcode 已定态 completed；mmx 的退出只可能
@@ -1064,8 +1091,9 @@ describe("cancellation state machine", { skip: process.platform === "win32" && "
     try {
       roundPromise = runner.runFixtureRound(inputs, {
         out: dir, scenario: "zcode-fail-mmx-ignore-term", timeoutSeconds: 600, maxTokens: 524288,
-        argv: argvBySide, envBase: { PATH: process.env.PATH }, fakeProcessMs: deadlineMs,
+        argv: argvBySide, envBase: cleanEnv(), fakeProcessMs: deadlineMs,
         onSpawn(side, child) {
+          track(child);
           sideStarting = side;
           if (side !== "mmx") return;
           const kill = child.kill.bind(child);
@@ -1265,7 +1293,7 @@ describe("run-level regression locks (F2: M27, M28, M33)", () => {
     const out = path.join(root, "f2-m33-out");
     const result = spawnSync(process.execPath, [path.join(tree, "zcode-mmx-review", "scripts", "review-run.js"),
       "run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", out],
-      { encoding: "utf8", timeout: 60000, env: { ...process.env } });
+      { encoding: "utf8", timeout: 60000, env: cleanEnv() });
     assert.equal(result.status, 2);
     assert.match(result.stderr, /regular file|link/);
     assert.equal(fs.existsSync(out), false, "no run directory may be created");
