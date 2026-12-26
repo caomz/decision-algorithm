@@ -1,9 +1,7 @@
 "use strict";
 const { cleanEnv } = require("./support/env.js");
 
-// ZCode 投递验收：调用真实 zcode-chat.js（driver 子进程执行 main()），用
-// --cli-path 指向假原生 CLI，验证 P 在 24576/24577 字节均
-// 通过单份附件逐字节投递、不进入 argv。产物留在独立临时目录。
+// The wrapper must preserve the attachment even above the runner's single-packet limit.
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
@@ -14,6 +12,7 @@ const { spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
 
 const runner = require("../scripts/review-run.js");
+const limit = runner.LIMITS.realAttachmentMaxBytes;
 const zcodeChat = path.resolve(__dirname, "../../zcode/scripts/zcode-chat.js");
 const fakeCli = path.join(__dirname, "fixtures/native/fake-zcode-cli.cjs");
 const ATTACHED_PROMPT = "Follow the attached review instructions using only the attachment. Return just the JSON object, starting with { and ending with }. Put coverage inside the summary string. No preamble or code fences.";
@@ -103,37 +102,37 @@ test("delivery contract release matches the checkout manifest", () => {
   assert.equal(JSON.parse(version.stdout).version, manifest.version);
 });
 
-test("P of exactly 24576 bytes is attached, not placed on argv", () => {
-  const material = materialReaching(24576);
-  const { receipt, versionLines, chatLines, outputDir } = runDelivery(material, "exact-24576");
+test(`P of exactly ${limit} bytes is attached, not placed on argv`, () => {
+  const material = materialReaching(limit);
+  const { receipt, versionLines, chatLines, outputDir } = runDelivery(material, "exact-" + limit);
   assert.equal(receipt.status, "ok", JSON.stringify(receipt));
   assert.equal(receipt.review_gate, "PASS");
   assert.equal(versionLines.length, 1, "the --version probe must be counted separately");
   assert.ok(versionLines[0].argv.includes("--version"));
   assert.equal(chatLines.length, 1);
   const P = require("../../zcode/scripts/review.js").buildPrompt(material, "review", ["F1"]);
-  assert.equal(Buffer.byteLength(P, "utf8"), 24576);
+  assert.equal(Buffer.byteLength(P, "utf8"), limit);
   assertDelivery(chatLines[0], P, outputDir, material);
 });
 
-test("P of exactly 24577 bytes travels as the single attachment", () => {
-  const material = materialReaching(24577);
-  const { receipt, chatLines, outputDir } = runDelivery(material, "exact-24577");
+test(`P of exactly ${limit + 1} bytes travels as the single attachment`, () => {
+  const material = materialReaching(limit + 1);
+  const { receipt, chatLines, outputDir } = runDelivery(material, "exact-" + (limit + 1));
   assert.equal(receipt.status, "ok", JSON.stringify(receipt));
   assert.equal(chatLines.length, 1);
   const P = require("../../zcode/scripts/review.js").buildPrompt(material, "review", ["F1"]);
-  assert.equal(Buffer.byteLength(P, "utf8"), 24577);
+  assert.equal(Buffer.byteLength(P, "utf8"), limit + 1);
   assertDelivery(chatLines[0], P, outputDir, material);
 });
 
 test("a missing attachment fails the same forensic assertion", () => {
-  const P = "x".repeat(24577);
+  const P = "x".repeat(limit + 1);
   const record = { argv: ["--prompt", ATTACHED_PROMPT, "--cwd", "/w"], attach_paths: [], attach_contents_b64: [], prompt: ATTACHED_PROMPT };
   assert.throws(() => assertDelivery(record, P), /exactly one file/);
 });
 
 test("multiple attachments fail the same forensic assertion", () => {
-  const P = "x".repeat(24577);
+  const P = "x".repeat(limit + 1);
   const b64 = Buffer.from(P).toString("base64");
   const record = { argv: ["--prompt", ATTACHED_PROMPT, "--attach", "/a", "--attach", "/b"], attach_paths: ["/a", "/b"], attach_contents_b64: [b64, b64], prompt: ATTACHED_PROMPT };
   assert.throws(() => assertDelivery(record, P), /exactly one file/);

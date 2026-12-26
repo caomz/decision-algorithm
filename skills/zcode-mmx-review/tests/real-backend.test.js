@@ -15,7 +15,7 @@ const { gzipSync, gunzipSync } = require("node:zlib");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const runner = path.resolve(__dirname, "../scripts/review-run.js");
-const { SKILLS, ENTRY_COMPAT, PLANNING, buildRunPacket, evaluateSide, tally, verifyRun } = require(runner);
+const { SKILLS, ENTRY_COMPAT, LIMITS, PLANNING, buildRunPacket, evaluateSide, tally, verifyRun } = require(runner);
 const fixture = path.join(__dirname, "fixtures/native/round-cli.cjs");
 const { providerFixture } = require("./fixtures/native/provider-config.cjs");
 const mmxBudget = require.resolve("../../mmx/tests/fixtures/native-budget-fixture.cjs");
@@ -1074,8 +1074,8 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     for (const side of ["zcode", "mmx"]) assert.equal(attempts(run.bin, side).length, 1);
   });
 
-  test("both eligible votes match a single packet and replay detects edits", () => {
-    const { run, result } = runCase({}, 0, "PASS", "COMPLETED", 24576);
+  test(`both eligible votes match a single ${LIMITS.realAttachmentMaxBytes}-byte packet and replay detects edits`, () => {
+    const { run, result } = runCase({}, 0, "PASS", "COMPLETED", LIMITS.realAttachmentMaxBytes);
     assert.equal(result.independent, true);
     for (const side of ["zcode", "mmx"]) {
       assert.equal(result.providers[side].eligible, true);
@@ -1096,10 +1096,11 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     for (const side of ["zcode", "mmx"]) assert.equal(attempts(run.bin, side).length, 1);
   });
 
-  test("a rendered attachment one byte over 24 KiB rejects before either CLI or archive creation", () => {
-    const run = setup({}, 24577);
+  test(`a rendered attachment one byte over ${LIMITS.realAttachmentMaxBytes / 1024} KiB rejects before either CLI or archive creation`, () => {
+    const run = setup({}, LIMITS.realAttachmentMaxBytes + 1);
     const child = spawnSync(process.execPath, run.args, { env: run.env, encoding: "utf8", timeout: 30000 });
     assert.equal(child.status, 2, child.stdout + child.stderr);
+    assert.ok(child.stderr.includes(`rendered prompt exceeds ${LIMITS.realAttachmentMaxBytes / 1024} KiB`), child.stderr);
     assert.equal(fs.existsSync(run.out), false);
     for (const side of ["zcode", "mmx"]) assert.equal(attempts(run.bin, side).length, 0);
   });

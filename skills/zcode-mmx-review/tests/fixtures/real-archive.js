@@ -7,7 +7,7 @@ const { createHash } = require("node:crypto");
 const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
-const runner = require("../../scripts/review-run.js");
+const live = require("../../scripts/review-run.js");
 const { validateReview } = require("../../../zcode/scripts/review.js");
 const pass = require("./backends/scenarios.json")["both-pass"];
 
@@ -22,9 +22,27 @@ const write = (file, record) => {
 const model = { zcode: "GLM-5.4", mmx: "MiniMax-M4" };
 const syntheticEntries = { zcode: hash("synthetic zcode"), mmx: hash("synthetic mmx") };
 
+function copyEntry(root) {
+  fs.mkdirSync(root);
+  for (const skill of ["zcode", "mmx", "zcode-mmx-review"]) {
+    fs.cpSync(path.join(live.SKILLS, skill), path.join(root, skill), { recursive: true });
+  }
+  return path.join(root, "zcode-mmx-review/scripts/review-run.js");
+}
+
+// Both the shard writer and the child verifier capture the budget at module load.
+function entry24KiB(root) {
+  const entry = copyEntry(root);
+  const source = fs.readFileSync(entry, "utf8");
+  fs.writeFileSync(entry, source.replace("realAttachmentMaxBytes: 64 * 1024", "realAttachmentMaxBytes: 24 * 1024"));
+  assert.deepEqual(require(entry).PLANNING, live.ENTRY_COMPAT["0.5.1"].planning);
+  return entry;
+}
+
 // Build a current, replayable format-2 archive entirely from fixture bytes.
 // No native process, login, network, provider or real sample is involved.
 function currentArchive(out, packetBytes, overrides = {}) {
+  const runner = overrides.runner ?? live;
   fs.mkdirSync(out);
   const nativeEntries = { ...syntheticEntries, ...overrides.native_entries };
   const inputs = runner.buildRunPacket(packetBytes);
@@ -91,7 +109,7 @@ function currentArchive(out, packetBytes, overrides = {}) {
 
 // As in the compatibility suite, change the entry fingerprint and re-seal
 // every affected record, so code drift is distinct from a broken file digest.
-function pinArchive(out, version, fingerprint = runner.ENTRY_COMPAT[version]["review-run.js"]) {
+function pinArchive(out, version, fingerprint = live.ENTRY_COMPAT[version]["review-run.js"]) {
   const manifest = path.join(out, "record-manifest.json");
   const records = json(manifest);
   for (const name of ["request.json", "result.json"]) {
@@ -113,7 +131,8 @@ function pinArchive(out, version, fingerprint = runner.ENTRY_COMPAT[version]["re
 async function currentShardedArchive(t, out, overrides = {}) {
   // Let the real shard writer seal the parent. Replace its only launcher
   // before loading it, and supply each child's records in process.
-  const modulePath = require.resolve("../../scripts/sharded-review.js");
+  const runner = overrides.runner ?? live;
+  const modulePath = require.resolve(path.join(runner.SKILLS, "zcode-mmx-review/scripts/sharded-review.js"));
   const nativeEntries = { ...syntheticEntries, ...overrides.native_entries };
   let index = 0;
   const stub = t.mock.method(cp, "spawn", (file, args) => {
@@ -127,7 +146,7 @@ async function currentShardedArchive(t, out, overrides = {}) {
       if (patch.preflight) write(path.join(out, "preflight.json"), patch.preflight);
     } else {
       code = currentArchive(out, fs.readFileSync(args[args.indexOf("--packet") + 1]),
-        { ...patch, native_entries: nativeEntries }).exit_code;
+        { ...patch, runner, native_entries: nativeEntries }).exit_code;
     }
     const child = new EventEmitter();
     queueMicrotask(() => child.emit("close", code, null));
@@ -143,7 +162,7 @@ async function currentShardedArchive(t, out, overrides = {}) {
     else delete require.cache[modulePath];
     stub.mock.restore();
   }
-  const packetBytes = Buffer.from(JSON.stringify({ facts: [{ id: "F1", text: "x".repeat(27000) }],
+  const packetBytes = Buffer.from(JSON.stringify({ facts: [{ id: "F1", text: "x".repeat(runner.LIMITS.realAttachmentMaxBytes + 1) }],
     goal: { request: "Check text", acceptance: ["Only x"], acceptance_scope: "per_shard" } }));
   const result = await runShardedReview({ out, packetBytes, maxShards: 2, timeoutSeconds: 20, maxTokens: 1024,
     nativeEntries, materialKind: "content" });
@@ -162,4 +181,4 @@ function snapshot(dir) {
   });
 }
 
-module.exports = { currentArchive, currentShardedArchive, pinArchive, digest, json, write, snapshot };
+module.exports = { copyEntry, entry24KiB, currentArchive, currentShardedArchive, pinArchive, digest, json, write, snapshot };

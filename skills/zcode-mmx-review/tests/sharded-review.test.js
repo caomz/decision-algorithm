@@ -15,15 +15,17 @@ const { setTimeout: delay } = require("node:timers/promises");
 const { archivedVersion, prepareShardedReview, verifyShardedReview } = require("../scripts/sharded-review.js");
 const { buildRunPacket, ENTRY_COMPAT, ENTRY_VERSION, PLANNING, SKILLS,
   runOperation, verifyRun, resolveMaterialKind } = require("../scripts/review-run.js");
+const { copyEntry, entry24KiB, digest } = require("./fixtures/real-archive.js");
 const mmxFixture = require("../../mmx/tests/fixtures/native-budget-fixture.cjs");
 
 const runner = path.resolve(__dirname, "../scripts/review-run.js");
 const nativeDir = path.join(__dirname, "fixtures/native");
-const raw = Buffer.from(JSON.stringify({
-  facts: [{ id: "TEXT", text: "路径 / 文档 🖋\n".repeat(1350) }],
+const packet = repeats => Buffer.from(JSON.stringify({
+  facts: [{ id: "TEXT", text: "路径 / 文档 🖋\n".repeat(repeats) }],
   constraints: ["Assess only the supplied text."],
   goal: { request: "Check each text fragment.", acceptance: ["Check the local character set."], acceptance_scope: "per_shard" },
 }));
+const raw = packet(3600), legacyRaw = packet(1350);
 const json = file => JSON.parse(fs.readFileSync(file, "utf8"));
 
 // The real wrappers run against two local native CLI fixtures. This driver is
@@ -109,8 +111,23 @@ function count(box, ids) {
 function result(box, code) {
   const child = run(box);
   assert.equal(child.status, code, (child.stderr + child.stdout).slice(0, 2500));
-  assert.equal(verifyShardedReview(box.out).replay, "match");
+  const verified = verifyShardedReview(box.out);
+  assert.equal(verified.replay, "match");
+  assert.equal(verified.compatible_entry_version, undefined);
   return json(path.join(box.out, "result.json"));
+}
+
+function legacyRound() {
+  const box = setup("pass", 2, legacyRaw);
+  const root = path.join(box.root, "legacy");
+  box.args[0] = entry24KiB(root);
+  box.env.NODE_OPTIONS = fixturePreloads(root);
+  const child = run(box);
+  assert.equal(child.status, 0, child.stderr + child.stdout);
+  const verified = require(box.args[0]).verifyReviewArchive(box.out);
+  assert.equal(verified.replay, "match", JSON.stringify(verified));
+  assert.equal(verified.compatible_entry_version, undefined);
+  return box;
 }
 
 // Start each variant from the same verified fixture. The parent seals the child
@@ -138,25 +155,24 @@ function archivedShards(box, parentVersion, childVersions, { selection = parentV
     const version = childVersions[i];
     const prefix = "parts/" + id + "/run/";
     const run = path.join(out, prefix);
-    if (version) {
-      const child = json(path.join(run, "record-manifest.json"));
-      if (version === "0.4.7") {
-        for (const name of Object.keys(child.files)) {
-          if (name === "zcode-model-selection.json" || name.startsWith("zcode-artifacts/")) delete child.files[name];
-        }
+    const child = json(path.join(run, "record-manifest.json"));
+    if (version === "0.4.7") {
+      for (const name of Object.keys(child.files)) {
+        if (name === "zcode-model-selection.json" || name.startsWith("zcode-artifacts/")) delete child.files[name];
       }
-      for (const name of ["request.json", "result.json"]) {
-        const file = path.join(run, name);
-        const record = json(file);
-        record.entry_version = version;
-        if (name === "request.json") {
-          record.adjudication_code["review-run.js"] = ENTRY_COMPAT[version]["review-run.js"];
-          delete record.planning;
-        }
-        child.files[name] = write(file, record);
-      }
-      manifest.files[prefix + "record-manifest.json"] = write(path.join(run, "record-manifest.json"), child);
     }
+    for (const name of ["request.json", "result.json"]) {
+      const file = path.join(run, name);
+      const record = json(file);
+      record.entry_version = version ?? ENTRY_VERSION;
+      if (name === "request.json") {
+        record.adjudication_code["review-run.js"] = version ? ENTRY_COMPAT[version]["review-run.js"] : digest(runner);
+        if (version) delete record.planning;
+        else record.planning = PLANNING;
+      }
+      child.files[name] = write(file, record);
+    }
+    manifest.files[prefix + "record-manifest.json"] = write(path.join(run, "record-manifest.json"), child);
     const verified = verifyRun(run);
     assert.equal(verified.replay, "match", id);
     assert.equal(verified.compatible_entry_version, version, id);
@@ -165,6 +181,7 @@ function archivedShards(box, parentVersion, childVersions, { selection = parentV
   const request = json(file);
   if (parentVersion) {
     request.code.sharding = ENTRY_COMPAT[parentVersion].sharding;
+    request.code.coverage = ENTRY_COMPAT[parentVersion].coverage;
     delete request.entry_version;
     delete request.planning;
   }
@@ -191,6 +208,18 @@ test("archivedVersion binds the parent, forbidden records and every verified chi
   assert.equal(lookup(legacy, []), "old");
 });
 
+test("24 KiB planning reproduces the bc93ce8 plan and packet bytes", () => {
+  const planning = { attachment_budget_bytes: 24576, max_shard_bytes: 24576 };
+  const { plan, packets, promptBytes } = prepareShardedReview(legacyRaw, { maxShards: 2, planning });
+  const hash = bytes => createHash("sha256").update(bytes).digest("hex");
+  assert.equal(hash(JSON.stringify(plan)), "d42d373a4ac5bfad3ce2782bfee4ea7c7086e9ea4a6ca9adaa544e7828787680");
+  assert.deepEqual(packets.map(hash), [
+    "3a5eaafe00239dcf39445d2123d70dd6dbb68be0865f88dc3748b3f04e35d2c6",
+    "858efcd400826fa35cb674486b6f898844bb9cf625c6e5d9213dcf0fd1262a62",
+  ]);
+  assert.deepEqual(promptBytes, [24574, 20065]);
+});
+
 test("planning binds UTF-8 bytes, common context and the complete per-side prompt", () => {
   const p = prepareShardedReview(raw, { maxShards: 2 });
   const other = prepareShardedReview(raw, { maxShards: 2, roundId: "a".repeat(32) });
@@ -202,7 +231,7 @@ test("planning binds UTF-8 bytes, common context and the complete per-side promp
     assert.deepEqual(part.goal, source.goal);
     assert.ok(part.constraints.includes(source.constraints[0]));
     assert.ok(part.facts[0].text.includes(p.plan.shards[i].sha256));
-    assert.ok(p.promptBytes[i] <= 24576);
+    assert.ok(p.promptBytes[i] > 24576 && p.promptBytes[i] <= PLANNING.attachment_budget_bytes);
     assert.equal(Buffer.byteLength(buildRunPacket(packet).prompt), p.promptBytes[i]);
     assert.ok(!part.facts[0].text.includes("\ufffd"));
   }
@@ -210,14 +239,14 @@ test("planning binds UTF-8 bytes, common context and the complete per-side promp
 });
 
 test("replay planning independently bounds rendered attachments and raw shard bytes", () => {
-  const prepare = planning => prepareShardedReview(raw, { maxShards: 8, planning });
+  const prepare = planning => prepareShardedReview(raw, { maxShards: 16, planning });
   const live = prepare();
   const smaller = prepare({ attachment_budget_bytes: 16000, max_shard_bytes: 24576 });
   assert.ok(smaller.promptBytes.every(bytes => bytes <= 16000));
   assert.ok(smaller.shardBytes < live.shardBytes);
   const capped = prepare({ attachment_budget_bytes: 24576, max_shard_bytes: 8192 });
   assert.equal(capped.shardBytes, 8192);
-  assert.throws(() => prepare({ attachment_budget_bytes: 2048 }), /2 KiB limit/);
+  assert.throws(() => prepare({ attachment_budget_bytes: 2048, max_shard_bytes: 24576 }), /2 KiB limit/);
   assert.deepEqual(prepare().plan, live.plan);
 });
 
@@ -353,11 +382,7 @@ describe("shard orchestration with isolated native CLI fixtures", {
   test("an entry-only release replays the previous two-shard archive but refuses retry", () => {
     const box = setup();
     function copy(name, version, row) {
-      const root = path.join(box.root, name);
-      for (const skill of ["zcode", "mmx", "zcode-mmx-review"]) {
-        fs.cpSync(path.join(SKILLS, skill), path.join(root, skill), { recursive: true });
-      }
-      const entry = path.join(root, "zcode-mmx-review/scripts/review-run.js");
+      const entry = copyEntry(path.join(box.root, name));
       let source = fs.readFileSync(entry, "utf8").replace(`const ENTRY_VERSION = "${ENTRY_VERSION}"`, `const ENTRY_VERSION = "${version}"`);
       if (row) source = source.replace("const ENTRY_COMPAT = Object.freeze({", `$&\n  "9.0.0": ${JSON.stringify(row)},`);
       fs.writeFileSync(entry, source);
@@ -385,9 +410,7 @@ describe("shard orchestration with isolated native CLI fixtures", {
     count(box, ["S-0001", "S-0002"]);
   });
   test("all pinned sharded archives replay locally and refuse retry before dispatch", () => {
-    const box = setup();
-    result(box, 0);
-    assert.equal(verifyShardedReview(box.out).compatible_entry_version, undefined);
+    const box = legacyRound();
     for (const version of ["0.5.1", "0.5.0", "0.4.7"]) {
       const dir = archivedShards(box, version, [version, version]);
       const verified = verifyShardedReview(dir);
@@ -401,8 +424,7 @@ describe("shard orchestration with isolated native CLI fixtures", {
     count(box, ["S-0001", "S-0002"]);
   });
   test("sharded compatibility requires one matching generation, parent evidence and coverage code", () => {
-    const box = setup();
-    result(box, 0);
+    const box = legacyRound();
     for (const [parent, children, options, drifted] of [
       ["0.5.0", ["0.4.7", "0.5.0"], {}, "sharding"],
       ["0.4.7", ["0.5.0", "0.5.0"], {}, "sharding"],
@@ -410,6 +432,7 @@ describe("shard orchestration with isolated native CLI fixtures", {
       [undefined, ["0.5.0", "0.5.0"], {}, "review-run.js"],
       ["0.4.7", ["0.4.7", "0.4.7"], { selection: true }, "sharding"],
       ["0.5.0", ["0.5.0", "0.5.0"], { coverage: "0".repeat(64) }, "coverage"],
+      ["0.5.0", ["0.5.0", "0.5.0"], { coverage: digest(require.resolve("../scripts/shard-coverage.js")) }, "coverage"],
     ]) {
       const dir = archivedShards(box, parent, children, options);
       const verified = verifyShardedReview(dir);
@@ -418,6 +441,12 @@ describe("shard orchestration with isolated native CLI fixtures", {
       assert.equal(verified.exit_code, 2);
       assert.ok(verified.drifted.includes(drifted));
     }
+    const dir = archivedShards(box, "0.5.0", ["0.5.0", "0.5.0"]);
+    const changed = copyEntry(path.join(box.root, "changed"));
+    fs.appendFileSync(path.join(path.dirname(changed), "shard-coverage.js"), "\n");
+    const verified = require(changed).verifyReviewArchive(dir);
+    assert.equal(verified.replay, "version_drift");
+    assert.deepEqual(verified.drifted, ["coverage"]);
     count(box, ["S-0001", "S-0002"]);
   });
   test("an intact older sharded archive reports version drift and still rejects content changes", () => {

@@ -14,6 +14,7 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
 const runner = require("../scripts/review-run.js");
+const limit = runner.LIMITS.realAttachmentMaxBytes;
 const mmxChat = path.resolve(__dirname, "../../mmx/scripts/mmx-chat.js");
 const fakeMmxSource = path.join(__dirname, "fixtures/native/mmx");
 
@@ -63,7 +64,7 @@ test("the single user message equals P byte for byte (small P)", { skip: process
   const { buildPrompt } = require("../../zcode/scripts/review.js");
   const material = runner.materialFrom({ facts: [{ id: "F1", text: "small mmx delivery check 中文 🌟" }] });
   const P = buildPrompt(material, "review", ["F1"]);
-  assert.ok(Buffer.byteLength(P, "utf8") <= 24576);
+  assert.ok(Buffer.byteLength(P, "utf8") <= limit);
   const { receipt, dump } = runDelivery(P, "small");
   assert.equal(receipt.status, "ok", JSON.stringify(receipt));
   assert.equal(dump.user_message_count, 1);
@@ -71,11 +72,11 @@ test("the single user message equals P byte for byte (small P)", { skip: process
   assert.equal(dump.user_content, P);
 });
 
-test("the single user message equals P byte for byte (P of 24577 bytes)", { skip: process.platform === "win32" && "POSIX fake CLI fixture is not an npm .cmd shim; Windows npm-shim behavior is exercised in mmx-chat.test.js" }, () => {
+test(`the single user message equals P byte for byte (P of ${limit + 1} bytes)`, { skip: process.platform === "win32" && "POSIX fake CLI fixture is not an npm .cmd shim; Windows npm-shim behavior is exercised in mmx-chat.test.js" }, () => {
   const { buildPrompt } = require("../../zcode/scripts/review.js");
-  const material = materialReaching(24577);
+  const material = materialReaching(limit + 1);
   const P = buildPrompt(material, "review", ["F1"]);
-  assert.equal(Buffer.byteLength(P, "utf8"), 24577);
+  assert.equal(Buffer.byteLength(P, "utf8"), limit + 1);
   const { receipt, dump } = runDelivery(P, "large");
   assert.equal(receipt.status, "ok", JSON.stringify(receipt));
   assert.equal(dump.user_message_count, 1);

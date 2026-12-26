@@ -90,7 +90,7 @@ const REAL_KILL_GRACE_SECONDS = 12;
 const MATERIAL_KINDS = Object.freeze(["video", "change", "plan", "content", "other"]);
 const LIMITS = Object.freeze({
   materialMaxBytes: 192 * 1024,
-  realAttachmentMaxBytes: 24 * 1024, // 单次零工具审核的附件预算，包括渲染指令和 schema
+  realAttachmentMaxBytes: 64 * 1024, // 单次零工具审核的附件预算，包括渲染指令和 schema
   patchMaxBytes: 128 * 1024,
   logTailBytes: 8 * 1024,
   fakeProcessMs: 30000,   // fixture 父进程对每个假 wrapper 的截止时间

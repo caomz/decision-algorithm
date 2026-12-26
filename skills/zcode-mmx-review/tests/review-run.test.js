@@ -122,6 +122,7 @@ test("ENTRY_COMPAT pins exactly three immutable archive baselines", () => {
     },
   });
   const rows = Object.values(runner.ENTRY_COMPAT);
+  assert.deepEqual(runner.PLANNING, { attachment_budget_bytes: 65536, max_shard_bytes: 65536 });
   assert.deepEqual(runner.PLANNING, { attachment_budget_bytes: runner.LIMITS.realAttachmentMaxBytes, max_shard_bytes: runner.LIMITS.realAttachmentMaxBytes });
   for (const level of [runner.PLANNING, runner.ENTRY_COMPAT, ...rows, ...rows.map(row => row.planning)]) {
     assert.ok(Object.isFrozen(level));
@@ -129,7 +130,7 @@ test("ENTRY_COMPAT pins exactly three immutable archive baselines", () => {
   }
 });
 
-test("archive baselines share the live judge, schema and coverage code but have distinct entry and sharding hashes", () => {
+test("archive baselines share the live judge and schema but have distinct entry, sharding and coverage hashes", () => {
   const files = {
     ...runner.ADJUDICATION_FILES,
     sharding: require.resolve("../scripts/sharded-review.js"),
@@ -138,7 +139,7 @@ test("archive baselines share the live judge, schema and coverage code but have 
   for (const [name, file] of Object.entries(files)) {
     const current = sha256(fs.readFileSync(file));
     for (const [version, row] of Object.entries(runner.ENTRY_COMPAT)) {
-      const compare = name === "review-run.js" || name === "sharding" ? assert.notEqual : assert.equal;
+      const compare = ["review-run.js", "sharding", "coverage"].includes(name) ? assert.notEqual : assert.equal;
       compare(row[name], current, version + " " + name);
     }
   }

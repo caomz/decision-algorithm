@@ -8,7 +8,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const runner = require("../scripts/review-run.js");
-const { currentArchive, currentShardedArchive, pinArchive, digest, json, write, snapshot } = require("./fixtures/real-archive.js");
+const { entry24KiB, currentArchive, currentShardedArchive, pinArchive, digest, json, write, snapshot } = require("./fixtures/real-archive.js");
 
 const gate = require.resolve("./release/real-samples-gate.js");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "release-gate-"));
@@ -61,7 +61,7 @@ test("pinned samples replay, refuse retry and stay byte-identical", () => {
 
 test("a real-format sharded archive is checked together with a single archive", async t => {
   const out = path.join(root, "sharded");
-  const result = await currentShardedArchive(t, out);
+  const result = await currentShardedArchive(t, out, { runner: require(entry24KiB(path.join(root, "legacy"))) });
   const manifest = path.join(out, "record-manifest.json");
   const records = json(manifest);
   for (const { id, providers } of result.shards) {
@@ -75,7 +75,7 @@ test("a real-format sharded archive is checked together with a single archive", 
   delete request.material_kind;
   delete request.entry_version;
   delete request.planning;
-  request.code.sharding = compat.sharding;
+  request.code = { sharding: compat.sharding, coverage: compat.coverage };
   records.files["sharded-request.json"] = write(file, request);
   write(manifest, records);
   const sharded = sample("sharded", out, true);

@@ -108,6 +108,8 @@ Mac 的材料审查会显示“用户目标未验收”。需要验证交付文�
 
 `run --profile default|video` 选择每侧的请求时限。省略时按 `default` 执行。显式 `--timeout-seconds`（1..3570）优先，MMX 包装器另留 30 秒。分片子轮继承生效秒数和说明。材料长、单侧常超过 500 秒时（例如逐镜核对的长分镜）选 `video`：2026 年 12 月实测 GLM-5.4 max 档 p50 约 452 秒，p90 触及 500 秒上限。该参数只调整时限与说明。
 
+单包超过 24 KiB 时加 `--profile video`。2026-12-26 的真实探针发送了 60,677 B 的单包，ZCode 用时 722 秒，超过默认的 500 秒，MMX 用时 322 秒。
+
 | profile | 两侧各自请求时限 | MMX 包装时限 | `operation.timeout_reason` |
 | --- | ---: | ---: | --- |
 | `default` | 500 秒 | 530 秒 | 真实请求短于 500 秒须指定 `--timeout-reason` |
@@ -181,7 +183,7 @@ DIFFSTAT 的补丁解析规则：同一文件段内文本 hunk 与二进制标�
 
 - 只在本 checkout 内有效：入口跨目录 require `../zcode/scripts/review.js` 等文件，不解析已安装的同名 skill（`doctor --offline` 会检查这一点）。
 - 持久批次用 MMX 的 `mmx-job.js`；其快照、排队和恢复策略见 MMX skill。
-- fixture 的 material 上限为 192 KiB。real 每片按完整渲染后附件的 UTF-8 字节数计算，上限 24 KiB。通过 `--max-shards N` 显式授权多片，支持 1..32。整包先规划，超预算在派发前报错。每片 ZCode 最多一次。Mac 双审每片 MMX 最多尝试三把钥匙串中的 Key，每把最多一次。只有确认 MiniMax 已拒绝请求才会继续下一把。每片共用同一个时限和每次请求的 `--max-tokens` 上限。可用 `--mmx-bin-dir ABS_DIR` 显式为 MMX 选择可验证的 npm 原生入口。
+- fixture 的 material 上限为 192 KiB。real 每片按完整渲染后附件的 UTF-8 字节数计算，上限 64 KiB。通过 `--max-shards N` 显式授权多片，支持 1..32。整包先规划，超预算在派发前报错。每片 ZCode 最多一次。Mac 双审每片 MMX 最多尝试三把钥匙串中的 Key，每把最多一次。只有确认 MiniMax 已拒绝请求才会继续下一把。每片共用同一个时限和每次请求的 `--max-tokens` 上限。可用 `--mmx-bin-dir ABS_DIR` 显式为 MMX 选择可验证的 npm 原生入口。
 - Mac 上的取消由两侧 wrapper 清理各自启动的 CLI。MMX 在回执中记录实际的 `fetch_timeout_guard`；代理和原生 CLI 的长请求能力按对应环境单独验收。
 
 ---

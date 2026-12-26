@@ -17,6 +17,14 @@ const mkdir = dir => fs.mkdirSync(dir, { mode: 0o700 });
 const runnerFile = path.join(__dirname, "review-run.js");
 const fields = ["constraints", "assumptions", "uncovered"];
 
+// Key by the replaying shard-coverage.js digest so every edit requires fresh proof
+// from the 24 KiB baseline in tests/sharded-review.test.js and tests/release/real-samples-gate.js.
+const COVERAGE_REPLAY = Object.freeze({
+  "dcde4174d4f28309949238c87e0eb84ff08ec504a2c7122c7f0385c6255ddc71": Object.freeze([
+    "8a079204305a08ccd2d4031f5fb3593efe3fd5c4be973494882866caf43796d4",
+  ]),
+});
+
 function read(file) {
   if (!fs.lstatSync(file).isFile()) throw new Error("expected a regular archive file: " + path.basename(file));
   return fs.readFileSync(file);
@@ -292,7 +300,8 @@ function verifyShardedReview(dir) {
     if (!compat && children.some(child => child.compatible_entry_version)) drift.add("review-run.js");
     const expected = compat ?? current;
     if (request.code.sharding !== expected.sharding) drift.add("sharding");
-    if (request.code.coverage !== expected.coverage || current.coverage !== expected.coverage) drift.add("coverage");
+    const canReplay = current.coverage === expected.coverage || COVERAGE_REPLAY[current.coverage]?.includes(expected.coverage);
+    if (request.code.coverage !== expected.coverage || !canReplay) drift.add("coverage");
     if (drift.size) return { integrity: "ok", replay: "version_drift", drifted: Array.from(drift),
       exit_code: 2, backend: "real", sharded: true };
     const requests = [...childVerifications.keys()].map(id => json(path.join(partsDir, id, "run/request.json")));

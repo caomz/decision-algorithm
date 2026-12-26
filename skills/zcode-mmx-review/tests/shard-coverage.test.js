@@ -154,7 +154,7 @@ test("a corrupted manifest, unknown files and invalid shard sizes fail closed", 
   fs.writeFileSync(path.join(dir, "shards", "extra.txt"), "not planned");
   assert.equal(verifyPlan(dir).integrity, "corrupt");
   assert.throws(() => buildCoveragePlan(raw, { chunkBytes: 100 }), /shard bytes/);
-  assert.throws(() => buildCoveragePlan(raw, { chunkBytes: 50000 }), /shard bytes/);
+  assert.throws(() => buildCoveragePlan(raw, { chunkBytes: 65537 }), /shard bytes/);
 });
 
 test("archive verification rejects redirected directories and symlinked shards", () => {
@@ -192,4 +192,18 @@ test("CLI plan and verify produce machine-readable receipts", () => {
   const verification = spawnSync(process.execPath, [entry, "verify", "--run", out], { env: cleanEnv(), encoding: "utf8" });
   assert.equal(verification.status, 0, verification.stderr);
   assert.equal(JSON.parse(verification.stdout).integrity, "match");
+});
+
+test("CLI accepts 65536 shard bytes and rejects 65537 before writing", () => {
+  const input = path.join(root, "limit-input.json");
+  fs.writeFileSync(input, raw);
+  const planAt = size => spawnSync(process.execPath, [require.resolve("../scripts/shard-coverage.js"),
+    "plan", "--packet", input, "--out", path.join(root, size), "--shard-bytes", size], { env: cleanEnv(), encoding: "utf8" });
+  const allowed = planAt("65536");
+  assert.equal(allowed.status, 0, allowed.stdout + allowed.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, "65536", "coverage-plan.json"), "utf8")).shard_bytes, 65536);
+  const refused = planAt("65537");
+  assert.equal(refused.status, 2);
+  assert.match(JSON.parse(refused.stdout).note, /between 1024 and 65536/);
+  assert.equal(fs.existsSync(path.join(root, "65537")), false);
 });

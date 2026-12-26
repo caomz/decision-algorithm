@@ -16,7 +16,7 @@ const runner = require("./review-run.js");
 const FORMAT = 1;
 const DEFAULT_SHARD_BYTES = 16384;
 const MIN_SHARD_BYTES = 1024;
-const MAX_SHARD_BYTES = 24576;
+const MAX_SHARD_BYTES = 65536;
 const MAX_SHARDS = 32;
 const MAX_PACKET_BYTES = 512 * 1024;
 const MAX_MATERIAL_BYTES = 512 * 1024;
@@ -302,7 +302,7 @@ function cli(argv) {
     const report = verifyPlan(argv[2]);
     return { result: report, code: report.integrity === "match" ? 0 : 2 };
   }
-  usage("usage: shard-coverage.js plan --packet FILE --out NEW_DIR [--shard-bytes 1024..24576] | verify --run DIR");
+  usage(`usage: shard-coverage.js plan --packet FILE --out NEW_DIR [--shard-bytes ${MIN_SHARD_BYTES}..${MAX_SHARD_BYTES}] | verify --run DIR`);
 }
 
 if (require.main === module) {
