@@ -1,7 +1,7 @@
 ---
 name: zcode
 description: Use the ZCode CLI for text-only chat, review, challenge, or an explicitly requested second opinion. Applies to "/zcode", "用 ZCode 问一下", "通过 zcode cli 交叉验证" and review workflows that name ZCode.
-version: 1.9.0
+version: 1.9.1
 ---
 
 # /zcode — ZCode 文本复核
@@ -93,6 +93,8 @@ node <ZCODE_SKILL_DIR>/scripts/zcode-batch.js --prompt-file <f1> [--prompt-file 
 在证据目录用 `gzip -dc stdout.ndjson.gz` 查看 CLI 原始输出。每 1 MiB 或 5 秒刷出一次，包装器被强杀时可取回到最后一次刷出的内容。回执的 `raw_stdout` 记录文件名 `file`、原始字节数 `bytes`、原文摘要 `sha256`、压缩字节数 `compressed_bytes` 和严格读回校验结果 `complete`。
 
 1.7.0 将 CLI 的 HOME 放在系统临时目录下的私有 `zcode-home-*`，路径记入 `launch.json` 的 `scratch_home`。子进程退出后，包装器核对并移除本轮创建的 macOS 钥匙串链接。`auth_link_removed` 为 `true` 表示已移除，`false` 表示未能安全移除，`null` 表示未建链接。其余 HOME 内容留给存储生命周期管理。回执的 `requested_reasoning_level` 和 `effective_reasoning_level` 仅取自主回合请求事件，缺失记 `null`。
+
+从 1.9.1 起，CLI 的工作目录也在私有 HOME 里（`<scratch_home>/work`），证据目录不再有 `work/`。CLI 会自行把工作目录上方最近的 `AGENTS.md`，以及所在 git 仓库的分支、状态和最近提交写进请求。以前证据目录放在项目里时，这些未脱敏的内容会随审核一起发出。临时目录本身也在项目里时，包装器在工作目录放一个失效的 `.git` 文件，截住这两种查找，此时请求里会多一段空的 git 状态。工作目录的路径始终会写进请求，所以临时目录设在项目里时，仍会露出该项目的路径。
 
 每次请求在启动和首个模型请求时原子更新 `progress.json`，记录 wrapper/CLI PID、阶段及观察到的模型；只有最终有效回执才可作为完成依据。监督器另给 wrapper 预检与清理 80 秒余量，超出后终止本任务进程组并保留真实退出记录。
 

@@ -47,6 +47,7 @@ function setup(scenario, renderedBytes, entrypoint = runner) {
   const fakeKeychain = path.join(path.dirname(entrypoint), "../tests/fixtures/native/offline-keychain.cjs");
   const prefix = ["--require", fakeKeychain, "--require", mmxBudget];
   const env = cleanEnv({ PATH: bin, HOME: home, USERPROFILE: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp, LANG: "C" });
+  if (scenario.poolResponses) delete env.MMX_KEY_POOL;
   const provider = providerFixture(home);
   env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = provider.file;
   const args = [...prefix, entrypoint, "run", "--backend", "real", "--material-kind", "plan", "--packet", packet, "--out", out,
@@ -438,7 +439,7 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     assert.deepEqual(archive.verify().raw_stream, { complete: true });
     const { receipt, compressed } = archive;
     const raw = receipt.raw_stdout;
-    for (const patch of [{ bytes: raw.bytes + 1 }, { sha256: "0".repeat(64) }, { compressed_bytes: compressed.length + 1 }, null]) {
+    for (const patch of [{ file: "other.gz" }, { bytes: raw.bytes + 1 }, { sha256: "0".repeat(64) }, { compressed_bytes: compressed.length + 1 }, null]) {
       receipt.raw_stdout = patch ? { ...raw, ...patch } : undefined;
       archive.save();
       const report = archive.verify();
@@ -657,7 +658,7 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
         record.entry_version = version;
         if (name === "request.json") {
           Object.assign(record.adjudication_code, code);
-          delete record.planning;
+          if (version !== "0.6.0") delete record.planning;
         }
         bytes = JSON.stringify(record);
       }
@@ -670,7 +671,7 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     return legacy;
   }
 
-  for (const version of ["0.4.7", "0.5.0", "0.5.1"]) {
+  for (const version of ["0.4.7", "0.5.0", "0.5.1", "0.6.0"]) {
     test(`verified ${version} records replay but cannot authorize a retry`, () => {
       const { run } = runCase({}, 0, "PASS", "COMPLETED");
       assert.equal(verifyRun(run.out).compatible_entry_version, undefined);
@@ -701,9 +702,11 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     const v047 = ENTRY_COMPAT["0.4.7"]["review-run.js"];
     const v050 = ENTRY_COMPAT["0.5.0"]["review-run.js"];
     const v051 = ENTRY_COMPAT["0.5.1"]["review-run.js"];
+    const v060 = ENTRY_COMPAT["0.6.0"]["review-run.js"];
     const changed = hash => (hash[0] === "0" ? "1" : "0") + hash.slice(1);
     for (const [version, entry, withSelection] of [
-      ["0.4.7", changed(v047)], ["0.5.0", changed(v050)], ["0.5.1", changed(v051)], ["0.4.6", v047],
+      ["0.4.7", changed(v047)], ["0.5.0", changed(v050)], ["0.5.1", changed(v051)],
+      ["0.6.0", changed(v060)], ["0.4.6", v047],
       ["0.4.7", v050], ["0.5.0", v047, false], ["0.4.7", v047, true], [["0.4.7"], v047],
     ]) {
       const dir = archivedRun(run, version, { "review-run.js": entry }, withSelection);
@@ -1083,7 +1086,8 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     const prompt = fs.readFileSync(path.join(run.out, "prompt.txt"), "utf8");
     assert.equal(json(path.join(run.bin, "mmx-delivery.json")).user_content, prompt);
     const receipt = json(path.join(run.out, "zcode-stdout.json"));
-    const delivery = json(path.join(receipt.artifacts_dir, "work", "fake-cli-dump.jsonl"));
+    const home = json(path.join(receipt.artifacts_dir, "launch.json")).scratch_home;
+    const delivery = json(path.join(home, "work", "fake-cli-dump.jsonl"));
     assert.equal(delivery.attach_contents_b64.length, 1);
     assert.equal(Buffer.from(delivery.attach_contents_b64[0], "base64").toString("utf8"), prompt);
     assert.ok(delivery.argv.every(arg => !arg.includes("marker F1 for offline review")));

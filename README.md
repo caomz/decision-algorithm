@@ -170,7 +170,7 @@ python3 scripts/install_skills.py --apply --with-deps
 | modern-thinking-tools | `GETNOTE_API_KEY` / `GETNOTE_CLIENT_ID` 环境变量 + 本地课程原文（可用 `MODERN_THINKING_COURSE_PATH` 覆盖，缺失时自动降级） |
 | dedao-life-algorithms | 本地课程目录 `/Volumes/HDD/kuake/得到课程md文件/老喻的人生算法课（公众号懒人找资源）`（只读引用） |
 | get-biji | Node.js ≥ 18 + Playwright/Chromium（仅登录用）；ffmpeg/ffprobe、yt-dlp 按需；`GETNOTE_API_KEY` / `GETNOTE_CLIENT_ID` 可选；`GET_BIJI_HOME` 存放登录态（默认 `~/.config/get-biji/`）。**macOS / Windows / Linux 全平台可用**，锁后端按平台自动切换 |
-| zcode | ZCode CLI ≥ 0.17.1（当前适配 0.17.1）+ Node.js ≥ 18；调用前核对 `.zcode-release.json` 文件哈希 |
+| zcode | ZCode CLI 0.17.1（精确匹配，其他版本会被拒绝）+ Node.js ≥ 18；调用前核对 `.zcode-release.json` 文件哈希 |
 | mmx | MMX CLI ≥ 1.0.26（实测 macOS 1.0.26 / Windows 1.0.28）+ Node.js ≥ 18；模型与额度取自 `profiles/local.json`，可为 null 沿用 CLI 配置。**macOS / Windows 全平台可用** |
 
 ---

@@ -167,8 +167,8 @@ function archivedShards(box, parentVersion, childVersions, { selection = parentV
       record.entry_version = version ?? ENTRY_VERSION;
       if (name === "request.json") {
         record.adjudication_code["review-run.js"] = version ? ENTRY_COMPAT[version]["review-run.js"] : digest(runner);
-        if (version) delete record.planning;
-        else record.planning = PLANNING;
+        if (!version) record.planning = PLANNING;
+        else if (version !== "0.6.0") delete record.planning;
       }
       child.files[name] = write(file, record);
     }
@@ -182,8 +182,11 @@ function archivedShards(box, parentVersion, childVersions, { selection = parentV
   if (parentVersion) {
     request.code.sharding = ENTRY_COMPAT[parentVersion].sharding;
     request.code.coverage = ENTRY_COMPAT[parentVersion].coverage;
-    delete request.entry_version;
-    delete request.planning;
+    if (parentVersion === "0.6.0") request.entry_version = parentVersion;
+    else {
+      delete request.entry_version;
+      delete request.planning;
+    }
   }
   if (coverage) request.code.coverage = coverage;
   manifest.files["sharded-request.json"] = write(file, request);
@@ -415,8 +418,10 @@ describe("shard orchestration with isolated native CLI fixtures", {
     count(box, ["S-0001", "S-0002"]);
   });
   test("all pinned sharded archives replay locally and refuse retry before dispatch", () => {
-    const box = legacyRound();
-    for (const version of ["0.5.1", "0.5.0", "0.4.7"]) {
+    const current = setup(), legacy = legacyRound();
+    result(current, 0);
+    for (const version of ["0.6.0", "0.5.1", "0.5.0", "0.4.7"]) {
+      const box = version === "0.6.0" ? current : legacy;
       const dir = archivedShards(box, version, [version, version]);
       const verified = verifyShardedReview(dir);
       assert.equal(verified.exit_code, 0, JSON.stringify(verified));
@@ -426,7 +431,7 @@ describe("shard orchestration with isolated native CLI fixtures", {
         message: "retry requires a terminal archive that replays under the matching backend and version",
       });
     }
-    count(box, ["S-0001", "S-0002"]);
+    for (const box of [current, legacy]) count(box, ["S-0001", "S-0002"]);
   });
   test("sharded compatibility requires one matching generation, parent evidence and coverage code", () => {
     const box = legacyRound();

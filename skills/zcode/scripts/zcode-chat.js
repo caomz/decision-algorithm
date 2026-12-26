@@ -10,7 +10,7 @@ const { spawn, spawnSync } = require("node:child_process");
 const { buildPrompt, validateReview, validateIds, strictJson } = require("./review.js");
 const { modelPin } = require("./request-budget.js");
 
-const VERSION = "1.9.0";
+const VERSION = "1.9.1";
 const SUPPORTED_CLI = "0.17.1";
 const VERSION_TIMEOUT_MS = 45000;
 const SUPERVISOR_MARGIN_SECONDS = VERSION_TIMEOUT_MS / 1000 + 35;
@@ -45,6 +45,15 @@ const RUNTIME_CONFIG = Object.freeze({
 });
 
 function fail(status) { throw Object.assign(new Error(status), { status }); }
+function hasProjectContext(dir) {
+  for (;;) {
+    if (fs.existsSync(path.join(dir, ".git")) || fs.existsSync(path.join(dir, "AGENTS.md"))) return true;
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+}
+
 function privateWrite(file, contents) { fs.writeFileSync(file, contents, { mode: 0o600, flag: "wx" }); }
 function atomicJson(file, value) {
   const temporary = file + ".writing";
@@ -635,9 +644,12 @@ async function main(argv, deps = {}) {
     progress("preparing");
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-home-"));
     fs.chmodSync(home, 0o700);
-    const work = path.join(directory, "work");
+    const work = path.join(fs.realpathSync(home), "work");
     fs.mkdirSync(path.join(home, ".zcode/cli"), { recursive: true, mode: 0o700 });
     fs.mkdirSync(work, { mode: 0o700 });
+    // The CLI sends the nearest AGENTS.md and git status above its cwd, so it must not run in the evidence directory.
+    // The temp root can sit inside a project too: a dead gitfile ends both searches here.
+    if (hasProjectContext(work)) privateWrite(path.join(work, ".git"), "gitdir: none\n");
     privateWrite(path.join(home, ".zcode/cli/config.json"), JSON.stringify(RUNTIME_CONFIG));
     receipt.auth_environment = (deps.setupMacKeychain || setupMacKeychain)(home, undefined, undefined,
       link => { authLink = link; });

@@ -3,6 +3,7 @@ require("./support/env.js");
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -17,8 +18,8 @@ const store = path.join(root, "synthetic.keychain-db");
 fs.writeFileSync(store, "offline store", { flag: "wx" });
 const json = file => JSON.parse(fs.readFileSync(file, "utf8"));
 
-async function invoke(scenario, bridge, cancel = false) {
-  const dir = fs.mkdtempSync(path.join(root, "case-"));
+async function invoke(scenario, bridge, cancel = false, parent = root) {
+  const dir = fs.mkdtempSync(path.join(parent, "case-"));
   const cli = path.join(dir, "fake-zcode.cjs");
   const prompt = path.join(dir, "input.txt");
   const out = path.join(dir, "run");
@@ -27,9 +28,10 @@ async function invoke(scenario, bridge, cancel = false) {
   const pending = main(["--cli-path", cli, "--prompt-file", prompt, "--output-dir", out,
     "--timeout-seconds", scenario === "hang" && !cancel ? "0.5" : "10"], { setupMacKeychain: bridge });
   if (cancel) {
-    const ready = path.join(out, "attachment-observed.json");
-    for (let i = 0; i < 500 && !fs.existsSync(ready); i++) await delay(10);
-    assert.ok(fs.existsSync(ready));
+    const launch = path.join(out, "launch.json");
+    const ready = () => fs.existsSync(launch) && fs.existsSync(path.join(json(launch).scratch_home, "attachment-observed.json"));
+    for (let i = 0; i < 500 && !ready(); i++) await delay(10);
+    assert.ok(ready());
     process.emit("SIGTERM");
   }
   const receipt = await pending;
@@ -45,9 +47,63 @@ async function exercise(scenario, bridge, cancel = false) {
   if (process.platform !== "win32") assert.equal(fs.statSync(home).mode & 0o777, 0o700);
   assert.equal(fs.existsSync(path.join(out, "home")), false);
   assert.ok(fs.statSync(path.join(home, ".zcode/cli/config.json")).isFile());
-  assert.ok(fs.statSync(path.join(out, "work/attached-material.txt")).isFile());
+  assert.ok(fs.statSync(path.join(home, "work/attached-material.txt")).isFile());
   assert.equal(fs.readFileSync(store, "utf8"), "offline store");
   return { receipt, link: path.join(home, "Library/Keychains/login.keychain-db") };
+}
+
+test("project evidence stays separate from the CLI cwd and attachment", async () => {
+  const project = fs.realpathSync(fs.mkdtempSync(path.join(root, "project-")));
+  fs.mkdirSync(path.join(project, ".git"));
+  fs.writeFileSync(path.join(project, "AGENTS.md"), "private");
+  const { receipt, out } = await invoke("ok", () => null, false, project);
+  assert.equal(receipt.status, "ok");
+  const home = json(path.join(out, "launch.json")).scratch_home;
+  const { work, attachmentPath } = json(path.join(home, "attachment-observed.json"));
+  for (const file of [work, attachmentPath]) {
+    assert.ok(path.relative(project, fs.realpathSync(file)).startsWith(".." + path.sep));
+  }
+  assert.equal(fs.existsSync(path.join(out, "work")), false);
+  for (let dir = fs.realpathSync(os.tmpdir()); ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, ".git")) || fs.existsSync(path.join(dir, "AGENTS.md"))) return;
+    if (dir === path.dirname(dir)) break;
+  }
+  assert.equal(fs.existsSync(path.join(work, ".git")), false);
+});
+
+for (const kind of ["AGENTS.md", "git repository", "gitfile", "symlink"]) {
+  test("scratch work blocks project discovery via " + kind, { skip: kind === "symlink" && process.platform === "win32" }, async () => {
+    const project = fs.mkdtempSync(path.join(root, "project-"));
+    const tmp = path.join(project, "tmp");
+    fs.mkdirSync(tmp);
+    if (kind === "git repository") {
+      const init = spawnSync("git", ["init", "-q"], { cwd: project, encoding: "utf8" });
+      assert.equal(init.status, 0, init.stderr);
+    } else if (kind === "gitfile") {
+      fs.writeFileSync(path.join(project, ".git"), "gitdir: ../repo/.git/worktrees/test\n");
+    } else {
+      fs.writeFileSync(path.join(project, "AGENTS.md"), "private");
+    }
+    const key = process.platform === "win32" ? "TEMP" : "TMPDIR";
+    const previous = process.env[key];
+    const target = kind === "symlink" ? project + "-link" : tmp;
+    if (kind === "symlink") fs.symlinkSync(tmp, target);
+    try {
+      process.env[key] = target;
+      const { receipt, out } = await invoke("ok", () => null);
+      assert.equal(receipt.status, "ok");
+      const work = path.join(json(path.join(out, "launch.json")).scratch_home, "work");
+      assert.equal(fs.readFileSync(path.join(work, ".git"), "utf8"), "gitdir: none\n");
+      if (kind === "git repository") {
+        const git = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: work });
+        assert.ifError(git.error);
+        assert.ok(git.status > 0);
+      }
+    } finally {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    }
+  });
 }
 
 function syntheticBridge(home, _platform, _run, onLinked) {

@@ -4,7 +4,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { createHash } = require("node:crypto");
 
-exports.run = scenario => {
+exports.run = (scenario, artifacts) => {
   const args = process.argv.slice(2);
   if (args.includes("--version")) {
     if (scenario === "version") { process.stdout.write("9.9.9\n"); return; }
@@ -36,7 +36,7 @@ exports.run = scenario => {
   const denied = value("--disallowed-tools").split(",");
   const isolated = ["plan", "guarded"].includes(value("--mode")) && value("--workflow-mode") === "disabled" &&
     value("--toolsearch-mode") === "off" && value("--output-format") === "stream-json" &&
-    work !== home && path.dirname(work) !== path.dirname(home) &&
+    path.dirname(work) === fs.realpathSync(home) &&
     path.basename(home).startsWith("zcode-home-") && path.dirname(home) === require("node:os").tmpdir() &&
     // process.cwd() is always the resolved physical path; compare through realpath so
     // symlinked temp roots (macOS /var/folders -> /private/var/folders) do not fail isolation.
@@ -49,6 +49,7 @@ exports.run = scenario => {
   if (!isolated) { process.stderr.write("isolation failed"); process.exitCode = 8; return; }
   const marker = prompt.match(/MAC08_SENTINEL_[A-Za-z0-9_]+/)?.[0] ?? null;
   const observed = {
+    work, attachmentPath,
     attached: Boolean(attachmentPath),
     attachment_bytes: attachedBytes?.length ?? null,
     attachment_sha256: attachedBytes ? createHash("sha256").update(attachedBytes).digest("hex") : null,
@@ -124,7 +125,7 @@ exports.run = scenario => {
     process.stdout.write(output);
     setInterval(() => process.stdout.write(emit("session.updated")), 50);
     if (scenario === "stream_timeout") return;
-    const progress = path.join(path.dirname(work), "progress.json");
+    const progress = path.join(artifacts, "progress.json");
     const timer = setInterval(() => {
       if (JSON.parse(fs.readFileSync(progress)).phase !== "streaming") return;
       clearInterval(timer);
@@ -161,7 +162,7 @@ exports.run = scenario => {
   const result = JSON.stringify({ ...id, type: "result", response: text, projection: { status: "idle" }, ...(scenario === "missing_usage" ? {} : { usage: { inputTokens: 12, outputTokens: 4 } }) }) + "\n";
   if (scenario !== "missing_result") output += result;
   if (scenario === "replace_raw") {
-    const file = path.join(path.dirname(work), "stdout.ndjson.gz");
+    const file = path.join(artifacts, "stdout.ndjson.gz");
     // Keep the writer's descriptor valid and change only the bytes read back.
     fs.renameSync(file, file + ".original");
     const replacement = require("node:zlib").gzipSync(output.replaceAll("sess_fake", "sess_swap"));

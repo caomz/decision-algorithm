@@ -37,9 +37,18 @@ function releaseMark() {
   catch (error) { return error.code === "ENOENT" ? "" : null; }
 }
 
-const ENTRY_VERSION = "0.6.0";
+const ENTRY_VERSION = "0.6.1";
 // Pinned archive inputs for local verification only. A compatible replay never authorizes a retry.
 const ENTRY_COMPAT = Object.freeze({
+  "0.6.0": Object.freeze({
+    "review-run.js": "b33c3854ee0fd0034750702ce2e3e58d3deeb37d823c38d0cf459ccbe2a258ca",
+    "review.js": "39f8297d5b1f7d37093d1ba1d2947f5940cbd66c4839042f9557ba157c7569c7",
+    "review-v1.schema.json": "f269a080098ecb4ab34ed8fd5aa4e76206ba662a6358be7fbd5451e9392bc546",
+    sharding: "79b9cea8af59eafde98dd2b47ca1b386ef67c41fa01003e864d75a3e92dd4143",
+    coverage: "dcde4174d4f28309949238c87e0eb84ff08ec504a2c7122c7f0385c6255ddc71",
+    planning: Object.freeze({ attachment_budget_bytes: 65536, max_shard_bytes: 65536 }),
+    forbiddenRecord: null,
+  }),
   "0.5.1": Object.freeze({
     "review-run.js": "01ebbcbe84c0964e79820d26619cbddefa2b01acbd03679c3ab771072f3c7f17",
     "review.js": "39f8297d5b1f7d37093d1ba1d2947f5940cbd66c4839042f9557ba157c7569c7",
@@ -1524,7 +1533,7 @@ function verifyRawStream(directory, listed, problem) {
   if (!listed.has(name)) return {};
   try {
     const raw = listed.has(receipt) ? readJsonFile(archiveFile(directory, receipt))?.raw_stdout : null;
-    if (listed.has(receipt) && typeof raw?.complete !== "boolean") {
+    if (listed.has(receipt) && (typeof raw?.complete !== "boolean" || raw.file !== path.basename(name))) {
       problem(receipt + ": missing or invalid raw_stdout");
       return {};
     }

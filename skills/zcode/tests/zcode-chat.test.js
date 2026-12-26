@@ -25,13 +25,14 @@ fs.writeFileSync(treeDeadline, [
   'global.setTimeout = (callback, ms, ...args) => {',
   '  if (ms !== 400) return nativeTimer(callback, ms, ...args);',
   '  global.setTimeout = nativeTimer;',
+  '  const home = JSON.parse(fs.readFileSync(path.join(out, "launch.json"), "utf8")).scratch_home;',
   '  // Startup watchdog only: still stop the child if it never proves ready.',
   '  const watchdog = nativeTimer(callback, 8500, ...args);',
   '  const limit = performance.now() + 8000;',
   '  const wait = setInterval(() => {',
   '    if (performance.now() >= limit) return clearInterval(wait);',
-  '    if (!/^\\d+$/.test(fs.existsSync(path.join(out, "child.pid")) ?',
-  '      fs.readFileSync(path.join(out, "child.pid"), "utf8") : "")) return;',
+  '    if (!/^\\d+$/.test(fs.existsSync(path.join(home, "child.pid")) ?',
+  '      fs.readFileSync(path.join(home, "child.pid"), "utf8") : "")) return;',
   '    clearInterval(wait);',
   '    clearTimeout(watchdog);',
   '    nativeTimer(() => {',
@@ -50,11 +51,11 @@ let counter = 0;
 function run(scenario = "ok", options = {}) {
   const directory = path.join(root, (options.directoryPrefix ?? "") + String(counter++));
   fs.mkdirSync(directory, { mode: 0o700 });
+  const output = path.join(directory, "run");
   const cli = path.join(directory, "fake cli.cjs");
-  fs.writeFileSync(cli, `require(${JSON.stringify(fixture)}).run(${JSON.stringify(scenario)});`);
+  fs.writeFileSync(cli, `require(${JSON.stringify(fixture)}).run(${JSON.stringify(scenario)}, ${JSON.stringify(output)});`);
   const prompt = path.join(directory, "prompt.txt");
   fs.writeFileSync(prompt, options.bytes ?? options.prompt ?? "中文🌟 `literal` $(do-not-run) /logout\n--model remains data");
-  const output = path.join(directory, "run");
   const preloads = scenario === "tree" ? ["--require", treeDeadline] : [];
   const args = [...preloads, driver, "--prompt-file", prompt, "--cli-path", cli, "--output-dir", output];
   if (options.review) {
@@ -78,18 +79,22 @@ function run(scenario = "ok", options = {}) {
 }
 
 
+function scratchHome(output) {
+  return JSON.parse(fs.readFileSync(path.join(output, "launch.json"), "utf8")).scratch_home;
+}
+
 function mac08Hash(data) { return createHash("sha256").update(data).digest("hex"); }
 
 function mac08CheckAttachment(output, original, marker) {
-  const observed = JSON.parse(fs.readFileSync(path.join(output, "attachment-observed.json"), "utf8"));
-  const rendered = fs.readFileSync(path.join(output, "prompt.txt"));
   const metadata = JSON.parse(fs.readFileSync(path.join(output, "launch.json"), "utf8"));
+  const observed = JSON.parse(fs.readFileSync(path.join(metadata.scratch_home, "attachment-observed.json"), "utf8"));
+  const rendered = fs.readFileSync(path.join(output, "prompt.txt"));
   assert.equal(observed.attached, true, "complete rendered prompt must travel through --attach");
   assert.equal(observed.argv_contains_sentinel, false, "material appears in argv");
   assert.equal(observed.env_contains_sentinel, false, "material appears in child env");
   assert.equal(observed.attachment_bytes, rendered.length);
   assert.equal(observed.attachment_sha256, mac08Hash(rendered));
-  assert.deepEqual(fs.readFileSync(path.join(output, "work/attached-material.txt")), rendered);
+  assert.deepEqual(fs.readFileSync(path.join(metadata.scratch_home, "work/attached-material.txt")), rendered);
   assert.equal(metadata.material_bytes, original.length);
   assert.equal(metadata.material_sha256, mac08Hash(original));
   assert.equal(metadata.rendered_prompt_bytes, rendered.length);
@@ -423,7 +428,7 @@ for (const [scenario, status] of [
     const data = checkRaw(outcome);
     assert.ok(data.length > 0);
     if (status === "ok") {
-      assert.ok(data.equals(fs.readFileSync(path.join(outcome.output, "expected.bin"))));
+      assert.ok(data.equals(fs.readFileSync(path.join(scratchHome(outcome.output), "expected.bin"))));
       const { bytes, compressed_bytes } = outcome.receipt.raw_stdout;
       t.diagnostic(`synthetic NDJSON shard: ${bytes} bytes -> ${compressed_bytes} bytes`);
       assert.ok(bytes >= 11e6 && bytes <= 14e6);
@@ -482,7 +487,7 @@ test("timeout also kills a descendant ignoring SIGTERM", { skip: process.platfor
   assert.equal(receipt.status, "timeout");
   assert.equal(receipt.complete, false);
   assert.equal(receipt.cleanup_confirmed, true);
-  const pid = Number(fs.readFileSync(path.join(output, "child.pid"), "utf8"));
+  const pid = Number(fs.readFileSync(path.join(scratchHome(output), "child.pid"), "utf8"));
   assert.ok(Number.isSafeInteger(pid) && pid > 0, "grandchild readiness published a valid pid");
   assert.equal(fs.readFileSync(path.join(output, "tree-deadline-fired"), "utf8"), "400");
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
@@ -743,7 +748,7 @@ test("a pinned request runs with the named model while the host default stays an
   assert.deepEqual(receipt.model_override, override);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(output, "launch.json"), "utf8")).model_override, override);
   assert.deepEqual(receipt.native_request_budget.model_override, { applied: true, wire_model_verified: true, wire_thinking: null, wire_effort: null });
-  assert.deepEqual(JSON.parse(JSON.parse(fs.readFileSync(path.join(output, "attachment-observed.json"), "utf8")).pin),
+  assert.deepEqual(JSON.parse(JSON.parse(fs.readFileSync(path.join(scratchHome(output), "attachment-observed.json"), "utf8")).pin),
     { providerId: "bigmodel-api", modelId: "GLM-5.4", reasoningLevel: "max" });
 });
 
@@ -768,7 +773,7 @@ test("an inherited pin is dropped unless this call names a model", () => {
   const stale = JSON.stringify({ providerId: "bigmodel-api", modelId: "GLM-5.4", reasoningLevel: "max" });
   const { result, receipt, output } = run("ok", { env: { ZCODE_WRAPPER_MODEL_OVERRIDE: stale } });
   assert.equal(result.status, 0);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(output, "attachment-observed.json"), "utf8")).pin, null);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(scratchHome(output), "attachment-observed.json"), "utf8")).pin, null);
   assert.equal(receipt.model_override, undefined);
   assert.equal(receipt.native_request_budget.model_override, undefined);
   assert.equal(JSON.parse(fs.readFileSync(path.join(output, "launch.json"), "utf8")).model_override, undefined);

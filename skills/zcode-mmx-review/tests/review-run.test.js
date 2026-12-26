@@ -94,7 +94,7 @@ function copyArchive(source, name, { skip = [], edits = {} } = {}) {
 const verifyCli = dir => runCli(["verify", "--run", dir]);
 const reportOf = result => JSON.parse(result.stdout);
 
-test("ENTRY_COMPAT pins exactly three immutable archive baselines", () => {
+test("ENTRY_COMPAT pins exactly four immutable archive baselines", () => {
   const shared = {
     "review.js": "39f8297d5b1f7d37093d1ba1d2947f5940cbd66c4839042f9557ba157c7569c7",
     "review-v1.schema.json": "f269a080098ecb4ab34ed8fd5aa4e76206ba662a6358be7fbd5451e9392bc546",
@@ -102,6 +102,14 @@ test("ENTRY_COMPAT pins exactly three immutable archive baselines", () => {
     planning: { attachment_budget_bytes: 24576, max_shard_bytes: 24576 },
   };
   assert.deepEqual(runner.ENTRY_COMPAT, {
+    "0.6.0": {
+      ...shared,
+      "review-run.js": "b33c3854ee0fd0034750702ce2e3e58d3deeb37d823c38d0cf459ccbe2a258ca",
+      sharding: "79b9cea8af59eafde98dd2b47ca1b386ef67c41fa01003e864d75a3e92dd4143",
+      coverage: "dcde4174d4f28309949238c87e0eb84ff08ec504a2c7122c7f0385c6255ddc71",
+      planning: { attachment_budget_bytes: 65536, max_shard_bytes: 65536 },
+      forbiddenRecord: null,
+    },
     "0.5.1": {
       ...shared,
       "review-run.js": "01ebbcbe84c0964e79820d26619cbddefa2b01acbd03679c3ab771072f3c7f17",
@@ -130,7 +138,7 @@ test("ENTRY_COMPAT pins exactly three immutable archive baselines", () => {
   }
 });
 
-test("archive baselines share the live judge and schema but have distinct entry, sharding and coverage hashes", () => {
+test("archive baselines share the live judge and schema, and only 0.6.0 shares sharding and coverage", () => {
   const files = {
     ...runner.ADJUDICATION_FILES,
     sharding: require.resolve("../scripts/sharded-review.js"),
@@ -139,7 +147,8 @@ test("archive baselines share the live judge and schema but have distinct entry,
   for (const [name, file] of Object.entries(files)) {
     const current = sha256(fs.readFileSync(file));
     for (const [version, row] of Object.entries(runner.ENTRY_COMPAT)) {
-      const compare = ["review-run.js", "sharding", "coverage"].includes(name) ? assert.notEqual : assert.equal;
+      const differs = name === "review-run.js" || (version !== "0.6.0" && ["sharding", "coverage"].includes(name));
+      const compare = differs ? assert.notEqual : assert.equal;
       compare(row[name], current, version + " " + name);
     }
   }

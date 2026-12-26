@@ -49,7 +49,9 @@ const child = spawn(process.execPath, [
 
 Review/Challenge 增加 `--mode review` 或 `--mode challenge`，并传 `--evidence-ids-file`。先明确材料 ID，wrapper 不会给未覆盖材料虚构引用。`ids.json` 必须是非空、无重复的**字符串**数组（如 `["E1","E2"]`）；对象数组会被 `validateIds` 拒绝为 `input_error`。正文置于 JSON 数据边界，避免 `/logout` 等开头被 CLI 当作本地命令。
 
-**MAC-08 附件传输**：从 v1.5.2 起，wrapper 不区分大小阈值；chat/review/challenge 一律以固定短 `--prompt` + `--attach <私有文件>` 发送完整渲染后的 `buildPrompt`（含原文、审核规则、schema 和 evidence IDs），材料存于 `work/attached-material.txt`（父目录 0700、文件 0600）。`launch.json` 分别保存原材料字节数及 SHA256、完整渲染 prompt 字节数及 SHA256，不保存正文；附件写盘后逐字节复核，失败绝不回退为 argv 正文。官方 `v3.17.1` CLI 源码只证明附件路径经 `app.submitPrompt` 转交；本机打包的 `zcode-runtime 0.17.1` 是否完整解码、截断/分片和实际进入模型输入仍是独立验收项。假 CLI 读取完整文件的离线通过 **不是** 真实模型消费证明，未通过 Mac 真实授权验收前只用非敏感材料。
+**MAC-08 附件传输**：从 v1.5.2 起，wrapper 不区分大小阈值；chat/review/challenge 一律以固定短 `--prompt` + `--attach <私有文件>` 发送完整渲染后的 `buildPrompt`（含原文、审核规则、schema 和 evidence IDs），材料存于 `<scratch_home>/work/attached-material.txt`（父目录 0700、文件 0600）。`launch.json` 分别保存原材料字节数及 SHA256、完整渲染 prompt 字节数及 SHA256，不保存正文；附件写盘后逐字节复核，失败绝不回退为 argv 正文。官方 `v3.17.1` CLI 源码只证明附件路径经 `app.submitPrompt` 转交；本机打包的 `zcode-runtime 0.17.1` 是否完整解码、截断/分片和实际进入模型输入仍是独立验收项。假 CLI 读取完整文件的离线通过 **不是** 真实模型消费证明，未通过 Mac 真实授权验收前只用非敏感材料。
+
+**项目内容隔离（1.9.1）**：2026-12-26 用真实 `zcode-runtime 0.17.1` 加本机回环服务器核对过请求正文。证据目录在 git 仓库内时，1.9.0 的请求带有项目 `AGENTS.md` 全文、分支、未跟踪文件名、最近提交标题和证据目录路径。1.9.1 的请求不含这些内容，临时目录位于仓库内时也不含。工作目录的路径始终会写进请求，临时目录位于仓库内时会露出该仓库的路径。项目级 `.zcode` 配置里的 Hook、技能和工具在两个版本里都不生效。CLI 没有关闭这两类注入的开关，并会剥掉 `GIT_CEILING_DIRECTORIES`。
 
 stdout 恰好一个 JSON 对象，包含 `status`、`cli_invoked`、`exit_code`、`signal`、`complete`、`model`、`stop_reason`、`truncated`、`usage`、`review_gate` 和存在时的 `artifacts_dir`。成功时还包含 `text`、`provider`、`model_identity_source`、session/turn/trace 标识；Review 有 `review`。解析参数后记录生效的 `timeout_seconds`。
 
@@ -59,7 +61,7 @@ NDJSON 逐行解析并检查唯一末尾 result、匹配的会话/回合和成�
 
 主回合 `session.updated` 中的 `model_request_started` 提供 `modelCall.reasoning.requestedLevel` 与 `effectiveLevel`，分别写入回执的 `requested_reasoning_level`、`effective_reasoning_level`。缺失记 `null`，原生的 `unknown` 原样保留。
 
-CLI 的 stdout 和 stderr 按原始字节合计，写入前检查 64 MiB 上限。超限时整块跳过，停止记录两路输出并报告 `output_limit`。POSIX 使用独立进程组，先 SIGTERM，再 SIGKILL。`cleanup_confirmed` 不为 true 时如实保留清理缺口。证据目录保留 `work/`、`prompt.txt`、`stdout.ndjson.gz`、`stderr.log` 和回执。独立 HOME 位于 `os.tmpdir()/zcode-home-*`（0700），路径见 `launch.json` 的 `scratch_home`。除上述链接外，暂存内容留给 WorkSSD 生命周期回收。失败不自动重试。
+CLI 的 stdout 和 stderr 按原始字节合计，写入前检查 64 MiB 上限。超限时整块跳过，停止记录两路输出并报告 `output_limit`。POSIX 使用独立进程组，先 SIGTERM，再 SIGKILL。`cleanup_confirmed` 不为 true 时如实保留清理缺口。证据目录保留 `prompt.txt`、`stdout.ndjson.gz`、`stderr.log` 和回执。独立 HOME 位于 `os.tmpdir()/zcode-home-*`（0700），路径见 `launch.json` 的 `scratch_home`。除上述链接外，暂存内容留给 WorkSSD 生命周期回收。失败不自动重试。
 
 用 `gzip -dc stdout.ndjson.gz` 查看原始事件。每 1 MiB 或 5 秒刷出一次，包装器被强杀时可取回到最后一次刷出的内容，宽松解压仅供诊断。`raw_stdout` 记录文件名 `file`、原始字节数 `bytes`、原文摘要 `sha256` 和压缩字节数 `compressed_bytes`。只有写入无误、严格解压后长度和摘要均吻合，`raw_stdout.complete` 才为 `true`。
 
