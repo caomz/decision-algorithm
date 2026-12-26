@@ -28,19 +28,20 @@ function copySkills(omit) {
   return { root, entry: path.join(root, "zcode-mmx-review/scripts/review-run.js") };
 }
 
-test("default and video argv ignore standalone MMX timeouts", () => {
+test("omitted, default and video profiles share the same argv regardless of standalone MMX timeouts", () => {
   const { root, entry } = copySkills();
   const profile = path.join(root, "mmx/profiles/local.json");
   fs.writeFileSync(profile, JSON.stringify({ ...read(profile), request_timeout_seconds: 13, wrapper_timeout_seconds: 17 }));
   const { argsFrom, assembleInputs, LIMITS } = require(entry);
-  assert.equal(LIMITS.defaultTimeout, 500);
+  assert.equal(LIMITS.defaultTimeout, 900);
   assert.equal(LIMITS.timeoutMax, 3570);
-  for (const [profile, request, wrapper] of [["default", "500", "530"], ["video", "900", "930"]]) {
+  for (const extra of [[], ["--profile", "default"], ["--profile", "video"]]) {
     const args = argsFrom(["run", "--backend", "real", "--packet", path.join(root, "input"), "--out", path.join(root, "run"),
-      "--material-kind", "video", "--profile", profile]);
+      "--material-kind", "video", ...extra]);
+    assert.equal(args.timeoutReason, undefined);
     const { zcode, mmx } = assembleInputs({ timeoutSeconds: args.timeout, maxTokens: args.maxTokens });
-    for (const [argv, key, seconds] of [[zcode.argv, "--timeout-seconds", request], [mmx.argv, "--timeout", request],
-      [mmx.argv, "--wrap-timeout", wrapper]]) assert.equal(argv[argv.indexOf(key) + 1], seconds);
+    for (const [argv, key, seconds] of [[zcode.argv, "--timeout-seconds", "900"], [mmx.argv, "--timeout", "900"],
+      [mmx.argv, "--wrap-timeout", "930"]]) assert.equal(argv[argv.indexOf(key) + 1], seconds);
   }
   assert.equal(parentMarginSeconds("1", 80), 180);
   assert.equal(parentMarginSeconds("0", 80), 95);
@@ -59,7 +60,7 @@ for (const mode of ["--offline", "--runtime"]) {
     assert.equal(warning.name, "parent_deadline");
     assert.equal(warning.kill_grace_seconds, 12);
     assert.deepEqual(warning.profiles, {
-      default: { request_seconds: 500, mmx_wrapper_seconds: 530, parent_seconds: 595 },
+      default: { request_seconds: 900, mmx_wrapper_seconds: 930, parent_seconds: 995 },
       video: { request_seconds: 900, mmx_wrapper_seconds: 930, parent_seconds: 995 },
     });
     assert.match(warning.note, /parent_seconds.*kill grace.*background.*status --run/);
@@ -69,7 +70,9 @@ for (const mode of ["--offline", "--runtime"]) {
       ["WARN parent_deadline " + JSON.stringify(warning)]);
     const slot = invoke(["doctor", mode, "--json"], runner, { PATH: "", MMX_GLOBAL_SLOT: "1" });
     assert.equal(slot.status, result.status);
-    assert.equal(JSON.parse(slot.stdout).warnings[0].profiles.default.parent_seconds, 680);
+    const profiles = JSON.parse(slot.stdout).warnings[0].profiles;
+    assert.equal(profiles.default.parent_seconds, 1080);
+    assert.equal(profiles.video.parent_seconds, 1080);
   });
 }
 

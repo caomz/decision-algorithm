@@ -15,7 +15,7 @@
 
 | 送审材料 | 参数 |
 | --- | --- |
-| 视频脚本、分镜、成片说明和视频制作计划 | `--material-kind video --profile video` |
+| 视频脚本、分镜、成片说明和视频制作计划 | `--material-kind video` |
 | 代码、配置或规则变更 | `--material-kind change --require-evidence change` |
 | 正式计划 | `--material-kind plan` |
 | 文章和文案 | `--material-kind content` |
@@ -37,14 +37,14 @@ node scripts/review-run.js status --run "$NEW_RUN_DIR"
 node scripts/review-run.js verify --run "$NEW_RUN_DIR"
 
 # 长分镜先计算预算，再显式授权足够的片数。默认单片。
-node scripts/review-run.js run --backend real --material-kind video --profile video --packet "$PACKET" --out "$NEW_RUN_DIR" --max-shards 2 &
+node scripts/review-run.js run --backend real --material-kind video --packet "$PACKET" --out "$NEW_RUN_DIR" --max-shards 2 &
 
 # 本地 fixture 复核
 node scripts/review-run.js run \
   --backend fixture --scenario both-pass \
   --packet examples/packet.json \
   --out <全新目录> \
-  [--profile default|video] [--timeout-seconds 500] [--max-tokens 524288]
+  [--timeout-seconds 900] [--max-tokens 524288]
 
 # 确需依次启动两侧时，仍由同一入口保存实交证据并判定
 node scripts/review-run.js run --backend real --material-kind change --require-evidence change --packet "$PACKET" --out "$NEW_RUN_DIR" --separate-reason '需要错开两侧调度' &
@@ -67,7 +67,7 @@ node scripts/review-run.js verify --run <运行目录>
 
 真实派发前，入口先获取发布读锁。发布进行中返回 `release_in_progress`。启动期间恰好有一次发布或回滚完成时返回 `release_changed`，换新的 `--out` 重跑同一命令即可。随后执行 `doctor --runtime` 的全部检查，包括本地文件、清单、schema、审核用的 provider 和运行环境。随后再次核对实际环境中的 provider、原生预算和指纹，运行一次 ZCode 原生 `--version`，限时 45 秒。ZCode 包装器在请求前独立核验版本。诊断失败时顶层 `reason` 取首个失败检查的原因。`doctor --offline` 不读取 provider 配置。两种诊断均不调用供应方原生 CLI，均列出 `profiles` 和 `parent_deadline` 警告，警告不改变退出码。`validate-mmx` 只读本地文件并给出单方判定，不能证明原始输入或两方独立性。
 
-真实轮次固定使用 `GLM-5.4 / max` 和 `MiniMax-M4`，与你在 ZCode 里日常选的默认模型无关。入口给 ZCode 包装器传 `--provider`、`--model` 和 `--reasoning-level`，由它在内存中替换这一次请求的默认选择，用户的配置文件不改、不复制。provider 默认为 `bigmodel-api`，可用环境变量 `ZCODE_REVIEW_PROVIDER_ID` 换成另一个 provider ID（小写字母、数字和连字符，内置账号 provider 带 `account:` 前缀）。
+真实轮次固定使用 `GLM-5.4 / max` 和 `MiniMax-M4`，与你在 ZCode 里日常选的默认模型无关。独立调用 ZCode 做交叉复核时也固定使用 `GLM-5.4 / max`，参数见 [zcode skill](../zcode/SKILL.md)。入口给 ZCode 包装器传 `--provider`、`--model` 和 `--reasoning-level`，由它在内存中替换这一次请求的默认选择，用户的配置文件不改、不复制。provider 默认为 `bigmodel-api`，可用环境变量 `ZCODE_REVIEW_PROVIDER_ID` 换成另一个 provider ID（小写字母、数字和连字符，内置账号 provider 带 `account:` 前缀）。
 
 预检与 ZCode 包装器共用路径解析。优先取 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`（`source=env`），否则取 `ZCODE_DATA_BASE_DIR` 或用户主目录下的 `.zcode/v2/provider_config.json`（`source=default`）。相对路径在切换工作目录前解析。入口最多读取 1 MiB，严格解析 UTF-8 JSON，只看 provider 规则、模型规则和默认选择，不取凭据字段。`effective` 是本轮实际使用的选择，`host_default` 是宿主默认选择，仅供参考：白名单外的值写成 `unlisted`，没有的字段记为 `null`。两者不同时 `override_active` 为 `true`。
 
@@ -106,20 +106,15 @@ Mac 的材料审查会显示“用户目标未验收”。需要验证交付文�
 
 取消的轮次返回 `NOT_EVALUATED`。其余轮次中，任一有效 `FAIL` 优先；两票均有效、模型族已知且不同、两方均给出 `PASS` 时返回 `PASS`，其他情形返回 `NOT_EVALUATED`。`round_status=COMPLETED` 表示双侧已完成有效复核。退出码分别为 `PASS=0`、`FAIL=1`、`NOT_EVALUATED=2`。结果包含实际选用的 `backend`。
 
-`run --profile default|video` 选择每侧的请求时限。省略时按 `default` 执行。显式 `--timeout-seconds`（1..3570）优先，MMX 包装器另留 30 秒。分片子轮继承生效秒数和说明。材料长、单侧常超过 500 秒时（例如逐镜核对的长分镜）选 `video`：2026 年 12 月实测 GLM-5.4 max 档 p50 约 452 秒，p90 触及 500 秒上限。该参数只调整时限与说明。
+统一入口默认给两侧各 900 秒，MMX 包装器另留 30 秒。显式指定的 `--timeout-seconds`（1..3570）优先，真实请求短于 900 秒须用 `--timeout-reason` 写明理由。分片子轮继承父级的时限和理由。为兼容旧调用，入口仍接受 `--profile default|video`，两者时限相同，`operation.timeout_reason` 只记录调用方显式提供的理由。
 
-单包超过 24 KiB 时加 `--profile video`。2026-12-26 的真实探针发送了 60,677 B 的单包，ZCode 用时 722 秒，超过默认的 500 秒，MMX 用时 322 秒。
-
-| profile | 两侧各自请求时限 | MMX 包装时限 | `operation.timeout_reason` |
-| --- | ---: | ---: | --- |
-| `default` | 500 秒 | 530 秒 | 真实请求短于 500 秒须指定 `--timeout-reason` |
-| `video` | 900 秒 | 930 秒 | 时限取自本档时自动记录以 `profile=video` 开头的说明，显式原因优先；显式 `--timeout-seconds` 不自动记录，短于 500 秒仍须 `--timeout-reason` |
+依据：2026 年 12 月 GLM-5.4 的请求里，时限 500–899 秒的 39 次有 13 次超时，不低于 900 秒的 16 次全部完成。其中用时最长的是 12 月 26 日的 64 KiB 探针：60,677 B 的单包，ZCode 用 722 秒，MMX 用 322 秒。
 
 独立 ZCode wrapper 默认 1200 秒，独立 MMX 使用 500/530 秒。真实入口的 `--max-tokens` 是两侧分别适用的授权上限。MMX 还受本机 profile 和所请求模型的输出上限约束。归档的 `request.json` 记录共同授权上限及各侧实际 wrapper 参数。fixture 父进程等待每个假 wrapper 最多 30 秒。
 
 ### 记录与 verify
 
-默认和视频请求时限由统一入口固定，独立 MMX profile 仍控制其输出上限。通常每侧父进程截止时间分别约 595 秒和 995 秒，`MMX_GLOBAL_SLOT=1` 时改为请求时限加 180 秒。截止后还可能等待 12 秒强制终止。分片和分开调度会分别计时。
+统一入口默认两侧请求各 900 秒，MMX 包装时限为 930 秒，独立 MMX profile 仍控制其输出上限。每侧父进程默认在 995 秒时截止。`MMX_GLOBAL_SLOT=1` 时，截止时间为请求时限加 180 秒，默认 1080 秒。截止后还可能等待 12 秒强制终止。分片和分开调度会分别计时。
 
 等待时用 `status --run DIR` 查看原轮。目录尚未创建时退出 2，稍后重查。已有目录的下列状态均退出 0，不代表审核通过。
 
@@ -202,7 +197,7 @@ DIFFSTAT 的补丁解析规则：同一文件段内文本 hunk 与二进制标�
 - **持续授权**：2026-11-15 用户明确授权「进行交叉验证时，无论什么情况都默认授权」。供应方调用、材料外发、额度使用、追加复核与合理重试均视为持续获准，**不再逐轮询问**。本文优先于 skill 中较早的逐次授权要求。
 - **默认组合**：ZCode / MMX。两方首轮用相同材料和稳定证据 ID，彼此不接收对方结论。
 - 双审按上方统一入口示例后台运行一次，分片用 `--max-shards` 指定授权上限。
-- 独立 ZCode 默认 1200 秒，监督器留 80 秒清理余量。统一入口默认两侧请求 500 秒，MMX 包装 530 秒。
+- 独立 ZCode 默认 1200 秒，监督器留 80 秒清理余量。统一入口默认两侧请求各 900 秒，MMX 包装 930 秒。
 - **结果判定**：`COMPLETED` 只表示两方有效完整返回、材料覆盖相同、模型身份可核验且相互独立（当前 GLM 与 MiniMax）。传输/超时/结构校验失败、截断、模型未知或同族时为 `NOT_EVALUATED`。
 - **独立性**：以原生传输元数据为准（`receipt.provider` / `receipt.model` / `model_identity_source`），**不采信审核正文里的自称**。不同 CLI 名字不等于模型独立。
 - **默认一轮**：有新修改、证据缺口或可修复失败时自行判断补验次数，不再设「超过次数须重新授权」。

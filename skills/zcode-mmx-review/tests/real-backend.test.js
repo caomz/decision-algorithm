@@ -202,18 +202,17 @@ function retryPriorWith({ side: target, execution: executionPatch, receipt: rece
 describe("real backend through checkout wrappers and local fake native CLIs", {
   skip: process.platform === "win32" && "POSIX executable fixtures; native Windows launchers have a separate contract",
 }, () => {
-  test("default, video and explicit overrides preserve the effective timeout and reason", () => {
+  test("video uses the default timeout unless overridden and records only explicit reasons", () => {
     const { argsFrom } = require(runner);
     const options = ["run", "--backend", "real", "--material-kind", "plan", "--packet", "fixture", "--out", "unused"];
     assert.deepEqual(argsFrom(options), argsFrom([...options, "--profile", "default"]));
-    assert.equal(argsFrom(options).timeout, 500);
+    assert.equal(argsFrom(options).timeout, 900);
     assert.throws(() => argsFrom([...options, "--profile", "unknown"]), /--profile/);
-    assert.throws(() => argsFrom([...options, "--timeout-seconds", "100"]), /--timeout-reason/);
-    // The video profile's automatic reason must not satisfy the shortening rule for an explicit limit.
-    assert.throws(() => argsFrom([...options, "--profile", "video", "--timeout-seconds", "300"]), /--timeout-reason/);
+    assert.throws(() => argsFrom([...options, "--timeout-seconds", "899"]), /--timeout-reason/);
+    assert.throws(() => argsFrom([...options, "--profile", "video", "--timeout-seconds", "899"]), /--timeout-reason/);
     for (const [extra, limit, reason] of [
-      [[], 900, /^profile=video/],
-      [["--timeout-seconds", "800"], 800, undefined],
+      [[], 900, undefined],
+      [["--timeout-seconds", "901"], 901, undefined],
       [["--timeout-seconds", "20", "--timeout-reason", "my override"], 20, /^my override$/],
     ]) {
       const run = setup({});
@@ -732,7 +731,7 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     assert.equal(checked.status, 0, checked.stdout + checked.stderr);
     const report = JSON.parse(checked.stdout);
     assert.equal(report.status, "ok");
-    assert.deepEqual(report.profiles, { default: 500, video: 900 });
+    assert.deepEqual(report.profiles, { default: 900, video: 900 });
     assert.deepEqual(report.checks.find(c => c.name === "zcode:default_model"), {
       name: "zcode:default_model", ok: true, mode: "pinned_override", effective,
       host_default: { source: "env", ...effective }, override_active: false,
@@ -740,7 +739,7 @@ describe("real backend through checkout wrappers and local fake native CLIs", {
     assert.ok(!(checked.stdout + checked.stderr).includes(box.provider.secret));
     assert.equal(report.mode, "runtime_preflight");
     assert.deepEqual(report.timeouts.standalone, { zcode: 1200, mmx_request: 500, mmx_wrapper: 530 });
-    assert.deepEqual(report.timeouts.unified, { zcode: 500, mmx_request: 500, mmx_wrapper: 530, parent_seconds: 595 });
+    assert.deepEqual(report.timeouts.unified, { zcode: 900, mmx_request: 900, mmx_wrapper: 930, parent_seconds: 995 });
     for (const side of ["zcode", "mmx"]) {
       const check = report.checks.find(candidate => candidate.name === "runtime:" + side);
       assert.equal(check.ok, true);

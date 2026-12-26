@@ -35,15 +35,15 @@
 
    | 送审材料 | 参数 |
    | --- | --- |
-   | 视频脚本、分镜、成片说明与视频制作计划 | `--material-kind video --profile video` |
+   | 视频脚本、分镜、成片说明与视频制作计划 | `--material-kind video` |
    | 代码、配置或规则的实质改动 | `--material-kind change --require-evidence change` |
    | 正式计划 | `--material-kind plan` |
    | 文章与文案成稿 | `--material-kind content` |
    | 其他材料 | `--material-kind other` |
 
-   `PACKET` 是本轮脱敏审核包，`NEW_RUN_DIR` 是尚不存在、父目录已存在的私有运行目录。保存实际退出码、归档及本地处置。预检失败时 `run` 退出 2，运行目录只留 `preflight.json`（含 `reason`、`material_kind` 与零请求记录），据此记录阻断。`release_in_progress` 表示正在发布新版本，等发布结束再换新目录派发；`release_changed` 表示启动时恰好换了版本，换新目录重跑即可。缺少或写错 `--material-kind` 等参数错误同样退出 2，但不建目录。`--retry-from` 省略分类时继承原轮，显式指定须与原轮一致。`run --backend real` 与 `status --run` 须在沙箱外运行：沙箱内起不了 `/bin/ps`，run 记不下自身启动时刻，status 会返回 `liveness_unknown`，不代表终止。遇到 `liveness_unknown` 或 `terminal_unconfirmed`，先确认查询在沙箱外，再查后台任务是否已退出并定位原轮，不据此重发。超出每片完整渲染 24 KiB 时按实际需要显式给 `--max-shards N`，分片子轮沿用同一分类。缺片或截断标为未评估，跨片目标按全文范围另验。确无执行证据的纯材料审阅，在档案标明所审阶段与结论边界。
-2. **时限与例外**：Mac 统一入口默认两侧请求 500 秒，MMX 包装 530 秒；`--profile video` 时两侧请求 900 秒，MMX 包装 930 秒。运行预检与当轮回执记录实际生效值。单方指定、项目明确规定其他审核角色或视觉/试听证据时，按本轮指令与项目契约执行并记录原因、所审对象和实际覆盖。确需分开调度的双文本审查须写明项目依据，保留两侧实际输入绑定与进程回执，缺失的证明标为未评估。统一入口失败后先定位原轮，避免转单侧入口重复产生请求。
-   - 统一入口固定 ZCode 侧为 `GLM-5.4 / max`，与 ZCode 里日常选的默认模型无关，不必为审核切换。本机 MMX profile 选择 `MiniMax-M4`，输出上限为 `262144` tokens。统一入口按本机 profile 约束 MMX 预算。独立调用沿用 profile 或指定更小预算。用原生回执的 `model` 和 `native_request_budget.wire_max_output_tokens` 核对实际模型和请求预算。
+   `PACKET` 是本轮脱敏审核包，`NEW_RUN_DIR` 是尚不存在、父目录已存在的私有运行目录。保存实际退出码、归档及本地处置。预检失败时 `run` 退出 2，运行目录只留 `preflight.json`（含 `reason`、`material_kind` 与零请求记录），据此记录阻断。`release_in_progress` 表示正在发布新版本，等发布结束再换新目录派发；`release_changed` 表示启动时恰好换了版本，换新目录重跑即可。缺少或写错 `--material-kind` 等参数错误同样退出 2，但不建目录。`--retry-from` 省略分类时继承原轮，显式指定须与原轮一致。`run --backend real` 与 `status --run` 须在沙箱外运行：沙箱内起不了 `/bin/ps`，run 记不下自身启动时刻，status 会返回 `liveness_unknown`，不代表终止。遇到 `liveness_unknown` 或 `terminal_unconfirmed`，先确认查询在沙箱外，再查后台任务是否已退出并定位原轮，不据此重发。超出每片完整渲染 64 KiB 时按实际需要显式给 `--max-shards N`，分片子轮沿用同一分类。缺片或截断标为未评估，跨片目标按全文范围另验。确无执行证据的纯材料审阅，在档案标明所审阶段与结论边界。
+2. **时限与例外**：Mac 统一入口默认两侧请求 900 秒，MMX 包装 930 秒。旧写法 `--profile video` 仍可用，时限与默认相同。运行预检与当轮回执记录实际生效值。单方指定、项目明确规定其他审核角色或视觉/试听证据时，按本轮指令与项目契约执行并记录原因、所审对象和实际覆盖。确需分开调度的双文本审查须写明项目依据，保留两侧实际输入绑定与进程回执，缺失的证明标为未评估。统一入口失败后先定位原轮，避免转单侧入口重复产生请求。
+   - 统一入口固定 ZCode 侧为 `GLM-5.4 / max`，与 ZCode 里日常选的默认模型无关，不必为审核切换。独立调用 ZCode 做交叉复核时同样固定，参数见[供应方规则](provider-agent-review.md)。本机 MMX profile 选择 `MiniMax-M4`，输出上限为 `262144` tokens。统一入口按本机 profile 约束 MMX 预算。独立调用沿用 profile 或指定更小预算。用原生回执的 `model` 和 `native_request_budget.wire_max_output_tokens` 核对实际模型和请求预算。
 3. **跟踪与止损**：持续查询原 job/会话（观察超时不等于进程终止，禁盲目重发）。确认终止后如需修正参数或补证据可合理重试并保留全部回执；遇到认证、额度或权限阻断先诊断，未改善即停止耗费并如实报告阻断原因（不伪报为“等待复核授权”）。
    - MMX 截断时标记 `NOT_EVALUATED`，保留原始结束原因和当轮实际输出预算。需要补审时按验收项缩小材料或分片。
    - ZCode 超时、断线与取消保留旧请求，回执未知时停止追加。终态限流按 `provider_failure` 和供应方重试要求处理，批量追加需显式设置 `--allow-paid-retry`。`review_schema_mismatch` 先检查 `review_error` 后再修订材料或提示。

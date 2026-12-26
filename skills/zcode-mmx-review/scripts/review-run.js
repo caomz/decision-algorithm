@@ -37,7 +37,7 @@ function releaseMark() {
   catch (error) { return error.code === "ENOENT" ? "" : null; }
 }
 
-const ENTRY_VERSION = "0.5.1";
+const ENTRY_VERSION = "0.6.0";
 // Pinned archive inputs for local verification only. A compatible replay never authorizes a retry.
 const ENTRY_COMPAT = Object.freeze({
   "0.5.1": Object.freeze({
@@ -84,7 +84,7 @@ function matchesRealModelPolicy(policy) {
       .every(([side, model]) => Object.hasOwn(policy, side) && policy[side] === model);
 }
 const SKILLS = path.resolve(__dirname, "../.."); // <repo>/skills
-const DEFAULT_TIMEOUT_SECONDS = 500;
+const DEFAULT_TIMEOUT_SECONDS = 900;
 const MMX_WRAPPER_MARGIN_SECONDS = 30;
 const REAL_KILL_GRACE_SECONDS = 12;
 const MATERIAL_KINDS = Object.freeze(["video", "change", "plan", "content", "other"]);
@@ -103,8 +103,7 @@ const LIMITS = Object.freeze({
 const PLANNING = Object.freeze({
   attachment_budget_bytes: LIMITS.realAttachmentMaxBytes, max_shard_bytes: LIMITS.realAttachmentMaxBytes,
 });
-const TIMEOUT_PROFILES = Object.freeze({ default: DEFAULT_TIMEOUT_SECONDS, video: 900 });
-const VIDEO_TIMEOUT_REASON = "profile=video: GLM-5.4 max video reviews observed p50 452s, p90 >= 500s (2026-12)";
+const TIMEOUT_PROFILES = Object.freeze({ default: DEFAULT_TIMEOUT_SECONDS, video: DEFAULT_TIMEOUT_SECONDS });
 const ZCODE_WRAPPER = path.join(__dirname, "../tests/fixtures/backends/zcode-fake-wrapper.cjs");
 const MMX_WRAPPER = path.join(__dirname, "../tests/fixtures/backends/mmx-fake-wrapper.cjs");
 const SCENARIOS_FILE = path.join(__dirname, "../tests/fixtures/backends/scenarios.json");
@@ -2064,8 +2063,6 @@ function argsFrom(argv) {
     args.profile ??= "default";
     if (!Object.hasOwn(TIMEOUT_PROFILES, args.profile)) fail("--profile must be default or video");
     args.timeout = seen.has("--timeout-seconds") ? Number(args.timeout) : TIMEOUT_PROFILES[args.profile];
-    // Describe only a limit the profile chose; an explicit (possibly shorter) limit keeps its own reason rule.
-    if (args.profile === "video" && !seen.has("--timeout-seconds")) args.timeoutReason ??= VIDEO_TIMEOUT_REASON;
     args.maxTokens = Number(args.maxTokens);
     args.maxShards = validateMaxShards(Number(args.maxShards));
     if (args.backend !== "real" && seen.has("--max-shards")) fail("--max-shards applies only to the real backend");

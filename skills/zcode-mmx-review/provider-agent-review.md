@@ -45,8 +45,8 @@
 
 ## MMX 与 ZCode 调用要点
 
-- Mac 统一入口的 `run` 自带与 `doctor --runtime` 相同的预检，`review-run.js doctor --runtime --json` 只作人工诊断。MMX 默认请求 500 秒，包装 530 秒。预检和当轮原始回执分别记录配置及实际时限。`mac_config` 表示使用本机保存的审计入口。`proxy_budgeted` 表示沿用现有代理和 TLS，并将本轮等待时限传给代理 dispatcher。判断失败原因时查看 `elapsed_ms`、`transport_diagnostic`、HTTP 状态和原生退出码。供应方或运营代理的实际限制以现场回执为准。
+- Mac 统一入口的 `run` 自带与 `doctor --runtime` 相同的预检，`review-run.js doctor --runtime --json` 只作人工诊断。两侧默认请求各 900 秒，MMX 包装 930 秒。预检和当轮原始回执分别记录配置及实际时限。`mac_config` 表示使用本机保存的审计入口。`proxy_budgeted` 表示沿用现有代理和 TLS，并将本轮等待时限传给代理 dispatcher。判断失败原因时查看 `elapsed_ms`、`transport_diagnostic`、HTTP 状态和原生退出码。供应方或运营代理的实际限制以现场回执为准。
 - 独立 AGY 可用 `agy_runner.py --check-install` 核对自身清单和共享守卫。旧 AGY/MMX 摘要组合由其 `doctor` 核对联合清单和当前 CLI 的运行时证明。
 
 - **独立 MMX（单方或具名项目例外）**。单片使用 `mmx-chat.js --prompt-file` 同步文本入口，多分片使用 `mmx-batch.js` 一次送整批。预算取 `profiles/local.json`，当前本机上限为 `262144`。评审通过 MMX wrapper 获取原生回执，核对实际模型、输出预算、时限、完整性、结束原因、结构化发现及进程退出记录。 [MMX Skill](</Volumes/WorkSSD/.claude/skills/mmx/SKILL.md>)
-- **独立 ZCode（单方或具名项目例外）**：按 [zcode skill](</Volumes/WorkSSD/.claude/skills/zcode/SKILL.md>)，单片优先用 `zcode-run.js start` 创建私有持久 job 并用 `status` 跟踪（短任务也可用 `zcode-chat.js --prompt-file`），多分片使用 `zcode-batch.js` 一次并行送整批；注意零工具模式下单分片材料控制在 ≤24 KiB 内。验收须同时核对退出码、零工具边界、运行模型元数据与 `review-v1` 结果。
+- **独立 ZCode（单方或具名项目例外）**：按 [zcode skill](</Volumes/WorkSSD/.claude/skills/zcode/SKILL.md>)，单片优先用 `zcode-run.js start` 创建私有持久 job 并用 `status` 跟踪（短任务也可用 `zcode-chat.js --prompt-file`），多分片使用 `zcode-batch.js` 一次并行送整批。三个入口做交叉复核时都固定传 `--provider bigmodel-api --model GLM-5.4 --reasoning-level max`，项目另有预设时按项目预设。零工具模式下单分片材料控制在 ≤64 KiB 内。验收须同时核对退出码、零工具边界、运行模型元数据与 `review-v1` 结果。

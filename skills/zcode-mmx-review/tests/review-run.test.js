@@ -383,7 +383,7 @@ describe("cli run smoke", () => {
     for (const side of ["zcode", "mmx"]) assert.equal(record.providers[side].failure, null);
     assert.equal(request.argv.mmx.includes("--mode"), false);
     assert.equal(request.argv.mmx.includes("--evidence-ids-file"), false);
-    assert.deepEqual(request.argv.mmx.slice(-6), ["--timeout", "500", "--wrap-timeout", "530", "--max-tokens", "524288"]);
+    assert.deepEqual(request.argv.mmx.slice(-6), ["--timeout", "900", "--wrap-timeout", "930", "--max-tokens", "524288"]);
   });
 
   test("fixture material_kind is optional, validated and recorded only in the request", () => {

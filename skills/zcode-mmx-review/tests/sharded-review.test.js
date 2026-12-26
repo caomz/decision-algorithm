@@ -265,36 +265,41 @@ test("goal acceptance scope is validated and bound to canonical input bytes", ()
 describe("shard orchestration with isolated native CLI fixtures", {
   skip: process.platform === "win32" && "native test launchers are POSIX executables",
 }, () => {
-  test("video dispatch records the same effective budget and private evidence in every child", () => {
-    const box = setup();
-    box.args.splice(box.args.indexOf("--timeout-seconds"), 4, "--profile", "video");
-    const review = result(box, 0);
-    count(box, ["S-0001", "S-0002"]);
-    const parent = json(path.join(box.out, "sharded-request.json"));
-    assert.equal(parent.entry_version, ENTRY_VERSION);
-    assert.deepEqual(parent.planning, PLANNING);
-    assert.equal(parent.material_kind, "video");
-    assert.equal(review.material_kind, undefined);
-    assert.equal(parent.operation.material_kind, undefined);
-    assert.equal(parent.timeout_seconds, 900);
-    assert.match(parent.operation.timeout_reason, /^profile=video/);
-    assert.equal(review.operation.timeout_reason, parent.operation.timeout_reason);
-    assert.ok(json(path.join(box.out, "record-manifest.json")).files["zcode-model-selection.json"]);
-    for (const shard of review.shards) {
-      const root = path.join(box.out, "parts", shard.id, "run");
-      const request = json(path.join(root, "request.json"));
-      assert.deepEqual(request.planning, parent.planning);
-      assert.equal(request.material_kind, parent.material_kind);
-      assert.equal(request.timeout_seconds, 900);
-      assert.equal(request.operation.timeout_reason, parent.operation.timeout_reason);
-      assert.equal(request.argv.mmx[request.argv.mmx.indexOf("--wrap-timeout") + 1], "930");
-      const files = json(path.join(root, "record-manifest.json")).files;
-      assert.ok(files["zcode-model-selection.json"] && files["zcode-artifacts/receipt.json"]);
-      assert.equal(json(path.join(root, "zcode-model-selection.json")).host_default.source, "default");
-      assert.equal(json(path.join(root, "zcode-stdout.json")).artifacts_dir, path.join(root, "zcode-artifacts"));
+  test("video shards inherit default or explicit timeouts and preserve caller reasons and private evidence", () => {
+    for (const [timeout, wrapper, reason] of [[900, "930", undefined], [20, "50", "Bounded local fixture"]]) {
+      const box = setup();
+      if (reason === undefined) box.args.splice(box.args.indexOf("--timeout-seconds"), 4);
+      box.args.push("--profile", "video");
+      const review = result(box, 0);
+      count(box, ["S-0001", "S-0002"]);
+      const parent = json(path.join(box.out, "sharded-request.json"));
+      assert.equal(parent.entry_version, ENTRY_VERSION);
+      assert.deepEqual(parent.planning, PLANNING);
+      assert.equal(parent.material_kind, "video");
+      assert.equal(review.material_kind, undefined);
+      assert.equal(parent.operation?.material_kind, undefined);
+      assert.equal(parent.timeout_seconds, timeout);
+      assert.equal(parent.operation?.timeout_reason, reason);
+      assert.equal(review.operation?.timeout_reason, reason);
+      assert.ok(json(path.join(box.out, "record-manifest.json")).files["zcode-model-selection.json"]);
+      for (const shard of review.shards) {
+        const root = path.join(box.out, "parts", shard.id, "run");
+        const request = json(path.join(root, "request.json"));
+        assert.deepEqual(request.planning, parent.planning);
+        assert.equal(request.material_kind, parent.material_kind);
+        for (const record of [request, json(path.join(root, "result.json"))]) {
+          assert.equal(record.timeout_seconds, parent.timeout_seconds);
+          assert.equal(record.operation?.timeout_reason, reason);
+        }
+        assert.equal(request.argv.mmx[request.argv.mmx.indexOf("--wrap-timeout") + 1], wrapper);
+        const files = json(path.join(root, "record-manifest.json")).files;
+        assert.ok(files["zcode-model-selection.json"] && files["zcode-artifacts/receipt.json"]);
+        assert.equal(json(path.join(root, "zcode-model-selection.json")).host_default.source, "default");
+        assert.equal(json(path.join(root, "zcode-stdout.json")).artifacts_dir, path.join(root, "zcode-artifacts"));
+      }
+      fs.appendFileSync(path.join(box.out, "parts/S-0002/run/zcode-artifacts/stderr.log"), "change");
+      assert.equal(verifyShardedReview(box.out).integrity, "corrupt");
     }
-    fs.appendFileSync(path.join(box.out, "parts/S-0002/run/zcode-artifacts/stderr.log"), "change");
-    assert.equal(verifyShardedReview(box.out).integrity, "corrupt");
   });
   test("sharded retries inherit the kind and resealed material_kind or planning changes mismatch", () => {
     const box = setup();

@@ -1,9 +1,9 @@
 {
   "format": 1,
-  "version": "1.8.0",
+  "version": "1.9.0",
   "files": {
     "README.md": "119b6efc2a581ae3e8af558291991d082e7b2e7486f8c7222147bec91781bb61",
-    "SKILL.md": "c9a2e600bfd60809fb65989e36df04d8261ab17179f6469e79f4fd6dfcf10ef5",
+    "SKILL.md": "8a970f44ef3c91831ccebd9a9cedae6eeb467baf1c986327331000d8802f8bd5",
     "agents/openai.yaml": "e9b77f7b33258700dfae902efc91a4058f7fc76f6d5f675641eb201fb9fd2052",
     "references/review-v1.schema.json": "f269a080098ecb4ab34ed8fd5aa4e76206ba662a6358be7fbd5451e9392bc546",
     "references/verification.md": "57f84b7cbb26816834ae5bf842b61725ac48e40b10278a9ec33e3e971b4a9aa8",
@@ -12,7 +12,7 @@
     "scripts/request-budget.js": "8233e94d96351f2c1c658a3365622be4c0ccccc459ec95bd091a898d70920d56",
     "scripts/review.js": "39f8297d5b1f7d37093d1ba1d2947f5940cbd66c4839042f9557ba157c7569c7",
     "scripts/zcode-batch.js": "c726f86e64094e07a8ed1c9c474bb2f7702afcff5aa8ae910b6989cb84e51a18",
-    "scripts/zcode-chat.js": "17200d1dabb1f35195c37924026bb3e478782b0b4a7126669f98c48df7e6c626",
+    "scripts/zcode-chat.js": "637f42408965bc65e0e2dbf2b3178f0e59bd9c11327f49411346513165fda8f4",
     "scripts/zcode-run.js": "674181f3877880c32bc311b5ffb012be2b2bc17b54b2aad90abc51f5e5da97d3",
     "tests/fixtures/fake-zcode.cjs": "dd9db1b4a786c78c73621fc4df32673195a8fc153bd3d8a1a71e05e1c4b00afc",
     "tests/fixtures/install-budget-test.cjs": "dbfbdb4a9886cd8a7195ccb38fc0228d4f0d595c2cccc774a4b16fb22a8a53a9",
