@@ -598,7 +598,11 @@ function runMcode(p) {
     delete childEnv.MCODE_BASE_URL;
     delete childEnv.MCODE_BIN;
 
+    // mcode 带全套工具运行，工作目录既不能是调用者的项目，也不能和明文 key 放在一起。
+    const work = path.join(tmpDir, 'work');
+    fs.mkdirSync(work, { mode: 0o700 });
     const child = spawn(entry.cmd, argv, {
+      cwd: work,
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,                      // 绝不经过 cmd 重新解析
       windowsHide: true,

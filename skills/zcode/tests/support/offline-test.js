@@ -63,6 +63,8 @@ function isolatedEnv(root) {
   }
   const env = {
     PATH: baseDirectories().join(path.delimiter), LANG: "C.UTF-8", CI: "true",
+    // mmx-chat.js locates the login keychain via os.userInfo(), bypassing HOME.
+    MMX_KEY_POOL: "0",
     HOME: dir("home"), USERPROFILE: dir("home"),
     XDG_CONFIG_HOME: dir("config"), XDG_CACHE_HOME: dir("cache"), XDG_DATA_HOME: dir("data"),
     APPDATA: dir("appdata"), LOCALAPPDATA: dir("localappdata"),

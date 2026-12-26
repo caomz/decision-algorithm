@@ -57,7 +57,8 @@ function runDelivery(material, name) {
   // version 探测经 env 单独计数；chat 记录由假 CLI 落在 work 目录（隔离环境里
   // 自定义环境变量不可见，cwd 是唯一可靠通道）。
   const versionLines = fs.existsSync(dumpPath) ? fs.readFileSync(dumpPath, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
-  const chatDump = path.join(outputDir, "work", "fake-cli-dump.jsonl");
+  const home = JSON.parse(fs.readFileSync(path.join(outputDir, "launch.json"), "utf8")).scratch_home;
+  const chatDump = path.join(home, "work", "fake-cli-dump.jsonl");
   const chatLines = fs.existsSync(chatDump) ? fs.readFileSync(chatDump, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
   return { receipt, versionLines, chatLines, outputDir, directory };
 }
@@ -91,7 +92,7 @@ function assertDelivery(record, P, artifactsDir = null, material = null) {
     assert.equal(meta.material_sha256, hash(Buffer.from(material, "utf8")));
     assert.equal(JSON.stringify(meta).includes(P), false);
     assert.deepEqual(fs.readFileSync(path.join(artifactsDir, "prompt.txt")), expected);
-    assert.deepEqual(fs.readFileSync(path.join(artifactsDir, "work/attached-material.txt")), expected);
+    assert.deepEqual(fs.readFileSync(path.join(meta.scratch_home, "work/attached-material.txt")), expected);
   }
 }
 

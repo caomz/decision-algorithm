@@ -506,7 +506,7 @@ test("raw stream sizes come from gzip receipts and actual files, with equal byte
     contents.files[file] = digest(path.join(dir, file));
     write(manifest, contents);
   }
-  reseal(packed, "zcode-artifacts/receipt.json", { raw_stdout: { bytes: data.length, compressed_bytes: gz.length,
+  reseal(packed, "zcode-artifacts/receipt.json", { raw_stdout: { file: "stdout.ndjson.gz", bytes: data.length, compressed_bytes: gz.length,
     sha256: createHash("sha256").update(data).digest("hex"), complete: true } });
   const { total: sum, rows } = JSON.parse(cli(0, "--root", base, "--json"));
   const lines = cli(0, "--root", base).split("\n");

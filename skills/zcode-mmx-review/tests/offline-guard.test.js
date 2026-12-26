@@ -167,6 +167,7 @@ test("a nested run isolates same-name host launchers, credentials and temp files
     'require("node:test").test("private root", () => {',
     '  const root = process.env.ZMX_TEST_RUN_ROOT;',
     '  assert.equal(process.env.ZMX_OFFLINE_TEST, "1");',
+    '  assert.equal(process.env.MMX_KEY_POOL, "0");',
     '  assert.equal(path.dirname(root), ' + JSON.stringify(base) + ');',
     '  if (process.platform !== "win32") assert.equal(fs.statSync(root).mode & 0o777, 0o700);',
     '  assert.deepEqual(process.env.PATH.split(path.delimiter), ' + JSON.stringify(baseDirectories()) + ');',

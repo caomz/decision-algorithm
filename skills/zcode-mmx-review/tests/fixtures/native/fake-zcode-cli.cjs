@@ -42,7 +42,7 @@ exports.run = function run(modelId = "GLM-test") {
   const denied = value("--disallowed-tools").split(",");
   const isolated = ["plan", "guarded"].includes(value("--mode")) && value("--workflow-mode") === "disabled" &&
     value("--toolsearch-mode") === "off" && value("--output-format") === "stream-json" &&
-    work !== home && path.dirname(work) !== path.dirname(home) &&
+    path.dirname(work) === fs.realpathSync(home) &&
     path.basename(home).startsWith("zcode-home-") && path.dirname(home) === require("node:os").tmpdir() &&
     process.cwd() === fs.realpathSync(work) &&
     !process.env.ZCODE_MODEL && !process.env.FAKE_UNTRUSTED && !process.env.NODE_OPTIONS &&
