@@ -338,6 +338,30 @@ test("usage: a repeated flag is refused instead of silently taking the last valu
   assert.equal(receiptOf(run).status, "usage_error");
 });
 
+test("usage: incomplete model selection is rejected before any shard starts", () => {
+  const file = shardFile("incomplete-pin.txt", "plain");
+  const provider = ["--provider", "bigmodel-api"], model = ["--model", "GLM-5.4"], level = ["--reasoning-level", "max"];
+  for (const args of [provider, model, level, [...provider, ...model], [...provider, ...level], [...model, ...level]]) {
+    const run = runBatch(["--prompt-file", file, ...args]);
+    assert.equal(run.status, 1);
+    assert.equal(receiptOf(run).status, "usage_error");
+    assert.equal(fs.existsSync(path.join(stateDir, path.basename(file))), false);
+  }
+});
+
+test("pass-through: every shard and authorized retry receive the model arguments in order", () => {
+  const first = shardFile("pin-b.txt", "QUOTA_ONCE"), second = shardFile("pin-a.txt", "plain");
+  const pin = ["--model", "GLM-5.4", "--provider", "bigmodel-api", "--reasoning-level", "max"];
+  const dump = path.join(root, "pin-args.txt");
+  const run = runBatch(["--prompt-file", first, "--prompt-file", second, "--allow-paid-retry", ...pin],
+    { FAKE_ARGS_DUMP: dump });
+  assert.equal(run.status, 0);
+  assert.deepEqual(receiptOf(run).shards.map(s => s.prompt_file), [first, second]);
+  const calls = fs.readFileSync(dump, "utf8").trim().split("\n");
+  assert.equal(calls.length, 3);
+  for (const line of calls) assert.ok(line.includes(pin.join(" ")), line);
+});
+
 test("pass-through: mode, evidence ids, cli path and timeout reach every shard", () => {
   const before = fs.existsSync(argsDump) ? fs.readFileSync(argsDump, "utf8").split("\n").filter(Boolean).length : 0;
   const file = shardFile("pt.txt", "plain shard");

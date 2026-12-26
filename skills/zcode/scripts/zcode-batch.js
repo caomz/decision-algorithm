@@ -101,7 +101,7 @@ function positiveInteger(value) {
 // ---------------------------------------------------------------------------
 
 function parseArgs(argv) {
-  const out = { promptFiles: [], promptsDir: null, concurrency: null, mode: "chat",
+  const out = { promptFiles: [], promptsDir: null, concurrency: null, mode: "chat", modelArgs: [],
     evidenceIdsFile: null, cliPath: null, timeout: null, maxOutputTokens: null, receiptFile: null, allowPaidRetry: false };
   const seen = new Set();
   for (let i = 0; i < argv.length; i++) {
@@ -127,6 +127,9 @@ function parseArgs(argv) {
       case "--mode": out.mode = next(); break;
       case "--evidence-ids-file": out.evidenceIdsFile = path.resolve(next()); break;
       case "--cli-path": out.cliPath = next(); break;
+      case "--provider":
+      case "--model":
+      case "--reasoning-level": out.modelArgs.push(arg, next()); break;
       case "--max-output-tokens": {
         const value = next();
         if (!/^[1-9][0-9]{0,5}$/.test(value) || Number(value) > 524288) usageError("--max-output-tokens must be in 1..524288.");
@@ -151,6 +154,9 @@ function parseArgs(argv) {
     usageError(`--concurrency must be between 1 and ${MAX_CONCURRENCY}.`);
   }
   if (!MODES.includes(out.mode)) usageError("--mode must be chat, review or challenge.");
+  if (out.modelArgs.length && out.modelArgs.length !== 6) {
+    usageError("--provider, --model and --reasoning-level must be given together.");
+  }
   if (out.mode !== "chat" && out.evidenceIdsFile === null) {
     usageError("--evidence-ids-file is required for review/challenge, as with the single-shot wrapper.");
   }
@@ -429,7 +435,7 @@ async function main() {
     return;
   }
   if (argv.length === 1 && argv[0] === "--help") {
-    process.stdout.write(JSON.stringify({ status: "usage", usage: "node zcode-batch.js --prompt-file FILE [--prompt-file FILE ...] | --prompts-dir DIR [--concurrency 2] [--mode chat|review|challenge --evidence-ids-file FILE] [--timeout-seconds 1200] [--max-output-tokens N] [--cli-path EXECUTABLE] [--receipt-file FILE] [--allow-paid-retry]" }) + "\n");
+    process.stdout.write(JSON.stringify({ status: "usage", usage: "node zcode-batch.js --prompt-file FILE [--prompt-file FILE ...] | --prompts-dir DIR [--concurrency 2] [--mode chat|review|challenge --evidence-ids-file FILE] [--timeout-seconds 1200] [--max-output-tokens N] [--provider ID --model ID --reasoning-level LEVEL] [--cli-path EXECUTABLE] [--receipt-file FILE] [--allow-paid-retry]" }) + "\n");
     return;
   }
 
@@ -458,6 +464,7 @@ async function main() {
   if (args.evidenceIdsFile !== null) fixedArgs.push("--evidence-ids-file", args.evidenceIdsFile);
   if (args.cliPath !== null) fixedArgs.push("--cli-path", args.cliPath);
   if (args.maxOutputTokens !== null) fixedArgs.push("--max-output-tokens", String(args.maxOutputTokens));
+  fixedArgs.push(...args.modelArgs);
 
   // Claim the final receipt BEFORE a wrapper may send any provider request.
   let archive;

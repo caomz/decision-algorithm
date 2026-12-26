@@ -361,13 +361,16 @@ function setupMacKeychain(home, platform = process.platform, run = spawnSync, on
     const file = path.join(directory, "login.keychain-db");
     const parent = fs.realpathSync(directory);
     fs.symlinkSync(keychain, file);
-    onLinked({ file, parent, target: keychain, identity: fs.lstatSync(file, { bigint: true }) });
+    const link = { file, parent, target: keychain, identity: null };
+    onLinked(link);
+    link.identity = fs.lstatSync(file, { bigint: true });
   } catch { fail("auth_environment_error"); }
   return "existing-default-keychain-link";
 }
 
 function removeAuthLink(link) {
   if (!link) return null;
+  if (!link.identity) return false;
   try {
     if (fs.realpathSync(path.dirname(link.file)) !== link.parent) return false;
     const stat = fs.lstatSync(link.file, { bigint: true });

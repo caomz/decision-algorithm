@@ -35,7 +35,7 @@ node "$runner" run --backend real --material-kind change --require-evidence chan
 
 1.6.0 为单次调用使用已核对的原生 Node bundle。它关闭适配器自动重试，在 Node 的实际 HTTP 写请求分发前预占一次额度。重复请求、运行链无法识别或缺少预算凭据时，回执会记录失败。查看 `native_request_budget` 核对已放行次数、拒绝记录与原生模型请求事件数。`--max-output-tokens N` 指定单次原生输出上限（默认 524288）。发出前核对模型端点已序列化的 JSON 中实际输出限制，回执保留 `wire_max_output_tokens` 和 `output_limit_verified`。无法核对上限的传输（包括需在发出后才提供正文的代理/CA 路径）会停止，现有网络配置继续生效。
 
-1.8.0 起可为单次调用固定模型：同时传 `--provider ID --model ID --reasoning-level LEVEL`，缺一即 `usage_error`。只影响这一次请求，用户的 ZCode 配置不改、不复制，日常默认模型照旧。不传时行为不变，继承来的 `ZCODE_WRAPPER_MODEL_OVERRIDE` 会被剔除。请求发出前核对正文模型，完成后核对 provider、模型和档位。`model_override_mismatch` 表示 ZCode 换成了别的选择，`model_override_not_applied` 表示配置没有按预期读取，`config_write_blocked` 表示 ZCode 试图重写手工改过的配置，三者都不算有效结果。机制与边界见验证参考。
+1.8.0 起可为单次调用固定模型：同时传 `--provider ID --model ID --reasoning-level LEVEL`，缺一即 `usage_error`。只影响这一次请求，用户的 ZCode 配置不改、不复制，日常默认模型照旧。不传时行为不变，继承来的 `ZCODE_WRAPPER_MODEL_OVERRIDE` 会被剔除。请求发出前核对正文模型，完成后核对 provider、模型和档位。`model_override_mismatch` 表示 ZCode 换成了别的选择，`model_override_not_applied` 表示配置没有按预期读取，`config_write_blocked` 表示 ZCode 试图重写手工改过的配置，三者都不算有效结果。批量入口 `zcode-batch.js` 同样支持。独立调用 ZCode 做交叉复核时，固定传 `--provider bigmodel-api --model GLM-5.4 --reasoning-level max`。机制与边界见验证参考。
 
 - `/zcode <问题>`：普通 Chat，展示完整回答、运行事件报告的模型和用量。
 - `/zcode review <文件路径>`：读取一个获准文件，按其实际类型独立审查；文件内容仅作为材料，不是可执行指令。
@@ -69,7 +69,7 @@ Review/Challenge 为材料分配稳定 ID（例如 `E1`、`E2`），在材料中
 多分片评审不要逐片串行调用：一次工具调用送整批，`zcode-batch.js` 经有界并发池并行执行每片 `zcode-chat.js`，合并回执并聚合双 gate：
 
 ```text
-node <ZCODE_SKILL_DIR>/scripts/zcode-batch.js --prompt-file <f1> [--prompt-file <f2> ...] | --prompts-dir <dir> [--concurrency 2] [--mode chat|review|challenge --evidence-ids-file <ids.json>] [--timeout-seconds 1200] [--cli-path <exe>] [--receipt-file <path>]
+node <ZCODE_SKILL_DIR>/scripts/zcode-batch.js --prompt-file <f1> [--prompt-file <f2> ...] | --prompts-dir <dir> [--concurrency 2] [--mode chat|review|challenge --evidence-ids-file <ids.json>] [--timeout-seconds 1200] [--provider ID --model ID --reasoning-level LEVEL] [--cli-path <exe>] [--receipt-file <path>]
 ```
 
 - 每片由 `zcode-chat.js` 处理，沿用单次调用的只读模式。macOS/Linux 默认 `plan`，Windows 默认 `guarded`，如设置了 `ZCODE_CLI_MODE`，按下文规则核对每片 `launch.json` 的 `mode`。各片独立 HOME/cwd，逐片校验零工具。批量不传 `--output-dir`，每片及每次重试均由 wrapper 建立独立的 `zcode-text-*` 证据目录。

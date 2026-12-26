@@ -17,7 +17,7 @@ const store = path.join(root, "synthetic.keychain-db");
 fs.writeFileSync(store, "offline store", { flag: "wx" });
 const json = file => JSON.parse(fs.readFileSync(file, "utf8"));
 
-async function exercise(scenario, bridge, cancel = false) {
+async function invoke(scenario, bridge, cancel = false) {
   const dir = fs.mkdtempSync(path.join(root, "case-"));
   const cli = path.join(dir, "fake-zcode.cjs");
   const prompt = path.join(dir, "input.txt");
@@ -34,6 +34,11 @@ async function exercise(scenario, bridge, cancel = false) {
   }
   const receipt = await pending;
   assert.deepEqual(json(path.join(out, "receipt.json")), receipt);
+  return { receipt, out };
+}
+
+async function exercise(scenario, bridge, cancel = false) {
+  const { receipt, out } = await invoke(scenario, bridge, cancel);
   const home = json(path.join(out, "launch.json")).scratch_home;
   assert.equal(path.dirname(home), os.tmpdir());
   assert.match(path.basename(home), /^zcode-home-/);
@@ -65,6 +70,24 @@ for (const [scenario, status] of [["ok", "ok"], ["stderr", "cli_error"], ["hang"
     assert.equal(fs.lstatSync(link, { throwIfNoEntry: false }), undefined);
   });
 }
+
+test("a failed auth link identity lookup preserves the link and reports failed cleanup", { skip: process.platform === "win32" }, async t => {
+  let link;
+  const { receipt } = await invoke("ok", (...args) => {
+    link = path.join(args[0], "Library/Keychains/login.keychain-db");
+    const lstat = fs.lstatSync;
+    const fault = t.mock.method(fs, "lstatSync", (file, options) => {
+      if (file !== link || !options?.bigint) return lstat(file, options);
+      fault.mock.restore();
+      throw new Error("synthetic identity lookup failure");
+    });
+    return syntheticBridge(...args);
+  });
+  assert.equal(receipt.status, "auth_environment_error");
+  assert.equal(receipt.auth_link_removed, false);
+  assert.equal(receipt.cli_invoked, false);
+  assert.equal(fs.readlinkSync(link), fs.realpathSync(store));
+});
 
 for (const replacement of ["regular file", "different target", "same target"]) {
   test("auth cleanup preserves a replacement " + replacement, { skip: process.platform === "win32" }, async () => {
