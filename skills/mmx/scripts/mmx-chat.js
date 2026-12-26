@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Run one non-interactive text request. Keep prompt content out of argv,
+// Run one non-interactive text prompt. Keep prompt content out of argv,
 // capture upstream streams privately, and emit exactly one JSON envelope.
 // --version remains a plain-text compatibility exception.
 
@@ -11,8 +11,10 @@ const os = require("os");
 const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 const { TextDecoder } = require("util");
+const { setTimeout: delay } = require("node:timers/promises");
+const { auditedEntryVersion, providerCode, validTransportDiagnostic, parseKeyPool, keySwitchReason } = require("./mmx-native-budget.js");
 
-const VERSION = "2.8.0";
+const VERSION = "2.8.7";
 const FETCH_GUARD = path.join(__dirname, "fetch-timeout-guard.js");
 const PROXY_VARIABLES = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
 const FETCH_LIMIT_MS = 300000;
@@ -21,9 +23,9 @@ const LEGACY_MANAGED_ROOT = "/Volumes/WorkSSD/.claude/skills/mmx";
 const RELEASE_MARKER = ".gstack-cross-validation-release.json";
 const MANAGED_SIBLINGS = ["agy", "cross-validation"];
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const M4_MAX_OUTPUT_TOKENS = 262144;
 const TERMINAL_REASONS = new Set(["end_turn", "stop_sequence", "max_tokens"]);
 const MAX_TIMEOUT_SEC = 3600; // ceiling for the per-call timeout flags
-const MAX_TIMER_SEC = 2147483; // Node timer range for profile and environment values
 let requestedModel = null;
 let cliInvoked = false;
 
@@ -32,7 +34,7 @@ let cliInvoked = false;
 // ---------------------------------------------------------------------------
 
 let finalEmitted = false;
-const telemetry = { queue_wait_ms: 0, execution_ms: null, cleanup_ms: null, timeout_origin: "unknown", diagnosis_confidence: "unknown", observed_exit_code: null, observed_signal: null, local_process_exit_observed: false, local_tree_cleanup: "not_checked", effective_request_timeout_ms: null, effective_wrapper_timeout_ms: null, effective_supervisor_timeout_ms: null, effective_cleanup_timeout_ms: null };
+const telemetry = {};
 function emit(result) {
   if (finalEmitted) return;
   finalEmitted = true;
@@ -44,23 +46,18 @@ function fail(result) {
   process.exitCode = 1;
 }
 
-// Offline fixture contract for the CLI. In fixture mode (ZMX_OFFLINE_FIXTURE=1,
-// forced by the shared test environment) only a launcher inside the declared
-// root with the declared digest is started, so a missing, unusable or unbound
-// fake can never fall through to an installed CLI. Returns the refusal
-// envelope, or null when the launcher satisfies the contract.
-function fixtureCliRefusal(file, env = process.env) {
-  const root = env.ZMX_FIXTURE_CLI_ROOT, expected = env.ZMX_FIXTURE_CLI_SHA256;
-  const refused = why => ({ status: "fixture_contract", complete: false, error: `offline fixture CLI refused: ${why}` });
-  if (typeof root !== "string" || !path.isAbsolute(root) ||
-      typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected)) return refused("contract missing");
-  let stat;
-  try { stat = fs.lstatSync(file); } catch { return refused("launcher not found"); }
-  if (stat.isSymbolicLink() || !stat.isFile()) return refused("launcher is not a regular file");
-  const real = fs.realpathSync(file);
-  if (!real.startsWith(fs.realpathSync(root) + path.sep)) return refused("launcher escapes the fixture root");
-  if (createHash("sha256").update(fs.readFileSync(real)).digest("hex") !== expected) return refused("launcher digest mismatch");
-  return null;
+function releaseProviderSlot(slot, exitCode = null) {
+  try {
+    slot.release();
+  } catch (error) {
+    telemetry.provider_slot = "release_unverified";
+    throw Object.assign(error, { envelope: {
+      status: "slot_unavailable",
+      exit_code: exitCode,
+      code: error.code || "MMX_SLOT_IO",
+      error: "MMX provider slot release could not be confirmed. Check the slot and original request before retrying.",
+    } });
+  }
 }
 
 function usageError(message) {
@@ -93,7 +90,7 @@ function isManagedLayout(skillsRoot) {
   });
 }
 
-function validateInstall() {
+function validateInstall(env = process.env) {
   const skillRoot = fs.realpathSync(path.join(__dirname, ".."));
   const skillsRoot = path.dirname(skillRoot);
   const marker = path.join(skillsRoot, RELEASE_MARKER);
@@ -111,15 +108,23 @@ function validateInstall() {
   if (!isObject(release) || release.format !== 1 || release.state !== "active" ||
       typeof release.release_id !== "string" || !/^[a-f0-9]{64}$/.test(release.release_id) ||
       !isObject(release.files)) throw new Error("release marker is invalid");
-  for (const required of ["mmx/scripts/mmx-chat.js", "mmx/scripts/fetch-timeout-guard.js", "mmx/scripts/batch-safety.js", "mmx/profiles/local.json",
-                          "cross-validation/scripts/cross_validate.py"]) {
+  const requiredFiles = ["mmx/scripts/mmx-chat.js", "mmx/scripts/fetch-timeout-guard.js",
+    "mmx/scripts/mmx-native-budget.js", "mmx/scripts/mmx-message-stream.js", "mmx/profiles/local.json"];
+  if (env.MMX_GLOBAL_SLOT === "1") requiredFiles.push("mmx/scripts/mmx-provider-slot.js");
+  for (const required of requiredFiles) {
     if (!Object.hasOwn(release.files, required)) throw new Error("release manifest is incomplete");
   }
-  for (const [relative, expected] of Object.entries(release.files)) {
+  const entries = Object.keys(release.files).sort().map(name => [name, release.files[name]]);
+  const inventory = JSON.stringify(Object.fromEntries(entries));
+  if (createHash("sha256").update(inventory).digest("hex") !== release.release_id) {
+    throw new Error("release inventory digest differs");
+  }
+  for (const [relative, expected] of entries) {
     const parts = relative.split("/");
     if (!["agy", "mmx", "cross-validation"].includes(parts[0]) || parts.length < 2 ||
         parts.some(part => !/^[A-Za-z0-9_.-]+$/.test(part) || part === "." || part === "..") ||
         typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected)) throw new Error("release path or digest is invalid");
+    if (parts[0] !== "mmx") continue;
     let file = skillsRoot;
     for (const [i, part] of parts.entries()) {
       file = path.join(file, part);
@@ -136,9 +141,7 @@ function readProfile(file) {
   let profile;
   try {
     if (!fs.statSync(file).isFile()) throw new Error();
-    const bytes = fs.readFileSync(file);
-    profile = JSON.parse(bytes.toString("utf8"));
-    if (process.env.ZMX_BATCH_ATTEMPT_ID) telemetry.batch_config_sha256 = createHash("sha256").update(bytes).digest("hex");
+    profile = JSON.parse(fs.readFileSync(file, "utf8"));
   } catch { usageError("MMX runtime profile is unreadable or is not JSON."); }
   if (!isObject(profile) || profile.format !== 1 ||
       Object.keys(profile).some(key => !["format", "model", "max_tokens", "request_timeout_seconds", "wrapper_timeout_seconds"].includes(key)) ||
@@ -192,39 +195,15 @@ function cleanup() {
 }
 
 let cancelCurrentRequest = null;
-function batchCancelled() { return Boolean(process.env.ZMX_BATCH_CANCEL_FILE && fs.existsSync(process.env.ZMX_BATCH_CANCEL_FILE)); }
-// Windows system tools are resolved absolutely, never through PATH: under a
-// durable job the wrapper runs with an allowlisted PATH that holds only the
-// Node directory, where a bare "taskkill.exe" is never found. Unresolvable
-// takes the root-only fallback below; there is no bare-name fallback.
-function systemTool(name) {
-  const file = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", name);
-  if (!path.isAbsolute(file)) return null;        // a relative root is never searched
-  try { return fs.lstatSync(file).isFile() ? file : null; } catch { return null; }   // a directory or a link in its place is not the tool
-}
-// A pid is only ours while the process has not been observed to exit. A
-// stand-in without the properties has not exited.
-function exitObserved(child) {
-  return (child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null;
-}
-function terminateChildTree(child, force, grouped, platform = process.platform, killTree = spawnSync, killGroup = process.kill,
-  resolveTool = systemTool) {
+function terminateChildTree(child, force, grouped, platform = process.platform, killTree = spawnSync, killGroup = process.kill) {
   if (!child || !child.pid) return false;
   if (platform === "win32") {
-    // The root's number is not targeted once its exit was observed: Windows
-    // may have handed it to an unrelated process (V2.2.3). The tree cannot be
-    // walked after the root is gone anyway, so nothing is claimed.
-    if (!exitObserved(child)) {
-      const taskkill = resolveTool("taskkill.exe");
-      if (taskkill) {
-        try {
-          const killed = killTree(taskkill, ["/PID", String(child.pid), "/T", "/F"], {
-            stdio: "ignore", windowsHide: true, timeout: 2000, shell: false,
-          });
-          if (!killed.error && killed.status === 0) return true;
-        } catch {}
-      }
-    }
+    try {
+      const killed = killTree("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], {
+        stdio: "ignore", windowsHide: true, timeout: 2000, shell: false,
+      });
+      if (!killed.error && killed.status === 0) return true;
+    } catch {}
   } else if (grouped) {
     try {
       killGroup(-child.pid, force ? "SIGKILL" : "SIGTERM");
@@ -248,10 +227,10 @@ if (require.main === module) {
 
 // Capture stdout and stderr separately in private files. Buffering each
 // stream in memory while the request runs doubles the cost of a large reply.
-function runCmd(cmd, args, timeoutSecs, useShell, childEnv) {
-  const stdoutFd = privateFile("stdout");
+function runCmd(cmd, args, timeoutSecs, useShell, childEnv, confirmGroup = false, prefix = "") {
+  const stdoutFd = privateFile(prefix + "stdout");
   let stderrFd;
-  try { stderrFd = privateFile("stderr"); }
+  try { stderrFd = privateFile(prefix + "stderr"); }
   catch (err) { fs.closeSync(stdoutFd); throw err; }
   return new Promise(resolve => {
     const grouped = process.platform !== "win32";
@@ -259,10 +238,6 @@ function runCmd(cmd, args, timeoutSecs, useShell, childEnv) {
     let stopReason;
     let forcedExitCode = null;
     let childCode = null;
-    let childSignal = null;
-    let exitObserved = false;
-    const executionStarted = performance.now();
-    let stopAt = null;
     let closed = false;
     let escalated = false;
     let terminationFailed = false;
@@ -270,45 +245,46 @@ function runCmd(cmd, args, timeoutSecs, useShell, childEnv) {
     let timeout;
     let grace;
     let deadline;
-    let cancelPoll;
+    let groupCheck;
 
-    // Verify the immediate POSIX process group only; detached descendants and
-    // the remote provider are outside this observation. Never infer Windows
-    // tree disappearance from taskkill return codes.
     function groupGone() {
-      if (!grouped || !child?.pid || !exitObserved) return false;
+      if (!grouped || !child?.pid) return true;
       try { process.kill(-child.pid, 0); return false; }
-      catch (err) { return err.code === "ESRCH"; }
+      catch (error) { return error.code === "ESRCH"; }
     }
+
     function finish(kind) {
       if (finished) return;
       finished = true;
       clearTimeout(timeout);
       clearTimeout(grace);
       clearTimeout(deadline);
-      clearInterval(cancelPoll);
+      clearTimeout(groupCheck);
       cancelCurrentRequest = null;
       fs.closeSync(stdoutFd);
       fs.closeSync(stderrFd);
-      const ended = performance.now();
-      resolve({ kind, code: forcedExitCode ?? childCode, termination_failed: terminationFailed,
-        observed_exit_code: childCode, observed_signal: childSignal, local_process_exit_observed: exitObserved,
-        execution_ms: Math.max(0, Math.round((stopAt ?? ended) - executionStarted)),
-        cleanup_ms: stopAt === null ? 0 : Math.max(0, Math.round(ended - stopAt)),
-        local_tree_cleanup: groupGone() ? "posix_group_absent" : child?.pid ? "unknown" : "not_checked" });
+      resolve({ kind, code: forcedExitCode ?? childCode, termination_failed: terminationFailed });
+    }
+
+    function finishAfterTree(kind) {
+      if (finished) return;
+      if (!confirmGroup || groupGone()) { finish(kind); return; }
+      // A successful signal only queues termination. Keep the lease while a
+      // member still exists (including an un-reaped process or unknown probe).
+      groupCheck = setTimeout(() => finishAfterTree(kind), 50);
     }
 
     function stop(kind, code = null) {
       if (stopReason) return;
       stopReason = kind;
-      stopAt = performance.now();
       forcedExitCode = code;
+      if (!terminateChildTree(child, false, grouped)) terminationFailed = true;
       grace = setTimeout(() => {
         // The main child may exit before a descendant. On POSIX the group
         // still needs escalation even after the close event.
         if ((grouped || !closed) && !terminateChildTree(child, true, grouped)) terminationFailed = true;
         escalated = true;
-        if (closed) finish(stopReason);
+        if (closed) finishAfterTree(stopReason);
       }, 1500);
       deadline = setTimeout(() => {
         child.stdout.destroy();
@@ -317,7 +293,6 @@ function runCmd(cmd, args, timeoutSecs, useShell, childEnv) {
         terminationFailed = true;
         finish(stopReason);
       }, 4000);
-      if (!terminateChildTree(child, false, grouped)) terminationFailed = true;
     }
 
     function capture(fd, bytes) {
@@ -342,22 +317,25 @@ function runCmd(cmd, args, timeoutSecs, useShell, childEnv) {
     child.stdout.on("data", bytes => capture(stdoutFd, bytes));
     child.stderr.on("data", bytes => capture(stderrFd, bytes));
     child.on("spawn", () => { cliInvoked = true; });
-    child.on("error", () => finish(stopReason || "spawn_error"));
-    child.on("exit", (code, signal) => {
-      exitObserved = true; childCode = code; childSignal = signal;
+    child.on("error", () => {
+      if (confirmGroup && child.pid && !groupGone()) {
+        // An error after spawn is not evidence that the process group exited.
+        terminationFailed = true;
+        stop(stopReason || "spawn_error");
+      } else finish(stopReason || "spawn_error");
     });
-    child.on("close", (code, signal) => {
+    child.on("close", code => {
       closed = true;
-      if (code !== null || signal !== null) exitObserved = true;
-      childCode = code; childSignal = signal;
-      if (!stopReason && grouped && !groupGone()) { stop("cleanup_error"); return; }
-      if (!stopReason || escalated) finish(stopReason || "closed");
+      childCode = code;
+      if (!stopReason) {
+        if (confirmGroup && !groupGone()) {
+          // The CLI root can exit successfully after leaving a live descendant
+          // with detached stdio. Never free its provider slot as an ordinary success.
+          stop("cleanup_error");
+        } else finish("closed");
+      } else if (escalated) finishAfterTree(stopReason);
     });
     timeout = setTimeout(() => stop("timeout", 124), timeoutSecs * 1000);
-    if (process.env.ZMX_BATCH_CANCEL_FILE) {
-      cancelPoll = setInterval(() => { if (batchCancelled()) stop("cancelled", 143); }, 75);
-      if (batchCancelled()) stop("cancelled", 143);
-    }
   });
 }
 
@@ -385,7 +363,7 @@ function mmxPackageEntry(candidate) {
       const declared = fs.realpathSync(path.resolve(directory, bin));
       const relative = path.relative(root, declared);
       if (!relative || relative.startsWith(".." + path.sep) || path.isAbsolute(relative) || declared !== entry) return null;
-      return { entry, root, version: typeof pkg.version === "string" && /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(pkg.version) ? pkg.version : null };
+      return { entry, root };
     }
   } catch { return null; }
   return null;
@@ -409,6 +387,174 @@ function npmShimEntry(shim) {
 function linkedEntry(file) {
   try { return mmxPackageEntry(fs.realpathSync(file))?.entry ?? null; }
   catch { return null; }
+}
+
+// Directories that may hold a global npm install of the audited package.
+// MMX_NPM_GLOBAL_ROOT points at the root that owns node_modules/mmx-cli; the
+// standard locations cover the usual layouts.
+function auditedPackageRoots(env = process.env, platform = process.platform) {
+  const home = env[envKey(env, platform === "win32" ? "USERPROFILE" : "HOME", platform)] || os.homedir();
+  const roots = [];
+  const push = value => {
+    if (typeof value !== "string" || value === "") return;
+    const resolved = path.resolve(value);
+    if (!roots.includes(resolved)) roots.push(resolved);
+  };
+  push(env.MMX_NPM_GLOBAL_ROOT);
+  push(path.join(home, ".npm-global", "lib", "node_modules"));
+  push(path.join(home, ".node_modules"));
+  if (platform === "win32") {
+    push(path.join(env[envKey(env, "APPDATA", platform)] || path.join(home, "AppData", "Roaming"), "npm", "node_modules"));
+  } else {
+    push("/usr/local/lib/node_modules");
+    push("/opt/homebrew/lib/node_modules");
+  }
+  return roots;
+}
+
+// The mmx-cli package directory inside a global npm root. The package version
+// and entry hash are checked by verifyAuditedEntry. The root may be the npm global
+// root (which holds node_modules/) or the node_modules directory itself.
+function auditedPackageCandidate(root) {
+  for (const pkgDir of [path.join(root, "mmx-cli"), path.join(root, "node_modules", "mmx-cli")]) {
+    try {
+      const metadata = path.join(pkgDir, "package.json");
+      if (!fs.statSync(metadata).isFile()) continue;
+      const pkg = JSON.parse(fs.readFileSync(metadata, "utf8"));
+      if (!isObject(pkg) || pkg.name !== "mmx-cli") continue;
+      const bin = typeof pkg.bin === "string" ? pkg.bin : pkg.bin?.mmx;
+      if (typeof bin !== "string" || path.isAbsolute(bin)) continue;
+      const entry = path.resolve(pkgDir, bin);
+      const realEntry = fs.realpathSync(entry);
+      if (!/\.(?:cjs|mjs|js)$/i.test(realEntry)) continue;
+      const verdict = verifyAuditedEntry({ entry: realEntry, declared_entry: entry, root: fs.realpathSync(pkgDir) });
+      if (verdict.ok) return verdict;
+    } catch { /* try the next layout */ }
+  }
+  return null;
+}
+
+// An explicitly requested entry (--cli-entry / MMX_CLI_ENTRY). Only the
+// audited package layout verifies; anything else stays unverified.
+function explicitAuditedEntry(value) {
+  if (typeof value !== "string" || value === "") return null;
+  try {
+    const resolved = fs.realpathSync(path.resolve(value));
+    return mmxPackageEntry(resolved) ?? { entry: resolved, root: null };
+  } catch { return null; }
+}
+
+// The audited entry must match the reviewed SHA-256 before it may run.
+function verifyAuditedEntry(pkg) {
+  try {
+    if (!pkg) return { ok: false, entry: null, digest: null };
+    const digest = createHash("sha256").update(fs.readFileSync(pkg.entry)).digest("hex");
+    const version = auditedEntryVersion(pkg.entry, pkg.root, digest);
+    if (version === null) {
+      return { ok: false, entry: pkg.entry, digest };
+    }
+    return { ok: true, entry: pkg.entry, root: pkg.root, digest, version, declared_entry: pkg.declared_entry ?? null };
+  } catch { return { ok: false, entry: pkg?.entry ?? null, digest: null }; }
+}
+
+// npm bin paths that resolve to the audited entry, for the usual global
+// layouts (<prefix>/lib/node_modules/mmx-cli and <prefix>/node_modules/mmx-cli).
+function npmBinCandidates(pkgRoot) {
+  const candidates = [];
+  const add = value => { if (value && !candidates.includes(value)) candidates.push(value); };
+  const up = (directory, levels) => {
+    let current = directory;
+    for (let i = 0; i < levels; i++) current = path.dirname(current);
+    return current;
+  };
+  const threeUp = up(pkgRoot, 3);
+  const twoUp = up(pkgRoot, 2);
+  add(path.join(threeUp, "bin", "mmx"));
+  add(path.join(twoUp, "bin", "mmx"));
+  add(path.join(twoUp, "mmx.cmd"));
+  return candidates;
+}
+
+// Every literal path that points at the audited entry: the entry itself, the
+// path the package declares, and the npm bin shims that resolve to it.
+function auditedTargets(pkg, platform = process.platform) {
+  const targets = [];
+  const add = value => { if (value && !targets.includes(value)) targets.push(value); };
+  add(pkg.entry);
+  add(pkg.declared_entry);
+  for (const candidate of npmBinCandidates(pkg.root)) {
+    try { if (fs.realpathSync(candidate) === pkg.entry) add(candidate); }
+    catch { /* a shim that does not exist cannot be the target */ }
+    try { if (npmShimEntry(candidate) === pkg.entry) add(candidate); }
+    catch { /* not a Windows npm shim */ }
+  }
+  return targets;
+}
+
+// Windows paths are case-insensitive; POSIX paths are not.
+function isTarget(candidate, targets, platform = process.platform) {
+  if (targets.includes(candidate)) return true;
+  if (platform !== "win32") return false;
+  const lower = candidate.toLowerCase();
+  return targets.some(target => target.toLowerCase() === lower);
+}
+
+// `env` options that consume the following word.
+const ENV_VALUE_OPTIONS = new Set(["-u", "--unset", "-i", "--ignore", "-C", "--chdir", "-S", "--split-string"]);
+// Interpreters that may stand in front of the audited entry.
+const LAUNCHER_INTERPRETERS = new Set(["node", "nodejs", "bun", "deno"]);
+
+// The tokens of one shell line after the usual prefixes, with assignments and
+// expansions dropped. The first token is the program the line runs.
+function launcherTokens(line) {
+  let tokens = line.trim().split(/\s+/);
+  if (tokens[0] === "exec" || tokens[0] === "command") tokens = tokens.slice(1);
+  if (tokens[0] === "env") {
+    tokens = tokens.slice(1);
+    while (tokens.length) {
+      const token = tokens[0];
+      if (token.startsWith("-")) {
+        const option = tokens.shift();
+        if (ENV_VALUE_OPTIONS.has(option) && tokens.length) tokens.shift();
+        continue;
+      }
+      if (/^"?\$\{/.test(token) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) { tokens.shift(); continue; }
+      break;
+    }
+  }
+  while (tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) tokens = tokens.slice(1);
+  return tokens.map(token => token.replace(/^["']|["']$/g, ""));
+}
+
+// A launcher on PATH may only be bypassed when it demonstrably runs the
+// audited entry. The check is on the command lines, not on a substring: the
+// last command has to be the audited entry (directly or behind an
+// interpreter), and no other command in the script may run a different
+// absolute program. A mention in a comment, in an argument or in an unrelated
+// branch proves nothing, and a script that runs something else is not a thin
+// wrapper for the audited entry.
+function launcherTargetsAudited(launcherPath, pkg, platform = process.platform) {
+  try {
+    const stat = fs.statSync(launcherPath);
+    if (!stat.isFile() || stat.size > 65536) return false;
+    const body = fs.readFileSync(launcherPath, "utf8");
+    const targets = auditedTargets(pkg, platform);
+    if (!targets.length) return false;
+    const lines = body.split("\n").filter(line => {
+      const trimmed = line.trim();
+      return trimmed && !trimmed.startsWith("#");
+    });
+    if (!lines.length) return false;
+    for (const line of lines.slice(0, -1)) {
+      const program = launcherTokens(line)[0];
+      if (program && program.startsWith("/") && !isTarget(program, targets, platform)) return false;
+    }
+    const tokens = launcherTokens(lines[lines.length - 1]);
+    if (!tokens.length) return false;
+    if (isTarget(tokens[0], targets, platform)) return true;
+    return LAUNCHER_INTERPRETERS.has(path.basename(tokens[0]).toLowerCase()) &&
+      isTarget(tokens[1] || "", targets, platform);
+  } catch { return false; }
 }
 
 // cmd.exe expands % and ! inside quotes; other metacharacters affect parsing.
@@ -450,8 +596,8 @@ function findMmx(platform = process.platform, envPath = process.env.PATH || "", 
 // the CLI is the mmx-cli package entry, preload a guard that lifts that limit
 // with the undici copy the CLI itself imports. The CLI's --timeout and the
 // wrapper deadline still bound the request. With a proxy set (environment or
-// the mmx config `proxy` key), the CLI installs its own proxy dispatcher,
-// which keeps the 300 s limit; both are checked the way the CLI reads them.
+// the mmx config `proxy` key), the guard applies the configured wait budget
+// to the CLI-selected dispatcher without replacing its routing or TLS.
 function cliLaunch(mmx, env = process.env, platform = process.platform, guardFile = FETCH_GUARD) {
   const childEnv = { ...env };
   const baseKey = envKey(childEnv, "MINIMAX_BASE_URL", platform);
@@ -476,12 +622,167 @@ function cliLaunch(mmx, env = process.env, platform = process.platform, guardFil
       childEnv.MMX_CHAT_UNDICI_PATH = undici;
       argsPrefix = ["--require", guardFile, ...mmx.argsPrefix];
       const proxied = PROXY_VARIABLES.some(name => childEnv[envKey(childEnv, name, platform)]) || configProxy(childEnv, platform);
-      guard = proxied ? "proxy_limited" : "preloaded";
+      guard = proxied ? "proxy_budgeted" : "preloaded";
     }
   }
-  const identity = pkg ? { source: "installed_package_metadata", package: "mmx-cli", version: pkg.version,
-    entry_sha256: createHash("sha256").update(fs.readFileSync(pkg.entry)).digest("hex") } : { source: "unverified_launcher", package: null, version: null, entry_sha256: null };
-  return { argsPrefix, env: childEnv, base_url: baseUrl, fetch_timeout_guard: guard, base_url_env: baseUrlEnv, cli_identity: identity };
+  return { argsPrefix, env: childEnv, base_url: baseUrl, fetch_timeout_guard: guard, base_url_env: baseUrlEnv };
+}
+
+// Inspection only. The parent can check both providers before launching either.
+// Recheck the same policy inside the wrapper before allocating its private claim.
+//
+// Which native entry runs. A user-owned launcher script on PATH cannot carry
+// the fetch guard, because the guard is preloaded into a Node child. When the
+// PATH entry is not the audited package entry, the audited install is looked
+// up in the known global npm roots instead of failing outright. Every
+// candidate is still verified against the reviewed SHA-256 before it runs, so
+// the request budget keeps its guarantee; only the lookup gets smarter.
+// Egress-relevant variables that a launcher may neutralise. When the parent
+// environment carries any of them, the bypass would run the audited entry
+// with a different environment than the launcher would have produced, so it
+// needs an explicit acknowledgement.
+function egressEnvironmentPresent(env, platform) {
+  if (PROXY_VARIABLES.some(name => env[envKey(env, name, platform)])) return true;
+  const base = env[envKey(env, "MINIMAX_BASE_URL", platform)];
+  if (typeof base !== "string" || base === "") return false;
+  // A base URL that only differs by the /v1 suffix normalises to the same
+  // origin the wrapper already uses, so it changes nothing.
+  return !/\/v1\/?$/.test(base);
+}
+
+// An owner-selected macOS entry is independent of terminal startup files.
+// Only the entry path is configurable here; the launch inherits proxy settings.
+function configuredMacEntry(env, platform) {
+  if (platform !== "darwin" || env.MMX_REQUIRE_PATH_LAUNCHER === "1" || !path.isAbsolute(env.HOME || "")) return null;
+  const file = path.join(env.HOME, "Library", "Application Support", "Decision Algorithm", "mmx-launch.json");
+  let fd;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const info = fs.fstatSync(fd);
+    if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077) || info.size > 4096) {
+      throw new Error("unsafe MMX launch configuration");
+    }
+    const data = JSON.parse(fs.readFileSync(fd, "utf8"));
+    if (!isObject(data) || Object.keys(data).length !== 2 || data.format !== 1 ||
+        typeof data.cli_entry !== "string" || !path.isAbsolute(data.cli_entry)) {
+      throw new Error("invalid MMX launch configuration");
+    }
+    return data.cli_entry;
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+function resolveLaunch(env = process.env, platform = process.platform, options = {}) {
+  const pathEnv = env[envKey(env, "PATH", platform)] || "";
+  const pathMmx = findMmx(platform, pathEnv);
+  const resolution = { source: null, path_launcher: null, audited_entry: null, bypassed: false, roots: [] };
+
+  const selectedLaunch = (value, source) => {
+    resolution.source = source;
+    const explicit = explicitAuditedEntry(value);
+    if (!explicit) {
+      resolution.audited_entry = value;
+      return { ok: false, reason: "unverified_native_entry", resolution,
+        detail: "The selected MMX entry does not exist or is not readable." };
+    }
+    resolution.audited_entry = explicit.entry;
+    const verdict = verifyAuditedEntry(explicit);
+    if (!verdict.ok) {
+      return { ok: false, reason: "unverified_native_entry", resolution,
+        detail: "The selected MMX entry does not match an audited mmx-cli version and SHA-256." };
+    }
+    return finishLaunch({ cmd: process.execPath, argsPrefix: [verdict.entry], shell: false }, env, verdict, resolution);
+  };
+  const explicitValue = options.explicitEntry ?? env.MMX_CLI_ENTRY;
+  if (typeof explicitValue === "string" && explicitValue !== "") return selectedLaunch(explicitValue, "explicit");
+
+  if (pathMmx && !pathMmx.unsafe && pathMmx.argsPrefix.length === 1) {
+    const pkg = mmxPackageEntry(pathMmx.argsPrefix[0]);
+    if (pkg) {
+      const verdict = verifyAuditedEntry(pkg);
+      if (verdict.ok) {
+        resolution.source = "path";
+        resolution.audited_entry = verdict.entry;
+        return finishLaunch(pathMmx, env, verdict, resolution);
+      }
+      // The PATH entry is the audited package but its content does not match
+      // the reviewed digest. That is an entry problem, not a launcher problem.
+      resolution.audited_entry = verdict.entry ?? pkg.entry;
+      return { ok: false, reason: "unverified_native_entry", resolution,
+        detail: "The mmx-cli package entry on PATH does not match the reviewed SHA-256." };
+    }
+  }
+
+  let configuredValue;
+  try { configuredValue = configuredMacEntry(env, platform); }
+  catch {
+    return { ok: false, reason: "invalid_launch_config", resolution,
+      detail: "Check the owner-only Decision Algorithm/mmx-launch.json for a valid audited cli_entry." };
+  }
+  if (configuredValue) return selectedLaunch(configuredValue, "mac_config");
+
+  resolution.path_launcher = pathMmx ? pathMmx.cmd : null;
+  if (env.MMX_REQUIRE_PATH_LAUNCHER === "1") {
+    return { ok: false, reason: "unverified_launcher", resolution,
+      detail: "MMX_REQUIRE_PATH_LAUNCHER=1 forbids the audited-package fallback; only the entry found on PATH may run." };
+  }
+
+  for (const root of auditedPackageRoots(env, platform)) {
+    resolution.roots.push(root);
+    const verdict = auditedPackageCandidate(root);
+    if (!verdict) continue;
+    // Only a launcher that demonstrably runs this audited entry may be
+    // bypassed. Anything else on PATH stays untouched.
+    if (!launcherTargetsAudited(resolution.path_launcher, verdict, platform)) continue;
+    if (egressEnvironmentPresent(env, platform) && env.MMX_ALLOW_LAUNCHER_BYPASS !== "1") {
+      return { ok: false, reason: "launcher_environment_differs", resolution,
+        detail: "The launcher may neutralise proxy or base-URL variables that the audited entry would inherit. Set MMX_ALLOW_LAUNCHER_BYPASS=1 to accept the difference, or run the launcher by putting its npm bin first on PATH." };
+    }
+    resolution.source = "audited_package_fallback";
+    resolution.audited_entry = verdict.entry;
+    resolution.bypassed = true;
+    return finishLaunch({ cmd: process.execPath, argsPrefix: [verdict.entry], shell: false }, env, verdict, resolution);
+  }
+
+  return {
+    ok: false,
+    reason: pathMmx ? "unverified_launcher" : "cli_missing",
+    resolution,
+    detail: pathMmx
+      ? "The first mmx on PATH is not an audited mmx-cli package entry, and no audited install that this launcher runs was found."
+      : "No mmx executable was found on PATH.",
+  };
+}
+
+// The audited entry still has to run under the fetch guard; a guard that
+// cannot be prepared keeps the call closed.
+function finishLaunch(mmx, env, verdict, resolution) {
+  const launch = cliLaunch(mmx, env);
+  if (!["preloaded", "proxy_budgeted"].includes(launch.fetch_timeout_guard)) {
+    return { ok: false, reason: launch.fetch_timeout_guard, resolution,
+      detail: `The audited entry was found, but the fetch guard could not be prepared (${launch.fetch_timeout_guard}).` };
+  }
+  return { ok: true, reason: null, mmx, launch, resolution, entry_sha256: verdict.digest, cli_version: verdict.version };
+}
+
+function resolveBudgetLaunch(env, options = {}) {
+  try {
+    return resolveLaunch(env, process.platform, options);
+  } catch { return { ok: false, reason: "native_budget_unavailable", resolution: null }; }
+}
+
+function preflightRequestBudget(env = process.env, options = {}) {
+  try { validateInstall(env); }
+  catch { return { ok: false, reason: "install_mismatch", detail: "MMX managed files failed verification.", launch_resolution: null }; }
+  const result = resolveBudgetLaunch(env, options);
+  if (!result.ok) return { ok: false, reason: result.reason, detail: result.detail ?? null, launch_resolution: result.resolution ?? null };
+  return { ok: true, reason: null, entry_sha256: result.entry_sha256, cli_version: result.cli_version,
+    launch_resolution: result.resolution, fetch_timeout_guard: result.launch.fetch_timeout_guard,
+    base_url_env: result.launch.base_url_env };
 }
 
 // Windows environment names are case-insensitive, but a copied environment
@@ -503,12 +804,13 @@ function configProxy(env, platform) {
   } catch { return false; }
 }
 
-// mmx-cli exits with code 6 ("Network request failed.") when fetch itself
-// fails, which is also how Node's 300 s header and body limits surface.
+// Legacy launch records indicate a local 300-second cap. Keep the diagnostic
+// for those callers, but don't imply that a budgeted path hit a fixed cap.
 function withFetchLimitHint(result, elapsedMs) {
   if (result.status !== "api_error" || result.exit_code !== 6 || !(elapsedMs >= FETCH_LIMIT_MS - 5000) || result.hint) return result;
+  if (telemetry.fetch_timeout_guard === "proxy_budgeted" || telemetry.fetch_timeout_guard === "preloaded") return result;
   return { ...result,
-    hint: "The CLI reported a network failure after about 300 s or more, consistent with (but not proof of) the Node fetch header/body limit. fetch_timeout_guard reports initialization or a known limitation; an environment or mmx config proxy may replace the dispatcher." };
+    hint: "The CLI reported a network failure after about 300 s or more. Node's fetch drops a reply whose headers or body stall for 300 s; fetch_timeout_guard shows whether this wrapper lifted that limit, and a proxy from the environment or the mmx config keeps it." };
 }
 
 // Scheme and host only: never echo credentials, query strings, or path
@@ -536,6 +838,46 @@ function withHttpHint(result, ...bodies) {
     hint: "HTTP 404 from the MiniMax endpoint. mmx-cli appends /anthropic/v1/messages to its base URL; if this repeats, check that --base-url, MINIMAX_BASE_URL or the mmx config base_url does not already end in /v1." };
 }
 
+function readNativeRecord(claim, suffix) {
+  try { return JSON.parse(fs.readFileSync(claim + suffix, "utf8")); } catch { return null; }
+}
+
+function readNativeDiagnostic(claim) {
+  const http = readNativeRecord(claim, ".http");
+  const status = http?.http_status;
+  const seconds = http?.retry_after_seconds;
+  return {
+    http_status: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
+    provider_error_code: providerCode(readNativeRecord(claim, ".code")),
+    retry_after_present: http?.retry_after_present === true,
+    retry_after_seconds: Number.isSafeInteger(seconds) && seconds >= 0 ? seconds : null,
+  };
+}
+
+function withProviderFailure(result, claim, out, err) {
+  if (result.status === "ok") return result;
+  const native = readNativeDiagnostic(claim);
+  const envelope = parseUpstream(out || err);
+  const code = native.provider_error_code ?? providerCode(envelope?.base_resp?.status_code) ??
+    (result.code === result.exit_code ? null : providerCode(result.code));
+  const status = native.http_status >= 400 ? native.http_status : result.http_status ?? native.http_status;
+  let cause = result.quota_cause;
+  if (status === 429 || result.status === "quota_error") {
+    const upstreamCause = quotaCause(code);
+    if (upstreamCause !== "unspecified") cause = upstreamCause;
+    else if ((!cause || cause === "unspecified") && status === 429) cause = "rate_limit";
+  }
+  const kind = status === 429 && result.status === "api_error" ? "quota_error" : result.status;
+  const retryable = kind === "quota_error" ? cause === "rate_limit" :
+    kind === "auth_error" ? false : null;
+  const failure = { ...native, http_status: status, provider_error_code: code, retryable };
+  const reply = { ...result, status: kind, provider_failure: failure };
+  if (cause) reply.quota_cause = cause;
+  // Keep the legacy field and 404-specific hint for existing callers.
+  if (status === 404 && kind === "api_error") return withHttpHint(reply, { error: { message: "HTTP 404" } });
+  return reply;
+}
+
 // The CLI can emit diagnostic lines before its sole JSON envelope. Avoid
 // interpreting a JSON string, array, or an embedded object as a response.
 function parseUpstream(raw) {
@@ -555,29 +897,46 @@ function readInput(file, label) {
   try {
     if (!fs.statSync(file).isFile()) throw new Error();
     raw = fs.readFileSync(file);
-    if (label === "prompt" && process.env.ZMX_BATCH_ATTEMPT_ID) telemetry.batch_material_sha256 = createHash("sha256").update(raw).digest("hex");
   } catch { usageError(`${label} file is not a readable regular file`); }
   if ((raw[0] === 0xff && raw[1] === 0xfe) || (raw[0] === 0xfe && raw[1] === 0xff) || raw.includes(0)) {
     throw Object.assign(new Error(), { envelope: { status: "unsupported_encoding", error: `${label} must be UTF-8.` } });
   }
-  try { return new TextDecoder("utf-8", { fatal: true }).decode(raw); }
+  try { return { raw, text: new TextDecoder("utf-8", { fatal: true }).decode(raw) }; }
   catch {
     throw Object.assign(new Error(), { envelope: { status: "unsupported_encoding", error: `${label} must be valid UTF-8.` } });
   }
 }
 
-function apiFailure(exitCode, code) {
+// Only copy fixed categories into receipts. The native CLI's message/hint may
+// include upstream text or identifiers; its exit code 4 combines several causes.
+function quotaCause(code, nativeMessage) {
+  if ([1008, 2053].includes(code)) return "insufficient_balance_or_credit";
+  if (code === 402) return "billing_or_quota_unspecified";
+  if (code === 2056) return "plan_window_exhausted";
+  if ([1002, 1045].includes(code)) return "rate_limit";
+  if ([1028, 1030].includes(code)) return "quota_exhausted";
+  if ([2061, 2068].includes(code)) return "model_not_in_plan";
+  if (typeof nativeMessage !== "string") return "unspecified";
+  if (nativeMessage.startsWith("Quota or balance exhausted.")) return "billing_or_quota_unspecified";
+  if (nativeMessage.startsWith("Quota exhausted.")) return "quota_exhausted";
+  if (nativeMessage.startsWith("This model is not available on your current ")) return "model_not_in_plan";
+  return "unspecified";
+}
+
+function apiFailure(exitCode, code, nativeMessage) {
   const result = { status: "api_error", exit_code: exitCode, code };
-  if (exitCode === 3 || [3, 401, 403].includes(code)) {
+  if (exitCode === 3 || (exitCode !== 4 && [3, 401, 403].includes(code))) {
     return { ...result, status: "auth_error",
       error: "MMX authentication failed. Run `mmx auth login` locally, then retry." };
   }
-  if (exitCode === 4 || [429, 1028, 1030].includes(code)) {
-    return { ...result, status: "quota_error", error: "MMX quota or rate limit blocked the request." };
+  const quota = quotaCause(code, nativeMessage);
+  if (exitCode === 4 || code === 429 || quota !== "unspecified") {
+    return { ...result, status: "quota_error", quota_cause: quota,
+      error: "MMX quota or rate limit blocked the request." };
   }
   if (exitCode === 5 || [408, 504].includes(code)) {
     return { ...result, status: "timeout", error: "The MMX CLI reported a request timeout.",
-      note: "Inspect the fixed CLI, guard initialization, proxy and deadline evidence before another attempt. An uncertain request must not be automatically replayed." };
+      note: "Retry with a larger --timeout/--wrap-timeout pair if the prompt is large." };
   }
   if (exitCode === 130) {
     return { ...result, status: "cancelled", error: "The MMX CLI was interrupted." };
@@ -590,8 +949,15 @@ function schemaFailure(exitCode, note) {
 }
 
 function classifyReply(out, err, exitCode) {
-  if ([3, 4, 5, 130].includes(exitCode)) return apiFailure(exitCode, null);
+  if ([3, 5, 130].includes(exitCode)) return apiFailure(exitCode, null);
   const body = parseUpstream(out || err);
+  if (exitCode === 4) {
+    // CLIError.toJSON() uses its own process exit code as error.code.
+    // Preserve the prior public code=null in that case, even with a subtype.
+    const number = body?.base_resp?.status_code ?? body?.error?.code;
+    const code = Number.isSafeInteger(number) && number !== 4 ? number : null;
+    return apiFailure(exitCode, code, body?.error?.message);
+  }
   if (body === undefined) {
     return { status: out ? "invalid_json" : "empty_stdout", exit_code: exitCode };
   }
@@ -626,6 +992,8 @@ function classifyReply(out, err, exitCode) {
     model: body.model, model_identity_source: "response.model",
     stop_reason: body.stop_reason, complete: !truncated, truncated,
     input_tokens: tokenCount(body.usage?.input_tokens), output_tokens: tokenCount(body.usage?.output_tokens),
+    cache_read_input_tokens: tokenCount(body.usage?.cache_read_input_tokens),
+    cache_creation_input_tokens: tokenCount(body.usage?.cache_creation_input_tokens),
   };
   const contentBlockTypes = body.content.map(block => block.type);
   if (!text.trim()) {
@@ -653,30 +1021,62 @@ function classifyReply(out, err, exitCode) {
   return result;
 }
 
+function acquireReleaseLease() {
+  const root = path.resolve(__dirname, "../..");
+  if (fs.existsSync(path.join(root, ".zmx-release"))) {
+    require("../../zcode-mmx-review/scripts/release-lease.js").acquire(root);
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.length === 1 && argv[0] === "--version") {
     process.stdout.write(`mmx-chat ${VERSION}\n`);
     return;
   }
+  // --preflight resolves the native entry and reports it without touching the
+  // network or spending a request, so a host can check the runtime first. It
+  // is only recognised in a flag position; a value that looks like it stays a
+  // usage error.
   const options = new Map();
-  for (let i = 0; i < argv.length; i += 2) {
-    const flag = argv[i] === "-m" ? "--model" : argv[i];
+  let preflightOnly = false;
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === "--preflight") { preflightOnly = true; continue; }
+    const flag = token === "-m" ? "--model" : token;
     if (!["--prompt-file", "--system-file", "--model", "--max-tokens", "--profile-file",
-          "--timeout", "--wrap-timeout", "--expected-cli-version"].includes(flag)) {
+          "--timeout", "--wrap-timeout", "--observed-input-file", "--native-request-limit",
+          "--cli-entry"].includes(flag)) {
       usageError("Unknown MMX wrapper option.");
     }
-    if (i + 1 >= argv.length || !argv[i + 1] || argv[i + 1].startsWith("--") || options.has(flag)) {
-      usageError(`${flag} requires exactly one value.`);
-    }
-    options.set(flag, argv[i + 1]);
+    if (i + 1 >= argv.length) usageError(`${flag} requires exactly one value.`);
+    const value = argv[++i];
+    if (!value || value.startsWith("--")) usageError(`${flag} requires exactly one value.`);
+    if (options.has(flag)) usageError(`${flag} requires exactly one value.`);
+    options.set(flag, value);
   }
   const promptFile = options.get("--prompt-file");
-  if (!promptFile) usageError("--prompt-file is required");
+  if (!preflightOnly && !promptFile) usageError("--prompt-file is required");
+  const limitArg = options.get("--native-request-limit") ?? "1";
+  if (!/^[1-3]$/.test(limitArg)) usageError("--native-request-limit accepts 1, 2 or 3.");
+  const requestLimit = Number(limitArg);
 
+  const explicitEntry = options.get("--cli-entry") ?? null;
+  if (preflightOnly) {
+    const report = preflightRequestBudget(process.env, { explicitEntry });
+    telemetry.launch_resolution = report.launch_resolution ?? null;
+    emit({ status: report.ok ? "preflight_ok" : "preflight_failed", ...report });
+    process.exitCode = report.ok ? 0 : 1;
+    return;
+  }
+  try { acquireReleaseLease(); }
+  catch (error) {
+    fail({ status: error.reason ?? "release_state_invalid", error: "Managed review release is unavailable." });
+    return;
+  }
   try { validateInstall(); }
   catch {
-    fail({ status: "install_mismatch", error: "MMX managed release is missing, inactive, or inconsistent. Run cross-validation doctor." });
+    fail({ status: "install_mismatch", error: "MMX managed files failed verification. Run mmx-chat.js --preflight." });
     return;
   }
 
@@ -692,6 +1092,10 @@ async function main() {
   if ((maxTokensArg !== undefined && !/^\d+$/.test(maxTokensArg)) || !positiveInteger(maxTokens)) {
     usageError("--max-tokens must be a positive integer.");
   }
+  if (maxTokens > profile.max_tokens || maxTokens > 524288) {
+    usageError("Output tokens must fit both the configured profile and the 524288-token native limit.");
+  }
+  const wireMaxTokens = model === "MiniMax-M4" ? Math.min(maxTokens, M4_MAX_OUTPUT_TOKENS) : maxTokens;
   const requestTimeout = timeoutArgument(options.get("--timeout"))
     ?? timeoutOverride("MMX_CHAT_REQ_TIMEOUT", profile.request_timeout_seconds);
   const wrapperTimeout = timeoutArgument(options.get("--wrap-timeout"))
@@ -699,76 +1103,44 @@ async function main() {
   if (wrapperTimeout <= requestTimeout) {
     usageError("The wrapper timeout must exceed the request timeout.");
   }
-  if (requestTimeout > MAX_TIMER_SEC || wrapperTimeout > MAX_TIMER_SEC) {
-    usageError("Timeouts must fit the Node timer range.");
+  if (requestTimeout > MAX_TIMEOUT_SEC || wrapperTimeout > MAX_TIMEOUT_SEC) {
+    usageError(`Effective request and wrapper timeouts must not exceed ${MAX_TIMEOUT_SEC} seconds.`);
   }
+  telemetry.request_timeout_seconds = requestTimeout;
+  telemetry.wrapper_timeout_seconds = wrapperTimeout;
 
-  telemetry.effective_request_timeout_ms = requestTimeout * 1000;
-  telemetry.effective_wrapper_timeout_ms = wrapperTimeout * 1000;
-  // The cleanup timer is a grace deadline, not a guarantee of remote termination.
-  // On Windows each synchronous taskkill invocation also has its own 2s bound.
-  telemetry.effective_cleanup_timeout_ms = 4000;
-  const prompt = readInput(promptFile, "prompt");
+  const { raw: promptBytes, text: prompt } = readInput(promptFile, "prompt");
   if (!prompt.length) usageError("prompt file is empty");
-  if (process.env.ZMX_BATCH_ATTEMPT_ID) {
-    telemetry.batch_attempt_id = process.env.ZMX_BATCH_ATTEMPT_ID;
-    if (!/^[a-f0-9-]{36}$/.test(telemetry.batch_attempt_id) ||
-        telemetry.batch_material_sha256 !== process.env.ZMX_BATCH_MATERIAL_SHA256 ||
-        telemetry.batch_config_sha256 !== process.env.ZMX_BATCH_CONFIG_SHA256) usageError("batch snapshot binding mismatch");
-  }
-  if (batchCancelled()) { fail({ status: "cancelled", complete: false }); return; }
   const systemFile = options.get("--system-file");
-  const system = systemFile ? readInput(systemFile, "system") : "";
-  const mmx = findMmx();
-  if (!mmx) {
+  const system = systemFile ? readInput(systemFile, "system").text : "";
+  const policy = resolveBudgetLaunch(process.env, { explicitEntry });
+  telemetry.launch_resolution = policy.resolution ?? null;
+  if (policy.reason === "cli_missing") {
     fail({ status: "cli_missing", error: "mmx CLI not found on PATH." });
     return;
   }
-  if (mmx.unsafe) usageError("Unsafe cmd.exe batch path. Use a resolvable npm shim.");
-  // The contract binds the file that is actually launched: the package entry
-  // for a shim or a linked launcher, the launcher itself for a custom one.
-  const fixtureRefusal = process.env.ZMX_OFFLINE_FIXTURE === "1"
-    ? fixtureCliRefusal(mmx.argsPrefix.length ? mmx.argsPrefix[0] : mmx.cmd) : null;
-  if (fixtureRefusal) { fail(fixtureRefusal); return; }
-  const launch = cliLaunch(mmx);
-  telemetry.cli_identity = launch.cli_identity;
-  telemetry.provider_internal_retry = "NOT_EVALUATED";
-  const expectedVersion = options.get("--expected-cli-version");
-  if (expectedVersion !== undefined && !/^\d+\.\d+\.\d+$/.test(expectedVersion)) usageError("--expected-cli-version must be an exact numeric semver.");
-  if (expectedVersion !== undefined && launch.cli_identity.version !== expectedVersion) {
-    fail({ status: "cli_version_mismatch", expected_cli_version: expectedVersion, error: "The installed CLI could not be matched to the requested fixed version; no request was sent." });
+  telemetry.native_request_budget = { scope: "native_fetch", limit: requestLimit, attempts: 0, blocked: false, verified: false,
+    max_output_tokens: maxTokens, output_limit_verified: false };
+  if (!policy.ok) {
+    fail({ status: "native_budget_unavailable", reason: policy.reason,
+      detail: policy.detail ?? null,
+      error: "Choose an audited mmx-cli npm entry: put its npm bin first on PATH, pass --cli-entry <path to dist/mmx.mjs>, or set MMX_CLI_ENTRY." });
     return;
   }
+  const { mmx, launch } = policy;
+  delete launch.env.ZMX_RELEASE_LEASE;
+  delete launch.env.MMX_CHAT_KEY_RECORD;
+  const pool = requestLimit > 1 ? readKeyPool(launch, requestLimit) : [];
+  if (requestLimit > 1) telemetry.key_failover = {
+    source: pool.length ? "macos_keychain" : "saved_login",
+    attempts: [],
+  };
+  telemetry.native_request_budget.entry_sha256 = policy.entry_sha256;
+  telemetry.native_request_budget.cli_version = policy.cli_version;
   telemetry.fetch_timeout_guard = launch.fetch_timeout_guard;
   telemetry.base_url_env = launch.base_url_env;
-  // What the guard label does and does not mean. An acknowledgement only shows
-  // that a global dispatcher was installed before the CLI entry ran. It does
-  // not show that any request used it: with an environment proxy, Node may
-  // install EnvHttpProxyAgent after the preload (version dependent), and the
-  // CLI may install a dispatcher of its own.
-  telemetry.fetch_guard_detail = {
-    scope: "initialization_only",
-    node: process.version,
-    proxy_sources: {
-      environment: PROXY_VARIABLES.some(name => process.env[name]),
-      mmx_config: configProxy(process.env, process.platform),
-      node_env_proxy: Boolean(process.env.NODE_USE_ENV_PROXY) || process.execArgv.includes("--use-env-proxy"),
-    },
-    initialized: "not_selected",
-    request_path_verified: false,
-    note: "A preload acknowledgement is not evidence that requests were protected from the 300 s header/body limit. Verify per Node version and proxy configuration with a controlled local service and dispatch tracing.",
-  };
 
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mmx-chat-"));
-  let guardStatusFile = null;
-  if (["preloaded", "proxy_limited"].includes(launch.fetch_timeout_guard)) {
-    guardStatusFile = path.join(tempDir, "fetch-guard-status");
-    tempFiles.add(guardStatusFile);
-    // Remove differently-cased inherited keys on Windows before assigning the
-    // private acknowledgement path owned by this invocation.
-    delete launch.env[envKey(launch.env, "MMX_CHAT_FETCH_GUARD_STATUS", process.platform)];
-    launch.env.MMX_CHAT_FETCH_GUARD_STATUS = guardStatusFile;
-  }
   const messages = [];
   if (system.trim()) messages.push({ role: "system", content: system });
   messages.push({ role: "user", content: prompt });
@@ -776,70 +1148,72 @@ async function main() {
   try { fs.writeFileSync(messagesFd, JSON.stringify(messages)); }
   finally { fs.closeSync(messagesFd); }
 
-  const chatArgs = ["text", "chat", "--messages-file", path.join(tempDir, "messages.json")];
+  const messagesPath = path.join(tempDir, "messages.json");
+  const observation = options.get("--observed-input-file");
+  if (observation) {
+    const delivered = JSON.parse(fs.readFileSync(messagesPath, "utf8"));
+    if (system || delivered.length !== 1 || delivered[0].role !== "user" || delivered[0].content !== prompt) {
+      usageError("A review observation requires one complete user message.");
+    }
+    fs.writeFileSync(observation, JSON.stringify({
+      side: "mmx", argv, env_keys: Object.keys(process.env).sort(),
+      prompt_file_b64: promptBytes.toString("base64"),
+      delivery: { method: "messages-file", prompt_sha256: createHash("sha256").update(delivered[0].content).digest("hex") },
+    }) + "\n", { mode: 0o600, flag: "wx" });
+  }
+  const chatArgs = ["text", "chat", "--messages-file", messagesPath];
   if (model !== null) chatArgs.push("--model", model);
-  chatArgs.push("--max-tokens", String(maxTokens), "--output", "json", "--non-interactive", "--no-color",
+  chatArgs.push("--max-tokens", String(wireMaxTokens), "--output", "json", "--non-interactive", "--no-color",
     "--timeout", String(requestTimeout));
   if (mmx.shell && ![mmx.cmd, ...chatArgs].every(safeCmdArgument)) {
     usageError("cmd.exe cannot safely represent the CLI path or arguments.");
   }
-  if (batchCancelled()) { fail({ status: "cancelled", complete: false }); return; }
-  const requestStarted = Date.now();
-  const chat = await runCmd(mmx.cmd, [...launch.argsPrefix, ...chatArgs], wrapperTimeout, mmx.shell, launch.env);
-  const elapsedMs = Date.now() - requestStarted;
-  for (const key of ["observed_exit_code", "observed_signal", "local_process_exit_observed", "local_tree_cleanup", "execution_ms", "cleanup_ms"]) telemetry[key] = chat[key];
-  if (chat.kind === "timeout") {
-    telemetry.timeout_origin = "wrapper";
-    telemetry.diagnosis_confidence = "observed";
-  }
-  if (guardStatusFile) {
-    let initialized = false;
+  // Opt-in rollout: the global provider slot serializes independent sessions
+  // on this host. Until Windows and macOS native deployments are validated,
+  // existing installations retain their current parallel behavior.
+  const slotEnabled = process.env.MMX_GLOBAL_SLOT === "1";
+  const slotAbort = new AbortController();
+  let providerSlot = null;
+  if (slotEnabled) {
+    // The optional extension is not required for legacy managed-install
+    // validation fixtures or for hosts that have not enabled provider slots.
+    let acquireMmxSlot;
+    try { ({ acquireMmxSlot } = require("./mmx-provider-slot.js")); }
+    catch {
+      fail({ status: "slot_unavailable", code: "MMX_SLOT_MODULE_MISSING",
+        error: "MMX global slot module is missing; no upstream request was made." });
+      return;
+    }
+    cancelCurrentRequest = () => slotAbort.abort();
     try {
-      initialized = fs.lstatSync(guardStatusFile).isFile() && fs.readFileSync(guardStatusFile, "utf8") === "applied\n";
-    } catch {}
-    telemetry.fetch_guard_detail.initialized = initialized ? "acknowledged" : "not_confirmed";
-    if (!initialized) {
-      telemetry.fetch_timeout_guard = "preload_failed";
-      if (chat.kind === "closed") {
-        fail({ status: "guard_error", exit_code: chat.code,
-          error: "MMX fetch timeout guard initialization could not be confirmed." });
-        return;
-      }
+      providerSlot = await acquireMmxSlot({ signal: slotAbort.signal });
+    } catch (error) {
+      cancelCurrentRequest = null;
+      const status = error.code === "MMX_SLOT_CANCELLED" ? "cancelled" : "slot_unavailable";
+      fail({ status, code: error.code || "MMX_SLOT_IO", error: "MMX provider slot unavailable; no upstream request was made." });
+      return;
+    }
+    cancelCurrentRequest = null;
+    telemetry.provider_slot = "acquired";
+    telemetry.provider_slot_wait_ms = providerSlot.waited_ms;
+    if (slotAbort.signal.aborted) {
+      releaseProviderSlot(providerSlot);
+      fail({ status: "cancelled", code: "MMX_SLOT_CANCELLED" });
+      return;
     }
   }
-  if (chat.kind !== "closed") {
-    const status = chat.kind === "spawn_error" ? "api_error" : chat.kind;
-    fail({
-      status, exit_code: chat.code,
-      ...(chat.termination_failed ? { termination_warning: "Process-tree termination could not be confirmed." } : {}),
-    });
-    return;
-  }
-
-  if (chat.observed_signal !== null) {
-    fail({ status: "child_error", exit_code: chat.code });
-    return;
-  }
-  let out;
-  let err;
+  let completed;
   try {
-    const decoder = new TextDecoder("utf-8", { fatal: true });
-    out = decoder.decode(fs.readFileSync(path.join(tempDir, "stdout"))).trim();
-    // Upstream writes its structured errors to stderr when stdout is empty.
-    err = out ? "" : decoder.decode(fs.readFileSync(path.join(tempDir, "stderr"))).trim();
-  } catch (error) {
-    fail({ status: error instanceof TypeError ? "invalid_json" : "capture_error", exit_code: chat.code });
-    return;
+    completed = await runChatAttempts({
+      mmx, launch, chatArgs, requestTimeout, wrapperTimeout, wireMaxTokens, providerSlot, pool,
+    });
+  } finally {
+    if (providerSlot) {
+      if (!completed || completed.terminationUnconfirmed) telemetry.provider_slot = "held_for_recovery";
+      else releaseProviderSlot(providerSlot, completed.result.exit_code);
+    }
   }
-  const result = withFetchLimitHint(classifyReply(out, err, chat.code), elapsedMs);
-  if (result.status === "timeout") {
-    // The CLI reports a timeout; the underlying HTTP/remote cause is not proven.
-    telemetry.timeout_origin = "cli_request";
-    telemetry.diagnosis_confidence = "inferred";
-  } else if (result.status === "ok" || result.http_status === 404) {
-    telemetry.timeout_origin = "none";
-    telemetry.diagnosis_confidence = "observed";
-  }
+  const { result } = completed;
   if (result.http_status === 404 && launch.base_url !== null) {
     result.base_url_env_value = displayUrl(launch.base_url);
   }
@@ -847,10 +1221,191 @@ async function main() {
   else fail(result);
 }
 
+function readKeyPool(launch, limit) {
+  if (process.platform !== "darwin" || launch.env.MMX_KEY_POOL === "0" || launch.env.MMX_CONFIG_DIR) return [];
+  try {
+    const keychain = path.join(os.userInfo().homedir, "Library", "Keychains", "login.keychain-db");
+    const item = spawnSync("/usr/bin/security", [
+      "find-generic-password", "-s", "io.mmx.cli.text-failover", "-a", "key-pool", "-w", keychain,
+    ], { encoding: "utf8", timeout: 8000, maxBuffer: 8192, stdio: ["ignore", "pipe", "pipe"] });
+    if (item.status !== 0) return [];
+    return parseKeyPool(item.stdout).filter(row =>
+      (!launch.env.MINIMAX_REGION || row.region === launch.env.MINIMAX_REGION) &&
+      (launch.base_url === null || row.origin === launch.base_url.replace(/\/$/, ""))
+    ).slice(0, limit);
+  } catch { return []; }
+}
+
+function readReservation(claim, wireMaxTokens) {
+  try {
+    const value = fs.readFileSync(claim, "utf8");
+    const allowed = Number(value.trim());
+    if (!positiveInteger(allowed) || allowed > wireMaxTokens || value !== String(allowed) + "\n") throw new Error();
+    return allowed;
+  } catch (error) {
+    if (error.code === "ENOENT") return 0;
+    return null;
+  }
+}
+
+function guardApplied(file) {
+  try { return fs.lstatSync(file).isFile() && fs.readFileSync(file, "utf8") === "applied\n"; }
+  catch { return false; }
+}
+
+async function runNativeAttempt({ mmx, launch, chatArgs, requestSeconds, wrapperSeconds,
+    wireMaxTokens, providerSlot, credential, prefix }) {
+  const budget = telemetry.native_request_budget;
+  const claim = path.join(tempDir, prefix + "model-fetch.claim");
+  const guard = path.join(tempDir, prefix + "fetch-guard-status");
+  for (const suffix of ["", ".blocked", ".http", ".code", ".transport", ".response", ".stream-error"]) tempFiles.add(claim + suffix);
+  tempFiles.add(guard);
+  const args = [...chatArgs];
+  args[args.length - 1] = String(requestSeconds);
+  const childEnv = {
+    ...launch.env,
+    MMX_CHAT_NATIVE_CLAIM: claim,
+    MMX_CHAT_NATIVE_ENTRY_SHA256: budget.entry_sha256,
+    MMX_CHAT_NATIVE_MAX_TOKENS: String(wireMaxTokens),
+    MMX_CHAT_NATIVE_WAIT_MS: String(requestSeconds * 1000),
+    MMX_CHAT_FETCH_GUARD_STATUS: guard,
+  };
+  if (credential) {
+    childEnv.MMX_CHAT_KEY_RECORD = JSON.stringify([{ key: credential.key, region: credential.region }]);
+  }
+  const started = Date.now();
+  const chat = await runCmd(mmx.cmd, [...launch.argsPrefix, ...args], wrapperSeconds, mmx.shell,
+    childEnv, Boolean(providerSlot), prefix);
+  const transport = readNativeRecord(claim, ".transport");
+  const observed = readNativeRecord(claim, ".response");
+  if (observed && ["sse", "json", "other"].includes(observed.format) &&
+      Number.isSafeInteger(observed.headers_ms) && observed.headers_ms >= 0) {
+    telemetry.wire_response = { format: observed.format, headers_ms: observed.headers_ms };
+  } else {
+    delete telemetry.wire_response;
+  }
+  const streamError = readNativeRecord(claim, ".stream-error");
+  delete telemetry.stream_error_detail;
+  delete telemetry.stream_failure;
+  if (streamError) {
+    const { isStreamDetail, isStreamPhase } = require("./mmx-message-stream.js");
+    const detail = streamError.detail ?? streamError;
+    if (isStreamDetail(detail)) {
+      telemetry.stream_error_detail = detail;
+      if (isStreamPhase(streamError.phase)) telemetry.stream_failure = {
+        phase: streamError.phase, provider_error_code: providerCode(streamError.provider_error_code),
+      };
+    }
+  }
+  const wireLimit = readReservation(claim, wireMaxTokens);
+  const guarded = guardApplied(guard);
+  const details = { outcome: readNativeDiagnostic(claim), wireLimit, chat, transport };
+  const failAttempt = (status, error) => ({ ...details, result: { status, exit_code: chat.code, error } });
+  budget.verified = guarded && !chat.termination_failed;
+  if (wireLimit === null) {
+    budget.attempts = null;
+    return failAttempt("native_budget_unverified", "Unreadable native request budget record.");
+  }
+  if (wireLimit > 0) {
+    budget.attempts += 1;
+    budget.wire_max_output_tokens = Math.max(budget.wire_max_output_tokens ?? 0, wireLimit);
+    budget.output_limit_verified = true;
+  }
+  if (fs.existsSync(claim + ".blocked")) {
+    budget.blocked = true;
+    return failAttempt("native_budget_exceeded", "The native model fetch exceeded the authorized request count or output token limit.");
+  }
+  if (!guarded) {
+    telemetry.fetch_timeout_guard = "preload_failed";
+    if (chat.kind === "closed") return failAttempt("guard_error", "MMX fetch timeout guard initialization could not be confirmed.");
+  }
+  if (chat.kind !== "closed") {
+    const status = chat.kind === "spawn_error" ? "api_error" : chat.kind;
+    return { ...details, result: withProviderFailure({
+      status, exit_code: chat.code,
+      ...(chat.termination_failed ? { termination_warning: "Process-tree termination could not be confirmed." } : {}),
+    }, claim, "", "") };
+  }
+  if (wireLimit && (transport || streamError)) {
+    // A partial response cannot establish a terminal 429 or a valid answer.
+    const deadline = transport?.classification === "request_deadline";
+    return { ...details, result: {
+      status: deadline ? "timeout" : "api_error", exit_code: chat.code,
+      error: deadline ? "The MMX native request reached its deadline." : "The model response could not be verified.",
+      provider_failure: { ...details.outcome, retryable: false },
+    } };
+  }
+  let out;
+  let err;
+  try {
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    out = decoder.decode(fs.readFileSync(path.join(tempDir, prefix + "stdout"))).trim();
+    err = out ? "" : decoder.decode(fs.readFileSync(path.join(tempDir, prefix + "stderr"))).trim();
+    if (credential && (out.includes(credential.key) || err.includes(credential.key))) {
+      return failAttempt("api_error", "MMX output contained a credential and was suppressed.");
+    }
+  } catch (error) {
+    return failAttempt(error instanceof TypeError ? "invalid_json" : "capture_error");
+  }
+  const result = withProviderFailure(withFetchLimitHint(classifyReply(out, err, chat.code), Date.now() - started), claim, out, err);
+  if (result.status === "ok" && (!budget.verified || !wireLimit)) {
+    return failAttempt("native_budget_unverified", "A successful native model fetch could not be bound to this request budget.");
+  }
+  return { ...details, result };
+}
+
+async function runChatAttempts({ mmx, launch, chatArgs, requestTimeout, wrapperTimeout,
+    wireMaxTokens, providerSlot, pool }) {
+  const started = Date.now();
+  let attempt;
+  for (const [index, credential] of (pool.length ? pool : [null]).entries()) {
+    const elapsed = Date.now() - started;
+    const requestSeconds = requestTimeout - Math.ceil(elapsed / 1000);
+    if (index > 0 && requestSeconds < 1) break;
+    attempt = await runNativeAttempt({
+      mmx, launch, chatArgs, requestSeconds: index === 0 ? requestTimeout : requestSeconds,
+      wrapperSeconds: (wrapperTimeout * 1000 - elapsed) / 1000,
+      wireMaxTokens, providerSlot, credential, prefix: index === 0 ? "" : "attempt-" + (index + 1) + "-",
+    });
+    const { outcome, wireLimit, chat, result, transport } = attempt;
+    const rejection = telemetry.native_request_budget.verified && !telemetry.native_request_budget.blocked &&
+      wireLimit > 0 && chat.kind === "closed" && Number.isInteger(chat.code) && chat.code !== 0 &&
+      !["timeout", "cancelled", "invalid_json", "capture_error"].includes(result.status) &&
+      !transport && !telemetry.stream_error_detail ? keySwitchReason(outcome) : null;
+    if (credential) telemetry.key_failover.attempts.push({
+      key_index: credential.index, ...outcome, cli_exit_code: chat.code, rejection,
+      wire_max_output_tokens: wireLimit || null,
+    });
+    if (!rejection || index + 1 >= pool.length || finalEmitted) break;
+
+    // This Mac pool contains accounts with independent quotas. A 429 cooldown
+    // applies to the rejected account; each subsequent entry is tried once.
+    if (outcome.retry_after_present && outcome.http_status !== 429) {
+      const seconds = outcome.retry_after_seconds;
+      if (seconds === null || seconds + 1 >= requestTimeout - (Date.now() - started) / 1000) break;
+      if (seconds > 0) {
+        const wait = new AbortController();
+        cancelCurrentRequest = code => wait.abort(code);
+        try { await delay(seconds * 1000, undefined, { signal: wait.signal }); }
+        catch {
+          attempt.result = { status: "cancelled", exit_code: wait.signal.reason };
+          break;
+        } finally { cancelCurrentRequest = null; }
+      }
+    }
+  }
+  telemetry.elapsed_ms = Date.now() - started;
+  if (validTransportDiagnostic(attempt.transport)) telemetry.transport_diagnostic = attempt.transport;
+  else if (attempt.chat.kind === "timeout") {
+    telemetry.transport_diagnostic = { stage: "wrapper", classification: "wrapper_deadline" };
+  }
+  return { result: attempt.result, terminationUnconfirmed: attempt.chat.termination_failed };
+}
+
 if (require.main === module) {
   main().catch(error => {
     fail(error.envelope ?? { status: "api_error", exit_code: 1, code: null, error: "MMX wrapper failed locally." });
   }).finally(cleanup);
 } else {
-  module.exports = { safeCmdArgument, npmShimEntry, mmxPackageEntry, linkedEntry, cliLaunch, withFetchLimitHint, displayUrl, findMmx, terminateChildTree, systemTool };
+  module.exports = { safeCmdArgument, npmShimEntry, mmxPackageEntry, linkedEntry, cliLaunch, preflightRequestBudget, withFetchLimitHint, displayUrl, findMmx, terminateChildTree, resolveLaunch, resolveBudgetLaunch, auditedPackageRoots, auditedPackageCandidate, explicitAuditedEntry, verifyAuditedEntry, launcherTargetsAudited, npmBinCandidates, acquireReleaseLease };
 }

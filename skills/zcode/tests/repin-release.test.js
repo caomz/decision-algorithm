@@ -1,4 +1,5 @@
 "use strict";
+require("./support/env.js");
 // Offline tests for scripts/repin-release.js: which paths a re-pin puts in the
 // manifest, and that the wrapper's install check accepts the manifest after.
 const { test, after } = require("node:test");
@@ -8,14 +9,9 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
-const { cleanEnv } = require("./support/env.js");
 
 const skillDir = path.resolve(__dirname, "..");
 const MARKER = ".zcode-release.json";
-// Evaluation fixtures live beside the skill but are never release content:
-// evaluator snapshots deliberately omit them, so a manifest referencing them
-// would fail install verification on every such snapshot.
-const TEST_FIXTURES = ["test-prompts.json", "trigger-tests.json"];
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-repin-"));
 // Cleanup removes exactly what these tests created, one path at a time.
 const createdFiles = new Set();
@@ -80,13 +76,13 @@ function makeSkill({ leftOut = true } = {}) {
 }
 function runRepin(skill, ...args) {
   // The copy inside the skill runs with its default root.
-  const result = spawnSync(process.execPath, [path.join(skill, "scripts", "repin-release.js"), ...args], { encoding: "utf8", timeout: 15000, env: cleanEnv() });
+  const result = spawnSync(process.execPath, [path.join(skill, "scripts", "repin-release.js"), ...args], { encoding: "utf8", timeout: 15000 });
   const marker = path.join(skill, MARKER);
   if (fs.existsSync(marker)) createdFiles.add(marker);
   return { result, marker };
 }
 function installCheck(skill) {
-  return spawnSync(process.execPath, ["-e", `require(${JSON.stringify(path.join(skill, "scripts", "zcode-chat.js"))}).checkInstall();`], { encoding: "utf8", timeout: 15000, env: cleanEnv() });
+  return spawnSync(process.execPath, ["-e", `require(${JSON.stringify(path.join(skill, "scripts", "zcode-chat.js"))}).checkInstall();`], { encoding: "utf8", timeout: 15000 });
 }
 
 test("a re-pin of a fresh copy pins every skill file and repeats byte for byte", () => {
@@ -96,10 +92,9 @@ test("a re-pin of a fresh copy pins every skill file and repeats byte for byte",
   assert.equal(first.result.status, 0, first.result.stderr);
   const bytes = fs.readFileSync(first.marker, "utf8");
   const manifest = JSON.parse(bytes);
-  // Every release-type file of the skill must be pinned. Evaluation fixtures
-  // are the exception: they are never release content (see TEST_FIXTURES).
-  const expected = skillFiles().sort().filter(name => !TEST_FIXTURES.includes(name));
-  assert.ok(!TEST_FIXTURES.some(name => name in manifest.files), "fixtures must not be pinned");
+  // Every file of the skill must be a release type. A new type is a decision
+  // for RELEASE_EXTENSIONS, not a silent gap in the manifest.
+  const expected = skillFiles().sort();
   assert.deepEqual(Object.keys(manifest.files), expected);
   for (const name of expected) {
     assert.equal(manifest.files[name], digest(fs.readFileSync(path.join(skill, ...name.split("/")))), name);
@@ -125,11 +120,9 @@ test("a re-pin reports every path it leaves out of the manifest", () => {
   }
   const { result, marker } = runRepin(skill);
   assert.equal(result.status, 0, result.stderr);
-  const reported = [...REPORTED, ...skillFiles().filter(name => TEST_FIXTURES.includes(name))];
-  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(marker, "utf8")).files),
-    skillFiles().sort().filter(name => !TEST_FIXTURES.includes(name)));
-  assert.match(result.stderr, new RegExp(`left ${reported.length} path\\(s\\) out of the manifest`));
-  for (const name of reported) assert.ok(result.stderr.includes(`  - ${name}\n`), name);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(marker, "utf8")).files), skillFiles().sort());
+  assert.match(result.stderr, new RegExp(`left ${REPORTED.length} path\\(s\\) out of the manifest`));
+  for (const name of REPORTED) assert.ok(result.stderr.includes(`  - ${name}\n`), name);
   const skipped = ["references/bad name.md", ...(symlinked ? ["references/linked.md"] : [])];
   assert.match(result.stderr, new RegExp(`skipped ${skipped.length} path\\(s\\) the wrapper cannot verify`));
   for (const name of skipped) assert.ok(result.stderr.includes(`  - ${name}\n`), name);
@@ -141,8 +134,6 @@ test("files left out of the manifest can change without locking the wrapper out"
   assert.equal(installCheck(skill).status, 0);
   // What Finder, Python, a package manager or a checksum run does afterwards.
   for (const name of Object.keys(LEFT_OUT)) put(skill, name, `rewritten ${name}`);
-  // Fixtures are evaluation assets: rewriting one must not lock the wrapper.
-  put(skill, "test-prompts.json", "rewritten fixture\n");
   put(skill, "scripts/__pycache__/helper.cpython-314.pyc", "recompiled");
   put(skill, "references/._verification.md", "new AppleDouble file");
   assert.equal(installCheck(skill).status, 0);

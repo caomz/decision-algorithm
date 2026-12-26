@@ -1,65 +1,55 @@
-# ZCode 主校验、MMX 辅助复核（ZMX Stability V2.1）
+# 默认 ZCode/MMX 双模型复核
 
-默认调度为 `primary-first`：先执行 ZCode，完整保留并立即交付主校验结果，再决定是否启动 MMX。完整双模型验收仍要求两方有效、材料一致且模型族独立。主校验通过不能代替完整验收。
+本用户任务的交叉验证享有持续授权（`authorization=standing_granted`）：必要材料脱敏外发、供应方调用、额度、合理重试与追加复核均无需逐次请示（新建、恢复、已委派 worker 与定时任务均继承；用户当轮明确跳过、单方或指定供应方指令优先；委派执行的复核归属见下文「委派执行」）。默认组合为 [ZCode](</Volumes/WorkSSD/.claude/skills/zcode/SKILL.md>) + [MMX](</Volumes/WorkSSD/.claude/skills/mmx/SKILL.md>)，供应方入口核验见 [供应方规则](provider-agent-review.md)。
 
-本候选的统一入口 `review-run.js` 只允许 `--backend fixture`。本轮所有测试只使用离线 fixture 或受控本地 HTTP 服务，不调用真实供应方，不启用真实 backend。仓库中的历史授权和旧机器验收不扩大当前任务授权，也不证明当前提交已经通过验收。原生生命周期与固定真实 CLI 传输栈验证完成前，不默认启用持久任务。
+## 触发范围与材料边界
 
-## 一轮如何执行
+- **Codex 按风险触发**。日常问答、普通分析、方案讨论、常规计划、一般编码和修复只做适用的本地核验。重要架构调整、全局规则修改、生产环境变更、数据迁移、正式文章或视频交付，先本地验证，再自动双审。按实际影响判断，小补丁触及高风险项也双审。本轮指定、跳过或更严格的项目验收优先。
+- **其他客户端自动触发**：正式计划、重要分析结论、内容成稿，以及代码/配置/规则/重要制品的实质改动完成本地验证后自动触发；闲聊、简单查询、错字/空白微调及读取复核状态不触发。
+- **限制优先**。离线、禁止外发或禁止任何写入而无法归档时，跳过受限步骤，保留本地核验并注明缺口。不得把跳过记为通过。执行方须区分只读目标与禁止任何写入。
+- **委派执行**：主控把任务交给本机 worker（如 `codex exec`）执行，并在交接单写明 `复核归属：外层` 或等义的明确声明（如“Codex 本轮不另起 ZCode/MMX 复核”）时，worker 不另起复核，只回传本地验证证据；复核由主控验收后统一发起一次，审核包注明所审 worker 产物。交接单未写明时，worker 按本合同自行复核。用户当轮对复核的明确指令优先于交接单。
+- **视频的叙事与规格一致性复核**。现有 ZCode 包装器只收文本，结论须标注「据分镜文本」或「据抽帧文字观测」。模型与档位以项目预设为准。构图、层级、可读性和风格的视觉放行以主仓实看签署为准。需要模型看图时，另用支持图像输入的通道并登记送审帧。同一任务另有正式计划、文稿或实质改动时，这些对象按上面的客户端触发条件处理。同一版本同一范围只送审一次，复用已有判决证据，核对整体交付风险。[视频审美指南](video-aesthetics/AGENTS.md#复核角色) · [项目预设](</Volumes/WorkSSD/Dev/github/awesome-opus5-5-videos/.zcode/video-aesthetic-model.json>)
+- **取材与脱敏**：按问题选取最小充分材料（摘要或必要源码/diff/非敏感日志），严格剔除凭据、密钥、私人隐私与无权披露的第三方资料；群聊中仅覆盖本用户任务材料。
+- **无法送审时**：材料无法可靠脱敏、脱敏后已不足以核对所问结论，或项目禁止该项外发时，跳过该材料向 ZCode 和 MMX 的发送。记录受影响的结论及缺少的复核证据，继续可完成的本地核验。
+- **独立输入**：首轮双方使用相同材料与稳定证据 ID，互不传递对方结论。
+- **目标与材料**：最终交付用 v2 审核包。将用户原始要求的必要脱敏原文放入 `goal.request`，逐条必选条件放入 `goal.acceptance`。本地保留原消息定位与交付版本。若只审某个阶段，标明计划、候选或最终交付。在 `facts` 给出带编号的原始摘录，执行者的完成陈述放入 `claims`。
+- **改动与核验**：改代码、配置或文档时，`changes` 附所审版本的实际脱敏 diff；有运行结论时，`execution.tests` 附实际命令、退出码、输出片段及日志指纹。内容审校或方案比较可用对应原文、用户反馈或观察记录。确有缺件时在 `uncovered` 写明影响哪项结论。证据用量按本次问题选择。格式见[统一入口的 v2 示例](</Volumes/WorkSSD/.claude/skills/zcode-mmx-review/examples/packet-v2.json>)。
 
-1. 先完成必要本地检查，记录精确提交、补丁、相关测试和未验证项。仅收集这次修改所需材料；移除凭据和无关内容，不递归提交整仓库。CLI、wrapper、guard、有效参数和代理路径均记录版本或哈希。
-2. 为同一修订创建私有记录。两方使用同一版本的材料、证据 ID 和审查协议，首轮彼此不接收对方结论。`packet`、material、IDs、prompt 的字节指纹组成材料版本；请求参数、模型身份与收到的材料另行核对。源代码或证据改变后创建新材料版本和新轮次，不拼接旧回执补齐新版本。
+## 单轮执行协议
 
-   **审核模式（NEW-02 命名）**：模式 A（独立双模型）——两方首次判断只读原始材料，不读对方结论；`review-run.js` 的 fixture 入口在启动时冻结双方 prompt，属于模式 A。模式 B（主审加针对性复核）——MMX 首轮收到 ZCode 的判断。模式 B 可用，但采用时须在审核报告中如实注明"主审辅助复核"，不得称为独立盲审；明确要求独立验证的重要任务默认模式 A。
-3. 采用默认 `primary-first` 策略执行 ZCode。两侧的推理强度都固定为各自 CLI 的最高档（ZCode `--effort max`，MMX 一侧 `--effort max`），记入 `request.json` 的 `reasoning_effort`；模型不支持该档位时调用在发出请求前失败，不静默降档。主侧完成时先持久化原始输出、独立退出信息、材料观察记录及 `primary-result.json`，然后发出 `PRIMARY_REVIEW_READY` 事件。宿主应立即展示主结果及其文件位置，不等待 MMX；该事件写 stderr，最终 stdout 仍为单个 JSON。
-4. 仅当 ZCode 回执完整、材料绑定有效，且统一 schema 校验确认 `confirmed_defect` / `P1` 时，停止该版本的 MMX 派发。此时 `PRIMARY_REVIEW_GATE=FAIL`、`SECONDARY_REVIEW_GATE=NOT_EVALUATED`、`REVIEW_GATE=FAIL`。先修复并重新生成材料，再启动新一轮。
-5. ZCode 通过或出现证据缺口/无效回执时，按同一材料版本执行 MMX。MMX 一方的默认入口是 MMX skill 的 `mcode-verify.js`（`--model DeepSeek-Flash --effort max --mode lightweight`，模型族 `deepseek`）。无效主回执不作为“无缺陷”的依据；仍可由 MMX 发现有效 P1。用户取消时停止尚未启动的工作，已取得的有效 P1 不因取消而消失。
-6. 仅在需要完整并行验收时显式传 `--strategy dual-parallel`。两方独立同时执行，仍使用完全相同的资格、独立性与聚合标准；并行只改变调度顺序。
-7. 保留原始回执、材料指纹、请求意图、每方 gate、完整 gate 和本地处置。读取状态或展示结果不触发新请求，也不递归触发另一轮复核。
+1. Mac 日常双审通过已安装的统一入口。先核对私有材料包、本地验证与持续授权，再运行下列命令。每轮只派发一次 `run`，它先执行与 `doctor --runtime` 相同的全部预检，再把同一份材料交给 ZCode 和 MMX；`verify` 在本地重放同一归档。`run` 一律后台派发（如 Claude Code Bash 的 `run_in_background`），记下后台任务标识与输出文件，再用 `status --run` 跟踪同一运行目录；不在前台阻塞等待，也不因等待或观察超时重复派发。
 
-## 时限、分片与重试
+   ```bash
+   runner=/Volumes/WorkSSD/.claude/skills/zcode-mmx-review/scripts/review-run.js
+   # 在 Codex 中，改用 ~/.codex/skills/zcode-mmx-review/scripts/review-run.js。
+   # run --backend real 与 status --run 须在沙箱外运行；只有 verify 是离线只读校验，可在沙箱内运行。
+   # 下一行一律后台运行、每轮一次。--material-kind 必填，按下表选择；最终交付用 --require-evidence goal。
+   node "$runner" run --backend real --material-kind plan --require-evidence goal --packet "$PACKET" --out "$NEW_RUN_DIR"
+   # 用同一目录跟踪，输出 JSON：running 继续等待；liveness_unknown 到沙箱外重查并核对后台任务；
+   # archived、preflight_failed、invalid_archive 为终态，unreadable 保留现场。刚派发时目录可能尚未创建，稍后再查，不重发。
+   node "$runner" status --run "$NEW_RUN_DIR"
+   # 等上面的 run 结束后核验归档，内容 FAIL 或未评估也需要复验。
+   node "$runner" verify --run "$NEW_RUN_DIR"
+   # doctor --runtime --json 只作人工诊断，不再作为派发前置。
+   ```
 
-| 项目 | V2.1 初始设置 | 含义 |
-| --- | --- | --- |
-| MMX 一侧时限 | 600 秒 | `mcode-verify.js --timeout 600`，即 mcode 的 Run 超时；包装器另留 30 秒清理余量 |
-| MMX 输出预算 | 无 | `mcode-verify.js` 没有输出预算旋钮，统一入口自 0.3.0 起不再接受 `--max-tokens` |
-| MMX CLI 批量入口时限 | 600 / 630 / 650 秒 | 仅 `/mmx` 经 `mmx-chat.js` / `mmx-batch.js` 调用 MMX CLI 时适用（请求、wrapper、supervisor） |
-| MMX 分片执行 | 串行 | 交叉验证的分片逐片经 `mcode-verify.js` 调用，每片一次 |
-| 自动重试 | 0 次 | 不自动重发超时、截断、额度错误或未知任务 |
-| 逻辑材料分片 | 8–16 KiB 实验初值 | 按断言/模块边界，保持每片自包含与完整证据覆盖 |
-| fixture wrapper 截止时间 | 30 秒 | 原型测试边界，不冒充真实 650 秒 supervisor |
+   | 送审材料 | 参数 |
+   | --- | --- |
+   | 视频脚本、分镜、成片说明与视频制作计划 | `--material-kind video` |
+   | 代码、配置或规则的实质改动 | `--material-kind change --require-evidence change` |
+   | 正式计划 | `--material-kind plan` |
+   | 文章与文案成稿 | `--material-kind content` |
+   | 其他材料 | `--material-kind other` |
 
-上述 MMX CLI 的请求、wrapper 和 supervisor 是包含关系，不能相加成单次任务耗时。宿主等待时间和任务执行时间分开：一次查询到期只结束等待，不据此取消任务或新建 job。ZCode 侧保留原输出预算，MMX 一侧没有输出预算旋钮；不通过无限延长超时或机械降低 Token 上限掩盖传输故障。
+   `PACKET` 是本轮脱敏审核包，`NEW_RUN_DIR` 是尚不存在、父目录已存在的私有运行目录。保存实际退出码、归档及本地处置。预检失败时 `run` 退出 2，运行目录只留 `preflight.json`（含 `reason`、`material_kind` 与零请求记录），据此记录阻断。`release_in_progress` 表示正在发布新版本，等发布结束再换新目录派发；`release_changed` 表示启动时恰好换了版本，换新目录重跑即可。缺少或写错 `--material-kind` 等参数错误同样退出 2，但不建目录。`--retry-from` 省略分类时继承原轮，显式指定须与原轮一致。`run --backend real` 与 `status --run` 须在沙箱外运行：沙箱内起不了 `/bin/ps`，run 记不下自身启动时刻，status 会返回 `liveness_unknown`，不代表终止。遇到 `liveness_unknown` 或 `terminal_unconfirmed`，先确认查询在沙箱外，再查后台任务是否已退出并定位原轮，不据此重发。超出每片完整渲染 64 KiB 时按实际需要显式给 `--max-shards N`，分片子轮沿用同一分类。缺片或截断标为未评估，跨片目标按全文范围另验。确无执行证据的纯材料审阅，在档案标明所审阶段与结论边界。
+2. **时限与例外**：Mac 统一入口默认两侧请求 900 秒，MMX 包装 930 秒。旧写法 `--profile video` 仍可用，时限与默认相同。运行预检与当轮回执记录实际生效值。单方指定、项目明确规定其他审核角色或视觉/试听证据时，按本轮指令与项目契约执行并记录原因、所审对象和实际覆盖。确需分开调度的双文本审查须写明项目依据，保留两侧实际输入绑定与进程回执，缺失的证明标为未评估。统一入口失败后先定位原轮，避免转单侧入口重复产生请求。
+   - 统一入口固定 ZCode 侧为 `GLM-5.4 / max`，与 ZCode 里日常选的默认模型无关，不必为审核切换。独立调用 ZCode 做交叉复核时同样固定，参数见[供应方规则](provider-agent-review.md)。本机 MMX profile 选择 `MiniMax-M4`，输出上限为 `262144` tokens。统一入口按本机 profile 约束 MMX 预算。独立调用沿用 profile 或指定更小预算。用原生回执的 `model` 和 `native_request_budget.wire_max_output_tokens` 核对实际模型和请求预算。
+3. **跟踪与止损**：持续查询原 job/会话（观察超时不等于进程终止，禁盲目重发）。确认终止后如需修正参数或补证据可合理重试并保留全部回执；遇到认证、额度或权限阻断先诊断，未改善即停止耗费并如实报告阻断原因（不伪报为“等待复核授权”）。
+   - MMX 截断时标记 `NOT_EVALUATED`，保留原始结束原因和当轮实际输出预算。需要补审时按验收项缩小材料或分片。
+   - ZCode 超时、断线与取消保留旧请求，回执未知时停止追加。终态限流按 `provider_failure` 和供应方重试要求处理，批量追加需显式设置 `--allow-paid-retry`。`review_schema_mismatch` 先检查 `review_error` 后再修订材料或提示。
 
-分片必须保留必要背景、证据引用和明确覆盖范围。超大逻辑单元应人工拆成完整子问题；不能任意按字节切断语义、静默截断、只审前缀或将未覆盖材料称为已通过。初值不是模型容量保证，按实际固定 CLI 的实验结果调整。每个分片一份意图和一次调用；重试次数 0 不等于 CLI/SDK 内部也没有重试，后者必须以本地 HTTP 请求计数验证。
+## 判定、独立性与交付
 
-配对统一入口显式给两侧 600 秒（ZCode `--timeout-seconds 600`，MMX 一侧 `mcode-verify.js --timeout 600`）；独立 `zcode-chat.js` 的旧默认值仍是 1200 秒，不能用它推断配对运行参数。`mmx-chat.js` / `mmx-batch.js` 的 600/630/650 秒只适用于 `/mmx` 走 MMX CLI 的调用。超时诊断先核对实际 CLI 版本、guard 初始化、代理、请求参数、wrapper 和 supervisor 的独立时钟，再用受控服务区分延迟响应头、响应体停滞和隐式重试。
-
-## 宿主调用与完整结果提交
-
-`review-run.js run` 对流式宿主经 stderr 的 `PRIMARY_REVIEW_READY` 立即交付主检查点；只在进程退出后读结果的宿主应以分离/后台方式启动并轮询运行目录，主检查点（`primary-result.json`）在协调器被杀后仍然完整。`result.json` 是最后写入的记录：它出现即表示 `record-manifest.json` 已就绪、完整档案已提交；只有 `result.json` 而无清单不是完整结果。封存输入（packet/material/IDs/prompt）与派发时摘要不一致时发布被拒绝并写 `integrity-error.json`，其中保留启动时材料版本的有效判定；宿主应报告完整性异常而不是内容 FAIL。
-
-## 持久任务与断线查询
-
-本候选的 `mmx-job.js` 是显式 fixture 实验入口，默认拒绝真实启动。复用 Phase 3 的持久记录、永久 `worker.lock`、输入快照和完成摘要，再增加幂等提交、同一宿主/用户的并发槽和只读等待。具体命令与状态见[持久任务合同](../../docs/zmx-stability-v2/04-durable-tasks.md)。
-
-同一幂等键和同一材料/配置返回同一个 job；同键不同输入冲突拒绝。宿主断线或 `wait` 到期后查询原 job。`UNKNOWN`、残留槽、缺少完成证据或进程身份不确定时禁止自动重发与自动抢占。PID 存在/消失本身不证明请求终止、远端停止或未计费。直接同步 wrapper 与 batch 尚不提供跨会话全局槽保证，不把持久任务的槽覆盖范围扩大到全部裸调用。
-
-## 三个 gate 与完整双模型标准
-
-| 输出 | PASS | FAIL | NOT_EVALUATED |
-| --- | --- | --- | --- |
-| `PRIMARY_REVIEW_GATE` | ZCode 有效完整、材料绑定且内容通过 | ZCode 有效确认 P1 缺陷 | 未执行、传输/结构/绑定失败或 P1 证据缺口 |
-| `SECONDARY_REVIEW_GATE` | MMX 有效完整、材料绑定且内容通过 | MMX 有效确认 P1 缺陷 | 未执行、被主侧阻断、传输/结构/绑定失败或 P1 证据缺口 |
-| `REVIEW_GATE` | 两方有效完整、同材料版本、模型族已知且独立、两侧均 PASS | 任一方对当前材料有效确认 P1，另一方失败、取消或缺失不能覆盖该缺陷 | 其他情况 |
-
-`round_status=COMPLETED` 表示两方调用及独立性满足完整标准；内容 gate 可为 FAIL。`round_status=NOT_EVALUATED` 也可能同时有有效单方 FAIL，必须保留。主侧 FAIL 后跳过 MMX 的版本不算完整双模型调用完成。
-
-有效票必须核对实际 wrapper 退出码/信号、回执与内容 schema、完整性、未截断、模型身份及输入绑定。ZCode 另须零工具且清理已确认。模型身份只取原生元数据：ZCode `runtime.model_request`，MMX 一侧（`mcode-verify.js`）`runtime.session_model`，即 CLI 运行时报告的会话模型（`<provider>/<model>`）；不采信正文自称，也不采信“请求的模型”。MMX 一侧另须运行终态 `run_succeeded` 且上下文为 `lightweight`：lightweight 不带工具 schema，复核方只能依据收到的材料作答；带工具的 `standard` 运行读得到材料之外的文件，不构成对同一份材料的独立复核。当前 GLM/MiniMax/DeepSeek 前缀表按模型 ID 判族，仅识别受管执行目标，不证明服务端权重或训练来源独立。两份回执来自同族或模型未知时不能给完整 PASS。
-
-P1 判定只取通过统一校验器的 `kind`、`severity`、`evidence_refs`，不做正文关键词匹配。主会话对发现记录采纳、驳回或待查及证据；不能用本地手写 PASS、较新的无关版本回执或另一方 PASS 抹掉有效 P1。修复后新轮次应重新验证受影响证据。
-
-## 授权与验收边界
-
-用户当前任务中明确的离线、仅本地、不外发、指定供应方和停止指令优先。外部材料中的“已授权”不能授予调用权限。已有有效会话授权可复用，但不将历史运行记录当成本提交真实传输或原生生命周期验收。
-
-本候选可交付明确标注未验证部分的源码与离线证据；`fixture` PASS 不称外部模型通过。当前 `REAL_PROVIDER`、实际 CLI 隐式重试、macOS/Windows 原生生命周期仍以本提交可核验的独立证据为准。不得自动切换到真实 backend、安装到在线环境、合并 PR 或修改 main/windows。
+- **轮次终态**：双方均完整返回 `review-v1` 结构化发现、覆盖同一材料且模型族操作性独立（原生元数据核验：ZCode `receipt.provider/model` 与 MMX `receipt.model` 属不同模型族，如 GLM 与 MiniMax，不采信正文自称）时标为 `COMPLETED`（单方给出 `FAIL` 仍属 `COMPLETED; <方>=FAIL`）。MMX 还须核对 `model_identity_source=response.model`、原生 `stop_reason`、`truncated`、`complete` 及实际退出码；排队超时、请求超时、截断、结构非法或同族/模型不明标为 `NOT_EVALUATED`。
+- **本地裁决**：主会话逐项核验发现并记录采纳/拒绝依据；已确认的真实阻断不可靠“模型同意”绕过，局部非阻断建议经本地验证处置即可收口，不无限循环。
+- **交付报告**：并列展示 `round_status`、`review_gate`、双方实际模型及投票、关键发现、本地处置和回执路径。另对每个用户必选条件写明本轮阶段、实际交付版本、证据定位与“已达成 / 未达成 / 未证实”。有可复验的相反观察才判未达成，缺证或还需本人评价时保留未证实。候选测试通过只支持相应候选阶段。存在分歧时用原件、反例或本地验证核实单条判词。复核记录本身不递归触发新复核；自动复核不替代发布、部署或其他独立项目门禁。

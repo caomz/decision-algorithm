@@ -8,19 +8,25 @@ MMX 一方的文本复核 skill：`/mmx <问题>`、`/mmx review <文件>`、`/m
 >
 > **2026-11-17 三方合并**：macOS 侧 `skills/mmx`（加固 wrapper，受管发布 + review-v1 协议）、Windows 侧 `~/.claude/skills/mmx`（实战版：auth 指引、thinking 分类、mcode 通道、Windows 运维）、官方 `mmx-cli` skill（全模态 CLI 指南）合并为本 skill v2.4.0。
 >
-> **2026-11-18 v2.5.0**：新增 `scripts/mmx-batch.js` 分片批量入口（有界并发池 + 传输层 gate + 单次调用安全门禁），修复多分片交叉验证的两大复发故障：裸 CLI 默认 4096 预算截断、逐片串行墙钟求和。
+> **2026-11-18 v2.5.0**：新增 `scripts/mmx-batch.js` 分片批量入口（有界并发池 + 传输层 gate + 显式授权的预算重试），修复多分片交叉验证的两大复发故障：裸 CLI 默认 4096 预算截断、逐片串行墙钟求和。
 >
 > **2026-11-19 v2.7.0**：从 macOS 线回传三项修复：预加载 fetch 防护，取消 Node fetch 的 300 秒响应头上限；`thinking_budget_exhausted` 只在 `stop_reason=max_tokens` 时成立；只对子进程去掉 `MINIMAX_BASE_URL` 末尾的 `/v1`，并给 HTTP 404 诊断。wrapper 版本与 `SKILL.md` 统一为 2.7.0，并加一致性测试。只在 macOS 实测过，Windows 待测，见 [test-matrix](references/test-matrix.md)。
 >
-> **2026-12-15 v2.8.0**：交叉验证的 MMX 一方默认改经 `scripts/mcode-verify.js`（`--model DeepSeek-Flash --effort max --mode lightweight`），`mcode-verify.js` 升到 1.2.0：默认 lightweight 上下文（不带工具 schema），成功回执带门禁所需的 `cli_invoked` / `exit_code` / `complete` / `model_identity_source` / `stop_reason` / `context_mode`。`mmx-chat.js` / `mmx-batch.js` 仍是 `/mmx` 走 MMX CLI 的入口。wrapper 版本与 `SKILL.md` 统一为 2.8.0。2026-12-16 真实验收通过（冒烟与评审形态各 1 次，回执 `model` 为 `custom_provider:cc-switch-mini-max/DeepSeek-Flash`），见 [test-matrix](references/test-matrix.md)。
+> **2026-11-26 v2.8.0**：修掉「自建启动脚本挡在 PATH 前面就整批零请求失败」这个复发故障。入口解析改为四级：显式 `--cli-entry` / `MMX_CLI_ENTRY` → PATH 上的已审计入口 → **已审计包的全局 npm 根回退**（只有当 PATH 脚本确实执行该已审计入口才旁路，并在回执里记 `bypassed` 与被旁路路径）→ fail closed 并给出可操作提示。新增 `mmx-chat.js --preflight`（只解析入口、不发请求、不占额度）与 `mmx-batch.js --system-file` / `--cli-entry`（分片评审用同一份 system prompt 与同一入口）。信任模型不变：被执行的入口仍按已审 SHA-256 校验。
+>
+> **2026-11-27 v2.8.1**：v2.8.0 经 ZCode / MMX 双模型分片复核后加固。启动脚本判定从「文本包含路径」改成按命令行判定（最后一条命令必须执行已审计入口，脚本内不得执行别的绝对路径程序，注释与参数里出现路径不算）；显式 `--cli-entry` 指向不可用路径时 fail closed 而不再静默回退；PATH 入口摘要不符改判 `unverified_native_entry`；旁路会改变出站环境时默认拒绝，需 `MMX_ALLOW_LAUNCHER_BYPASS=1` 显式承认；`--preflight` 改为按 flag 位置识别；Windows 路径比较与 `APPDATA` 读取做平台归一。离线用例 143 → 147，全绿。
+
+### Mac 原生单次收费请求
+
+文字入口按 `1.0.29` 或 `1.0.31` 核对原生入口的配对 SHA-256，并在首个模型 POST 前检查完整请求体的输出额度和领取独占许可。启动脚本明确指向同一个已审入口时才允许旁路，`launch_resolution` 记录所用入口和脚本。使用 `native_request_budget` 核对本地请求次数、CLI 版本、授权上限和实际请求体的 `max_tokens`。批量调用的额度与重试规则见 [SKILL.md](SKILL.md)。
 
 ## 外部依赖
 
 | 依赖 | 说明 |
 |------|------|
-| MMX CLI | `npm install -g mmx-cli`；需 `mmx auth login` 或配置 `MINIMAX_API_KEY`。macOS 实测 1.0.26，Windows 实测 1.0.28 |
+| MMX CLI | 需已有 MMX 登录或配置 `MINIMAX_API_KEY`。受审入口为 **1.0.29** 与 **1.0.31**，其余版本需重新核对。 |
 | Node.js | `>=18`；macOS 实测 v24.15.0，Windows 实测 v22.20.0 |
-| mcode | `@minimax-ai/code` 0.6.4 及以上；`scripts/mcode-verify.js`（交叉验证默认入口）需要，lightweight 模式从 0.6.4 起提供 |
+| mcode（可选） | `@minimax-ai/code`，仅 `scripts/mcode-verify.js` 的最高思考等级通道需要 |
 
 ## 目录结构
 
@@ -35,8 +41,8 @@ mmx/
 │   └── h3-video/                     # 官方 MiniMax-H3 视频子指南收编
 ├── scripts/
 │   ├── mmx-chat.js                   # 同步文本 wrapper（唯一 JSON 回执信封）
-│   ├── mmx-batch.js                  # 分片批量入口（并行池 + 传输层 gate + 单次调用安全门禁）
-│   ├── mcode-verify.js               # 交叉验证默认入口（mcode --effort max --mode lightweight，默认 DeepSeek-Flash）
+│   ├── mmx-batch.js                  # 分片批量入口（并行池 + 传输层 gate + 预算自愈）
+│   ├── mcode-verify.js               # 最高思考等级独立通道（mcode --effort max）
 │   ├── mmx-clean-temp.js             # Windows %TEMP% 外层目录清理（特征形态 + 显式豁免，默认 dry-run）
 │   └── repin-release.js              # 受管发布清单重钉工具
 ├── profiles/local.json               # 本机运行配置（模型、输出预算、请求/包装超时）
@@ -44,15 +50,6 @@ mmx/
 ├── tests/mmx-batch.test.js           # 批量入口离线测试（假 wrapper）
 └── evals/evals.json                  # 评测用例
 ```
-
-## V2.1 候选行为
-
-- ZCode 主校验优先并立即交付，MMX 后续复核；有效主侧 P1 阻断同版本 MMX。完整双模型门禁不变，详见[调度合同](../zcode-mmx-review/zcode-mmx-review.md)。
-- MMX 批内并发 1、自动重试 0；请求/wrapper/supervisor 保持 600/630/650 秒，输出预算保持 524288。
-- 逻辑分片实验目标 12 KiB，batch 默认单片上限 16 KiB，可用 `--shard-max-bytes 8192..16384` 调整。按完整断言/模块拆分；超限先拒绝，不静默截断。直接 chat 的既有大输入合同不变。
-- `--expected-cli-version 1.0.29` 可固定本次已安装 CLI，版本不符先拒绝并记录可核验元数据，不自动升级。
-- `mmx-job.js` 仅显式 fixture 实验，提供幂等提交、查询和跨会话单槽；默认禁用真实持久任务。`UNKNOWN` 不自动重发，宿主等待到期不取消。
-- guard 初始化、真实 CLI 传输行为、真实供应方和原生生命周期分别验收，见[超时实验](../../docs/zmx-stability-v2/03-v21-timeout-experiment.md)与[持久任务](../../docs/zmx-stability-v2/04-durable-tasks.md)。历史 Windows/Mac 测试不代替本提交验收。
 
 ## 合并取舍
 
@@ -64,6 +61,42 @@ mmx/
 | 输出预算 | 不设字节上限，由宿主控制范围 | Windows 版的 256 KiB `prompt_too_large`（仓库版既有测试明确要求不截断） |
 | 思考块 | `stop_reason=max_tokens` 且只有思考块时归类为 `thinking_budget_exhausted`（预算问题，不是契约漂移）；其他结束原因下没有正文记 `schema_mismatch`，附 `stop_reason` 与块类型（v2.7.0 起） | 一律归类为 `schema_mismatch`（会误导人去核对 CLI 契约） |
 | 错误回执 | 只输出分类、数值码与固定提示，不回显上游原文 | Windows 版的原文回显（需额外脱敏） |
+
+## 长任务持久化 Job（阶段 3，实验性）
+
+新增 `scripts/mmx-job.js`，在独立后台进程中调用现有 `mmx-batch.js`。启动时原子创建任务目录，并复制分片及运行 Profile 到只读用途的输入快照（附 SHA-256）。重复使用同一个目录时 **start 拒绝**，避免主 Agent 等待超时后再次发送付费请求。
+
+```bash
+# 在项目目录外选一个从未存在的 Job 路径；先用离线测试验收
+node skills/mmx/scripts/mmx-job.js start /absolute/path/to/jobs/review-001 --prompt-file /absolute/path/to/shard1.txt --concurrency 1
+node skills/mmx/scripts/mmx-job.js status /absolute/path/to/jobs/review-001
+node skills/mmx/scripts/mmx-job.js resume /absolute/path/to/jobs/review-001
+node skills/mmx/scripts/mmx-job.js verify /absolute/path/to/jobs/review-001
+node skills/mmx/scripts/mmx-job.js cancel /absolute/path/to/jobs/review-001
+```
+
+- `start`：创建持久 Job 和独立监督进程，返回目录与 PID；不等待供应商请求完成。
+- `status`：核验完成记录、最终回执；只有原子发布的 `completion.json` 与各记录摘要一致，且观察到批进程退出（或启动前取消）时才报告 `finished`。旧版、缺失、变动或未完成的记录保持 `unknown`，不得据此再启动。
+- `resume`：**只重新附着到已有记录查询**，不重发请求。自动从中断点重新执行尚未实现。
+- `verify`：核对输入快照、实际参数与快照绑定、请求与批处理脚本摘要，以及输出/回执/退出记录的一致性；只有 `integrity=match` 时退出 0，损坏或未完成时退出 2。这是本地记录自洽校验，不是供应商响应的真实性证明。
+- `cancel`：写取消标志；启动前已取消则不创建批进程。运行中先请求协作清理，POSIX 下 5 秒宽限后升级强制结束，再最多等待 2 秒。记录分别报告 `batch_exit_observed`、`batch_group_gone`；它们不证明独立进程组内的 CLI 或服务端请求已结束。`termination_confirmed=true` 仅用于从未启动批进程的取消；已启动任务正常退出记 `null`、取消后记 `false`。Windows 原生取消仍需独立验收。
+- Job 进程崩溃、强杀或监督进程失联时，状态可能保持 `unknown`；**不要自动重试或删除已有 Job**。如已启用 `MMX_GLOBAL_SLOT=1`，仍须核实遗留 Provider 锁与外部请求。
+
+新 Job 使用记录格式 2：`request-digest.json` 绑定请求，`completion.json` 最后原子发布，永久保留的 `worker.lock` 拒绝 worker 重入。仅有 `execution.json` 不再充当完成凭据。批处理也要求成功回执与实际零退出一致，输出成功 JSON 后异常退出或被信号终止不能得到 PASS。
+
+此阶段先实现持久化执行、查询与保守不重放。分片级断点续跑、跨进程完整树退出证明和任务孤儿回收留待进一步验收；云端离线 CI 通过不等于 Mac 真机带凭据验证通过。
+
+## 跨会话并发槽位（实验性，显式开启）
+
+MMX 2.7.0 后续云端改造新增 `scripts/mmx-provider-slot.js`。当 `MMX_GLOBAL_SLOT=1` 时，`mmx-chat.js` 在发起 CLI 子进程前取得**同一用户、同一台主机**共用的原子文件锁（`~/.zmx/locks/mmx/slot-0/`），直到请求子进程确认结束后释放。独立 Agent 会话或 Batch 只有在都启用了这一开关后才参与排队；它**不是跨机器分布式锁**，也不是云端 API 配额仲裁。
+
+未明确启用时，沿用原来的并发行为；在 Mac/Windows 真机验收前不默认开启。此锁采用 **fail closed**：进程遭强制杀死或无法确认其子进程树清理完成时，锁可能保留，不会自动判定上游请求结束并抢锁重发。应先确认原请求已经停止，再人工处理遗留的 `slot-0`；不得在未知请求状态下直接删除锁。等待超过 120 秒会返回 `slot_unavailable`，不会静默绕过保护或发起新请求。
+
+POSIX 下，CLI 主进程退出后仍存在同一进程组的后代时，wrapper 返回 `cleanup_error` 并尝试有时限的清理；只有确认该进程组不存在才释放槽位，否则回执标记 `provider_slot: held_for_recovery`。发送终止信号成功不等于清理完成。槽位被替换或目录变成符号链接时也拒绝释放，避免删除其他请求的记录。Windows 原生子进程树清理仍须单独验收；本地进程退出也不能证明服务端已经撤销断线或超时请求。
+
+锁释放无法确认时，回执返回 `slot_unavailable` 和 `provider_slot=release_unverified`，并保留已观察到的 CLI 退出码。若 `cli_invoked=true`，先核对原请求状态和锁归属，再决定是否重试。
+
+受管 Mac 发布时，要把 `mmx-provider-slot.js` 与 wrapper 一同发布，再按原有发布流程重钉清单。显式开启槽位时，该 helper 必须在发布清单中且哈希匹配，否则在启动 CLI 前返回 `install_mismatch`。文件还未同步到受管安装目录时，不得仅更新 `mmx-chat.js`。
 
 ## 跨平台要点
 
@@ -94,9 +127,9 @@ python3 scripts/install_skills.py --skill mmx --apply
 cd skills/mmx
 node --check scripts/mmx-chat.js
 node --check scripts/mmx-batch.js
-node tests/support/offline-test.js tests/mmx-chat.test.js
-node tests/support/offline-test.js tests/mmx-batch.test.js
-node tests/support/offline-test.js tests/mmx-clean-temp.test.js
+node --test tests/mmx-chat.test.js
+node --test tests/mmx-batch.test.js
+node --test tests/mmx-clean-temp.test.js
 node scripts/mmx-chat.js --version
 node scripts/mmx-batch.js --version
 ```

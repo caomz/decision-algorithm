@@ -18,7 +18,7 @@ const messages = JSON.parse(messagesBytes.toString("utf8"));
 const userMessages = messages.filter(message => message.role === "user");
 
 const dump = {
-  argv,
+  argv: argv.map((arg, index) => argv[index - 1] === "--api-key" ? "[fixture credential]" : arg),
   messages_file_b64: messagesBytes.toString("base64"),
   user_message_count: userMessages.length,
   user_content: userMessages.length === 1 ? userMessages[0].content : null,

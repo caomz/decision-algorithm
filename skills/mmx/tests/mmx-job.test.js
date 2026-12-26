@@ -1,724 +1,762 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
+const { track, teardown, presence } = require("./support/teardown.js");
 const { test, after } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
-const { spawn, spawnSync } = require("node:child_process");
-const { cleanEnv } = require("./support/env.js");
-const { start, submit, status, waitForJob, cancel, verify, batchFacts, ADMISSION } = require("../scripts/mmx-job.js");
+const { spawnSync } = require("node:child_process");
+const { start: startJob, status, cancel, verify, runtimeBinding } = require("../scripts/mmx-job.js");
+const { findMmx } = require("../scripts/mmx-chat.js");
 
-const script = path.resolve(__dirname, "../scripts/mmx-job.js");
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "mmx-durable-v21-"));
-after(() => { try { fs.rmSync(root, { recursive: true, force: true }); } catch {} });
-let seq = 0;
-function setup(text = "SYNTHETIC REQUEST A\n") {
-  const dir = path.join(root, String(++seq)); fs.mkdirSync(dir, { mode: 0o700 });
-  const prompt = path.join(dir, "source.txt"); fs.writeFileSync(prompt, text);
-  const options = ["--backend", "fixture", "--prompt-file", prompt, "--slot-root", path.join(dir, "slots")];
-  return { dir, prompt, options };
-}
-const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
-// How long a test waits for the durable worker to reach a state. It is the
-// test's patience, not a property under test: every until() returns the
-// moment its condition holds, so passing runs are not slowed, and no
-// assertion is weakened by a larger bound. The original 6 s bound was
-// exceeded on a loaded host (five F02 cases at once) and even 15 s was
-// exceeded when the whole cross-review suite ran concurrently. The cause of
-// those exceedances was never isolated: slow per-record fsync on Windows and
-// a real-time scanner walking the same files were suspected, not measured
-// separately. 30 s is ~10x the unloaded duration and ~3x the observed loaded
-// duration. Timeouts that ARE under test (slot waits, fixture delays,
-// supervisor deadlines) are separate production-side values.
-const FIXTURE_DEADLINE_MS = 30000;
-async function until(predicate, maxMs = FIXTURE_DEADLINE_MS) {
-  const stop = performance.now() + maxMs;
-  while (performance.now() < stop) {
-    const value = predicate(); if (value) return value; await pause(20);
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "mmx-durable-job-"));
+const fixtureHome = path.join(root, "home");
+fs.mkdirSync(fixtureHome, { mode: 0o700 });
+process.env.HOME = fixtureHome;
+process.env.USERPROFILE = fixtureHome;
+const prompt = path.join(root, "source.txt");
+const fakeBatch = path.join(root, "fake-batch.cjs");
+const counter = path.join(root, "invocations.log");
+fs.writeFileSync(prompt, "SYNTHETIC REQUEST A\n");
+fs.writeFileSync(fakeBatch, [
+  '"use strict";',
+  'const fs = require("node:fs");',
+  'const args = process.argv.slice(2);',
+  'const file = args[args.indexOf("--prompt-file") + 1];',
+  'const profile = args[args.indexOf("--profile-file") + 1];',
+  'const receipt = args[args.indexOf("--receipt-file") + 1];',
+  'if (!fs.readFileSync(file,"utf8").includes("SYNTHETIC REQUEST A")) throw new Error("prompt not snapshotted");',
+  'if (!JSON.parse(fs.readFileSync(profile,"utf8")).format) throw new Error("profile not snapshotted");',
+  'fs.appendFileSync(process.env.MMX_JOB_FAKE_COUNTER, "1\\n");',
+  'const done = stdinEnded => {',
+  '  const result = {status:"ok",gate:"PASS",batch:{shards:1},shards:[{status:"ok",complete:true,truncated:false}],stdin_ended:stdinEnded};',
+  '  fs.writeFileSync(receipt,JSON.stringify(result),{flag:"wx"});',
+  '  process.stdout.write(JSON.stringify(result)+"\\n");',
+  '};',
+  'if (process.env.MMX_JOB_TEST_HANG === "1") {',
+  '  if (process.env.MMX_JOB_IGNORE_TERM === "1") process.on("SIGTERM",()=>{});',
+  '  if (process.env.MMX_JOB_FAKE_READY) fs.writeFileSync(process.env.MMX_JOB_FAKE_READY,String(process.pid));',
+  '  setInterval(()=>{},100);',
+  '}',
+  'else {',
+  '  let delayElapsed = false, stdinEnded = false, emitted = false;',
+  '  let grace;',
+  '  const finish = () => {',
+  '    if (emitted) return;',
+  '    emitted = true;',
+  '    clearTimeout(grace);',
+  '    done(stdinEnded);',
+  '  };',
+  '  process.stdin.once("end", () => { stdinEnded = true; if (delayElapsed && grace) finish(); });',
+  '  process.stdin.resume();',
+  '  setTimeout(() => {',
+  '    delayElapsed = true;',
+  '    if (stdinEnded) finish();',
+  '    else grace = setTimeout(finish, 2000);',
+  '  }, Number(process.env.MMX_JOB_TEST_SLEEP_MS || 25));',
+  '}',
+].join("\n") + "\n");
+const script = path.join(__dirname, "../scripts/mmx-job.js");
+process.env.MMX_JOB_FAKE_COUNTER = counter;
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+// Test harness deadline. The runtime timeouts asserted by these tests are unchanged.
+async function until(predicate, timeoutMs=30000) {
+  const stop = Date.now()+timeoutMs;
+  while (Date.now()<stop) {
+    const value=predicate();
+    if (value) return value;
+    await wait(25);
   }
-  throw new Error("fixture deadline exceeded");
+  throw new Error("job status timeout");
 }
-async function finished(job) { return until(() => { const r = status(job); return r.status === "finished" && r; }); }
-function cli(args, env = cleanEnv()) {
-  return spawnSync(process.execPath, [script, ...args], { encoding: "utf8", timeout: 10000, env });
-}
-function cliAsync(args) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [script, ...args], { stdio: ["ignore", "pipe", "pipe"], env: cleanEnv() });
-    let stdout = "", stderr = "";
-    child.stdout.on("data", c => { stdout += c; }); child.stderr.on("data", c => { stderr += c; });
-    child.on("error", reject); child.on("close", code => resolve({ code, stdout, stderr }));
-  });
-}
-function read(job, file) { return JSON.parse(fs.readFileSync(path.join(job, file), "utf8")); }
-function fp(file) { const b = fs.readFileSync(file); return { bytes: b.length, sha256: createHash("sha256").update(b).digest("hex") }; }
-function fixtureEvent(job, event) { return read(job, "receipt.json.shards/000.input/" + event + ".json"); }
-// A record is not published by its existence. started.json is linked
-// atomically by the worker; fixture-start.json is written in place and can be
-// observed empty or partial. Returns the parsed record once it parses and
-// passes `valid`, or null while it is not published yet.
-function publishedJson(file, valid = () => true) {
-  let bytes;
-  try { bytes = fs.readFileSync(file); } catch (error) { if (error.code === "ENOENT") return null; throw error; }
-  let value;
-  try { value = JSON.parse(bytes.toString("utf8")); } catch { return null; }
-  return valid(value) ? value : null;
-}
-const isPid = pid => Number.isSafeInteger(pid) && pid > 0;
-async function awaitRecord(file, valid) {
-  return until(() => publishedJson(file, valid));
-}
-// The batch has started once both of its records are published and complete:
-// the worker's started.json and the fixture's own fixture-start.json, each
-// with the fields the tests bind to. Same bounded wait as every other state.
-async function awaitBatchStart(job) {
-  const started = await awaitRecord(path.join(job, "started.json"), s => s.batch_spawn_requested === true && isPid(s.batch_pid));
-  const event = await awaitRecord(path.join(job, "receipt.json.shards/000.input/fixture-start.json"),
-    e => isPid(e.pid) && Number.isSafeInteger(e.started_ms));
-  return { started, event, observed_ms: Date.now() };
-}
-// Existence of a recorded pid. Only ESRCH proves that it no longer exists
-// (verified on this platform by the pid probe test below: a reaped child
-// answers kill(pid, 0) with ESRCH). EPERM/EACCES mean the pid exists but
-// cannot be signalled, so it stays "alive or uncertain"; any other result is
-// an error and never reads as gone. Recorded pids are probed with signal 0
-// only: a test never terminates a pid it did not spawn.
-function pidState(pid, kill = process.kill) {
-  assert.ok(isPid(pid), `recorded pid must be a positive integer, got ${pid}`);
-  try { kill(pid, 0); return "alive"; }
-  catch (error) {
-    if (error.code === "ESRCH") return "gone";
-    if (error.code === "EPERM" || error.code === "EACCES") return "alive";
-    throw new Error(`pid ${pid}: existence unknown (${error.code})`);
+// startJob launches a detached supervisor. Its own job directory is the
+// command-line marker for both the supervisor and its batch.
+const launchedJobs = [];
+function start(...args) {
+  const launched = startJob(...args);
+  if (launched.supervisor_pid) {
+    launchedJobs.push(launched);
+    track({ pid: launched.supervisor_pid, marker: launched.job_dir });
   }
+  return launched;
 }
-
-test("durable admission is disabled by default and rejects real before input/output access", () => {
-  assert.equal(ADMISSION.default_enabled, false);
-  const dir = path.join(root, "must-not-create");
-  for (const backend of [[], ["--backend", "real"]]) {
-    assert.throws(() => start(dir, [...backend, "--prompt-file", "/absent"]), /disabled/);
-    assert.equal(fs.existsSync(dir), false);
-  }
-  const r = cli(["submit", dir, "key", "--backend", "real", "--prompt-file", "/absent"]);
-  assert.equal(r.status, 2); assert.equal(fs.existsSync(dir), false);
-});
-
-test("snapshots bind the material, retained 600/630/650 defaults and ignored stdin", async () => {
-  const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir;
-  fs.writeFileSync(c.prompt, "CHANGED SOURCE\n");
-  const result = await finished(job);
-  assert.equal(result.execution.exit_code, 0); assert.equal(result.receipt.transport_gate, "PASS");
-  assert.equal(result.receipt.review_gate, "NOT_EVALUATED");
-  assert.equal(result.receipt.batch.concurrency, 1); assert.equal(result.receipt.batch.retried, 0);
-  assert.equal(result.receipt.batch.supervisor_timeout_ms, 650000);
-  const request = read(job, "request.json"); const profile = read(job, "input/profile.json");
-  assert.equal(profile.request_timeout_seconds, 600); assert.equal(profile.wrapper_timeout_seconds, 630);
-  assert.equal(fs.readFileSync(request.prompts[0].file, "utf8"), "SYNTHETIC REQUEST A\n");
-  assert.equal(result.receipt.shards[0].fixture_stdin_ended, true);
-  assert.equal(verify(job).integrity, "match");
-  if (process.platform !== "win32") await until(() => status(job).execution?.slot_released === true);
-  else assert.equal(result.execution.slot_released, false);
-});
-
-test("repeated deterministic submission returns the same job without a new launch", async () => {
-  const c = setup(); const jobs = path.join(c.dir, "jobs");
-  const first = submit(jobs, "revision-a-review-1", c.options);
-  await finished(first.job_dir);
-  const launch = fs.readFileSync(path.join(first.job_dir, "launch.json"), "utf8");
-  const next = submit(jobs, "revision-a-review-1", c.options);
-  assert.equal(next.job_dir, first.job_dir); assert.equal(next.reused, true); assert.equal(next.automatic_replay, false);
-  assert.equal(fs.readdirSync(jobs).length, 1);
-  assert.equal(fs.readFileSync(path.join(first.job_dir, "launch.json"), "utf8"), launch);
-  assert.equal(cli(["worker", first.job_dir]).status, 2);
-  assert.equal(verify(first.job_dir).integrity, "match");
-});
-
-test("same idempotency key rejects different material and preserves the old result", async () => {
-  const c = setup(); const jobs = path.join(c.dir, "jobs");
-  const job = submit(jobs, "key-a", c.options).job_dir; await finished(job);
-  const receipt = fs.readFileSync(path.join(job, "receipt.json"), "utf8");
-  fs.writeFileSync(c.prompt, "SYNTHETIC REQUEST B\n");
-  assert.throws(() => submit(jobs, "key-a", c.options), /idempotency conflict/);
-  assert.equal(fs.readFileSync(path.join(job, "receipt.json"), "utf8"), receipt);
-  assert.equal(verify(job).integrity, "match");
-});
-
-test("concurrent independent submitters reserve one job and one worker", async () => {
-  const c = setup(); const args = ["submit", path.join(c.dir, "jobs"), "same-key", ...c.options];
-  const results = await Promise.all([cliAsync(args), cliAsync(args), cliAsync(args)]);
-  for (const r of results) assert.equal(r.code, 0, r.stderr + r.stdout);
-  const responses = results.map(r => JSON.parse(r.stdout));
-  assert.equal(new Set(responses.map(r => r.job_dir)).size, 1);
-  assert.equal(responses.filter(r => r.reused === false).length, 1);
-  const job = responses[0].job_dir; await finished(job);
-  assert.equal(fs.existsSync(path.join(job, "worker.lock")), true);
-  assert.equal(fs.readdirSync(path.join(job, "receipt.json.shards")).filter(f => f.endsWith(".started.json")).length, 1);
-});
-
-test("host wait timeout neither cancels nor resubmits a persistent job", async () => {
-  const c = setup(); const opts = [...c.options, "--fixture-delay-ms", "500"];
-  const jobs = path.join(c.dir, "jobs"); const job = submit(jobs, "long-review", opts).job_dir;
-  const timed = await waitForJob(job, 5);
-  assert.equal(timed.host_wait_timed_out, true);
-  assert.equal(timed.wait_policy, "query_only_no_cancel_no_resubmit");
-  assert.equal(fs.existsSync(path.join(job, "cancel.request")), false);
-  const same = submit(jobs, "long-review", opts); assert.equal(same.job_dir, job); assert.equal(same.reused, true);
-  assert.equal((await finished(job)).execution.reason, "child_exit");
-  const query = cli(["wait", job, "--wait-ms", "0"]);
-  assert.equal(JSON.parse(query.stdout).host_wait_timed_out, false);
-});
-
-test("host submitter exits while detached worker completes and a new session queries it", async () => {
-  const c = setup(); const r = await cliAsync(["start", path.join(c.dir, "job"), ...c.options, "--fixture-delay-ms", "400"]);
-  assert.equal(r.code, 0, r.stderr); const job = JSON.parse(r.stdout).job_dir;
-  assert.equal(fs.existsSync(path.join(job, "completion.json")), false);
-  await finished(job);
-  const query = cli(["resume", job]); assert.equal(query.status, 0);
-  assert.equal(JSON.parse(query.stdout).resume_policy, "inspect_only_no_automatic_replay");
-});
-
-test("two jobs in different directories share one cross-session slot", { skip: process.platform === "win32" }, async () => {
-  const c = setup(); const opts = [...c.options, "--fixture-delay-ms", "300"];
-  const a = start(path.join(c.dir, "first"), opts).job_dir;
-  await awaitBatchStart(a);
-  const b = start(path.join(c.dir, "second"), opts).job_dir;
-  await Promise.all([finished(a), finished(b)]);
-  assert.ok(fixtureEvent(b, "fixture-start").started_ms >= fixtureEvent(a, "fixture-end").ended_ms);
-  await until(() => status(a).execution?.slot_released === true && status(b).execution?.slot_released === true);
-});
-
-test("UNKNOWN partial archive never starts again and resume is inspection only", async () => {
-  const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job);
-  fs.unlinkSync(path.join(job, "completion.json"));
-  const old = fs.readFileSync(path.join(job, "execution.json"), "utf8");
-  assert.equal(status(job).status, "unknown"); assert.equal(verify(job).integrity, "incomplete");
-  assert.equal(start(job, c.options).reused, true);
-  assert.equal(cli(["worker", job]).status, 2);
-  assert.equal(JSON.parse(cli(["resume", job]).stdout).status, "unknown");
-  assert.equal(fs.readFileSync(path.join(job, "execution.json"), "utf8"), old);
-});
-
-test("missing or corrupt records never authorize an automatic replay", () => {
-  const c = setup(); const job = path.join(c.dir, "partial"); fs.mkdirSync(job);
-  fs.writeFileSync(path.join(job, "request.json"), "incomplete");
-  const r = start(job, c.options); assert.equal(r.status, "unknown"); assert.equal(r.reused, true);
-  assert.equal(fs.existsSync(path.join(job, "launch.json")), false);
-  assert.equal(verify(job).integrity, "corrupt");
-});
-
-test("material, receipt and execution tampering return UNKNOWN without repair", async () => {
-  for (const name of ["input/shard-0.txt", "receipt.json", "execution.json"]) {
-    const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job);
-    fs.appendFileSync(path.join(job, name), "changed");
-    assert.equal(verify(job).integrity, "corrupt", name); assert.equal(status(job).status, "unknown", name);
-    assert.equal(start(job, c.options).reused, true); assert.equal(cli(["worker", job]).status, 2);
-  }
-});
-
-test("rehashing a swapped result cannot mix material versions", async () => {
-  const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job);
-  // Windows has no proven group-disappearance check, so a finished job there
-  // keeps its slot and never writes a release record.
-  if (process.platform !== "win32") {
-    await until(() => fs.existsSync(path.join(job, "slot-release.json")));
-    fs.unlinkSync(path.join(job, "slot-release.json"));
-  }
-  const receipt = read(job, "receipt.json"); receipt.shards[0].material_sha256 = "f".repeat(64);
-  fs.writeFileSync(path.join(job, "receipt.json"), JSON.stringify(receipt));
-  const execution = read(job, "execution.json"); execution.outputs["receipt.json"] = fp(path.join(job, "receipt.json"));
-  fs.writeFileSync(path.join(job, "execution.json"), JSON.stringify(execution));
-  const completion = read(job, "completion.json"); completion.execution = fp(path.join(job, "execution.json"));
-  fs.writeFileSync(path.join(job, "completion.json"), JSON.stringify(completion));
-  const confirmed = read(job, "completion-confirmed.json"); confirmed.completion = fp(path.join(job, "completion.json"));
-  fs.writeFileSync(path.join(job, "completion-confirmed.json"), JSON.stringify(confirmed));
-  assert.equal(verify(job).integrity, "corrupt"); assert.equal(status(job).status, "unknown");
-});
-
-test("input directory symlinks are refused during inspection", { skip: process.platform === "win32" }, async () => {
-  const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job);
-  const outside = path.join(c.dir, "moved"); fs.renameSync(path.join(job, "input"), outside);
-  fs.symlinkSync(outside, path.join(job, "input"), "dir");
-  assert.equal(verify(job).integrity, "corrupt"); assert.equal(status(job).status, "unknown");
-});
-
-test("caller environment cannot substitute a provider wrapper or inject Node preload", async () => {
-  const c = setup(); const canary = path.join(c.dir, "must-not-run.cjs"); const marker = path.join(c.dir, "bad");
-  fs.writeFileSync(canary, `require('node:fs').writeFileSync(${JSON.stringify(marker)},'BAD');`);
-  // Set overrides after loading this module, so the host process itself does not
-  // run a preload. Only a child inheriting it would create the canary.
-  const keys = ["MMX_BATCH_WRAPPER", "NODE_OPTIONS", "MINIMAX_API_KEY", "MINIMAX_BASE_URL", "HTTPS_PROXY"];
-  const old = Object.fromEntries(keys.map(k => [k, process.env[k]]));
-  let job;
+after(async () => {
   try {
-    process.env.MMX_BATCH_WRAPPER = canary; process.env.NODE_OPTIONS = "--require " + canary;
-    process.env.MINIMAX_API_KEY = "synthetic-credential"; process.env.MINIMAX_BASE_URL = "http://invalid.example";
-    process.env.HTTPS_PROXY = "http://invalid.example";
-    job = start(path.join(c.dir, "job"), c.options).job_dir;
-  } finally { for (const k of keys) if (old[k] === undefined) delete process.env[k]; else process.env[k] = old[k]; }
-  assert.equal((await finished(job)).receipt.gate, "PASS"); assert.equal(fs.existsSync(marker), false);
+    // The worker publishes completion before its process exits. Give Node
+    // a bounded opportunity to reap it before attempting a pid identity
+    // query or signalling it. All targets remain tracked for teardown.
+    const deadline = performance.now() + 1000;
+    for (const { job_dir, supervisor_pid } of launchedJobs) {
+      const started = path.join(job_dir, "started.json");
+      if (!fs.existsSync(started)) continue;
+      const record = JSON.parse(fs.readFileSync(started, "utf8"));
+      if (record.supervisor_pid === supervisor_pid && record.batch_pid) {
+        track({ pid: record.batch_pid, marker: job_dir });
+      }
+      if (fs.existsSync(path.join(job_dir, "completion.json"))) {
+        while (performance.now() < deadline && presence(supervisor_pid) === "alive") await wait(10);
+      }
+    }
+  } finally { await teardown(); }
 });
-
-test("cancel while queued preserves the other owner and never starts the batch", async () => {
-  const c = setup(); const slotRoot = path.join(c.dir, "slots");
-  const owner = await require("../scripts/mmx-provider-slot.js").acquireMmxSlot({ root: slotRoot });
-  const job = start(path.join(c.dir, "job"), c.options).job_dir;
-  await until(() => fs.existsSync(path.join(job, "worker.lock")));
-  assert.equal(cancel(job).status, "cancel_requested");
-  const r = await finished(job); assert.equal(r.execution.batch_started, false); assert.equal(r.execution.reason, "cancelled");
-  assert.equal(r.execution.batch_spawn_requested, false, "nothing was asked to start"); assert.equal(r.execution.signal_delivery, null);
-  assert.equal(fs.existsSync(owner.path), true); owner.release();
-  assert.equal(fs.existsSync(path.join(job, "receipt.json")), false);
+function jobEnv() {
+  return cleanEnv({ PATH: process.env.PATH, HOME: fixtureHome, USERPROFILE: fixtureHome,
+    MMX_JOB_FAKE_COUNTER: counter });
+}
+function startFake(name) {
+  return start(path.join(root,name),["--prompt-file",prompt,"--concurrency","1"],{batchPath:fakeBatch});
+}
+test("persisted snapshots survive source changes and completed receipt is queryable",async()=>{
+  const launched=startFake("finished");
+  assert.equal(launched.status,"started");
+  assert.equal(status(launched.job_dir).job_dir,launched.job_dir);
+  fs.writeFileSync(prompt,"CHANGED AFTER START\n");
+  const finished=await until(()=>status(launched.job_dir).status==="finished" && status(launched.job_dir));
+  assert.equal(finished.execution.reason,"child_exit");
+  assert.equal(finished.execution.exit_code,0);
+  assert.equal(finished.receipt.gate,"PASS");
+  assert.equal(finished.receipt.stdin_ended,true);
+  assert.equal(verify(launched.job_dir).integrity,"match");
+  assert.equal(fs.readFileSync(path.join(launched.job_dir,"input/shard-0.txt"),"utf8"),"SYNTHETIC REQUEST A\n");
+  fs.writeFileSync(prompt,"SYNTHETIC REQUEST A\n");
 });
-
-test("cancel after the batch started observes the batch exit and keeps the slot held", async () => {
-  const c = setup(); const slotRoot = path.join(c.dir, "slots");
-  const options = [...c.options, "--fixture-delay-ms", "15000"];
-  const job = start(path.join(c.dir, "job"), options).job_dir;
-  const launchBefore = fs.readFileSync(path.join(job, "launch.json"));
-  // Both records are published and complete, and both processes exist,
-  // all before the cancel is requested.
-  const { started, event, observed_ms } = await awaitBatchStart(job);
-  const batchPid = started.batch_pid, fixturePid = event.pid;
-  assert.equal(pidState(batchPid), "alive"); assert.equal(pidState(fixturePid), "alive");
-  const cancelledAt = Date.now();
-  assert.ok(observed_ms >= event.started_ms && cancelledAt >= observed_ms, "the cancel follows the batch start");
-  assert.equal(cancel(job).status, "cancel_requested");
-  const r = await finished(job);
-  assert.equal(r.execution.reason, "cancelled"); assert.equal(r.execution.batch_exit_observed, true);
-  assert.equal(r.execution.termination_confirmed, false); assert.equal(r.execution.slot_released, false);
-  assert.equal(r.execution.slot_release_eligible, false);
-  assert.equal(r.execution.batch_spawn_requested, true); assert.equal(r.execution.batch_started, true);
-  assert.equal(r.execution.batch_spawn_error, null, "a cancelled batch had no spawn error");
-  // What the cancellation signals came to is part of the record, not only a
-  // stderr line: the batch was observed to close, and on Windows the one
-  // taskkill request of this path was accepted.
-  assert.equal(typeof r.execution.signal_delivery, "object");
-  assert.equal(r.execution.signal_delivery.closed, true);
-  assert.ok(r.execution.signal_delivery.undelivered.every(item => typeof item === "string"));
-  if (process.platform === "win32") assert.deepEqual(r.execution.signal_delivery.undelivered, []);
-  // The receipt is whatever the batch wrote before it ended: a cancelled
-  // envelope (the POSIX cooperative path), or nothing but the ordinary
-  // 0-byte file it reserves before a shard starts (the Windows hard kill).
-  // Both are consistent lifecycles; neither is a completion.
-  const receiptBytes = fs.statSync(path.join(job, "receipt.json")).size;
-  assert.equal(r.execution.receipt_exists, receiptBytes > 0);
-  const report = verify(job);
-  assert.equal(report.integrity, "match");
-  assert.equal(report.shard_archive_binding,
-    receiptBytes > 0 ? "completion_bound_plan_and_per_shard_records" : "none_no_receipt");
-  assert.equal(report.termination_confirmed, false, "an observed exit of the batch is not a confirmed termination");
-  // Only the two pids this job recorded are checked, with signal 0.
-  await until(() => pidState(batchPid) === "gone" && pidState(fixturePid) === "gone");
-  assert.equal(fs.existsSync(path.join(slotRoot, "mmx/slot-0")), true);
-  // One launch intent only: the cancel started nothing new and replayed nothing.
-  assert.equal(archiveEntries(shardsOf(job)).filter(f => f.endsWith(".started.json")).length, 1);
-  assert.deepEqual(fs.readFileSync(path.join(job, "launch.json")), launchBefore, "no new worker was launched");
-  const executionBefore = fs.readFileSync(path.join(job, "execution.json"));
-  assert.equal(start(job, options).reused, true);
-  // Exit code 2 here is the replay refusal of a second worker, not the exit
-  // code of the cancelled worker: that one is detached and this test does not
-  // observe it.
-  const replay = cli(["worker", job]);
-  assert.equal(replay.status, 2); assert.equal(JSON.parse(replay.stdout).status, "supervisor_error");
-  assert.deepEqual(fs.readFileSync(path.join(job, "execution.json")), executionBefore);
+test("repeat start is rejected and does not spawn or spend a second request",async()=>{
+  const first=startFake("duplicate");
+  assert.throws(()=>startFake("duplicate"),/EEXIST/);
+  await until(()=>status(first.job_dir).status==="finished");
+  const count=fs.readFileSync(counter,"utf8").trim().split("\n").length;
+  const result=spawnSync(process.execPath,[script,"resume",first.job_dir],{env:jobEnv(),encoding:"utf8"});
+  assert.equal(result.status,0);
+  assert.equal(JSON.parse(result.stdout).resume_policy,"inspect_only_no_automatic_replay");
+  assert.equal(fs.readFileSync(counter,"utf8").trim().split("\n").length,count);
 });
-
-test("pid probe: only ESRCH reads as gone, an unsignallable pid stays alive and an unknown result is an error", async () => {
-  // Real process, signal 0 only: the owned child is alive, then gone once
-  // its exit was observed. This is the platform fact the probe relies on.
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 100)"],
-    { stdio: "ignore", env: cleanEnv(), windowsHide: true, shell: false });
-  const closed = new Promise(resolve => child.once("close", resolve));
-  assert.equal(pidState(child.pid), "alive");
-  await closed;
-  assert.equal(pidState(child.pid), "gone");
-  // Refusals are never read as "gone".
-  const refuse = code => () => { throw Object.assign(new Error(code), { code }); };
-  assert.equal(pidState(1, refuse("EPERM")), "alive");
-  assert.equal(pidState(1, refuse("EACCES")), "alive");
-  assert.equal(pidState(1, refuse("ESRCH")), "gone");
-  for (const code of ["EINVAL", "EAGAIN", "ENOSYS", "UNKNOWN"]) assert.throws(() => pidState(1, refuse(code)), /existence unknown/, code);
-  for (const bad of [0, -1, 1.5, NaN, "123", null, undefined]) assert.throws(() => pidState(bad), /positive integer/, String(bad));
+test("input tampering is reported corrupt and never auto-repaired",async()=>{
+  const job=startFake("tamper").job_dir;
+  await until(()=>status(job).status==="finished");
+  fs.appendFileSync(path.join(job,"input/shard-0.txt"),"tampered");
+  assert.equal(verify(job).integrity,"corrupt");
 });
-
-test("slot deadline leaves a terminal no-launch record without stealing a stale owner", async () => {
-  const c = setup(); const owner = await require("../scripts/mmx-provider-slot.js").acquireMmxSlot({ root: path.join(c.dir, "slots") });
-  const job = start(path.join(c.dir, "job"), [...c.options, "--slot-wait-ms", "10"]).job_dir;
-  const r = await finished(job); assert.equal(r.execution.batch_started, false); assert.equal(r.execution.slot_error, "MMX_SLOT_BUSY");
-  assert.equal(fs.existsSync(owner.path), true); owner.release();
+test("a job without a terminal record remains unknown, not an automatic retry",()=>{
+  const job=path.join(root,"unknown");
+  fs.mkdirSync(job);
+  fs.writeFileSync(path.join(job,"request.json"),JSON.stringify({format:1,prompts:[],profile:{}}));
+  const current=status(job);
+  assert.equal(current.status,"unknown");
+  assert.match(current.note,/Never resubmit/);
+  assert.equal(verify(job).integrity,"corrupt");
 });
-
-test("failed transport retains its slot and cannot replay using its existing key", async () => {
-  const c = setup("FIXTURE_TRANSPORT_FAIL\n"); const job = start(path.join(c.dir, "job"), c.options).job_dir;
-  const r = await finished(job); assert.equal(r.receipt.transport_gate, "NOT_EVALUATED");
-  assert.equal(r.execution.slot_released, false); assert.equal(fs.existsSync(path.join(c.dir, "slots/mmx/slot-0")), true);
-  assert.equal(start(job, c.options).reused, true); assert.equal(cli(["worker", job]).status, 2);
-});
-
-test("permanent worker claim survives a supervisor crash with uncertain completion", { skip: process.platform === "win32" }, async () => {
-  const c = setup(); const options = [...c.options, "--fixture-delay-ms", "400"];
-  const job = start(path.join(c.dir, "job"), options).job_dir;
-  const { started } = await awaitBatchStart(job); process.kill(started.supervisor_pid, "SIGKILL");
-  await until(() => fs.existsSync(path.join(job, "receipt.json.shards/000.input/fixture-end.json")));
-  assert.equal(status(job).status, "unknown"); assert.equal(fs.existsSync(path.join(job, "worker.lock")), true);
-  assert.equal(fs.existsSync(path.join(c.dir, "slots/mmx/slot-0")), true);
-  assert.equal(start(job, options).reused, true); assert.equal(cli(["worker", job]).status, 2);
-});
-
-test("importing parsers installs no signal handlers and durable concurrency stays one", () => {
-  const c = setup(); assert.throws(() => start(path.join(c.dir, "bad"), [...c.options, "--concurrency", "2"]), /concurrency/);
-  const code = `const b=['SIGTERM','SIGINT','SIGHUP'].map(s=>process.listenerCount(s));require(${JSON.stringify(script)});console.log(JSON.stringify(['SIGTERM','SIGINT','SIGHUP'].map((s,i)=>process.listenerCount(s)-b[i])));`;
-  const r = spawnSync(process.execPath, ["-e", code], { encoding: "utf8", env: cleanEnv() });
-  assert.equal(r.status, 0); assert.deepEqual(JSON.parse(r.stdout), [0, 0, 0]);
-});
-
-
-test("SIGHUP after submitter disconnect does not cancel the worker", { skip: process.platform === "win32" }, async () => {
-  const c = setup(); const job = start(path.join(c.dir, "job"), [...c.options, "--fixture-delay-ms", "400"]).job_dir;
-  await until(() => fs.existsSync(path.join(job, "started.json")));
-  process.kill(read(job, "started.json").supervisor_pid, "SIGHUP");
-  const result = await finished(job); assert.equal(result.execution.reason, "child_exit");
-  assert.equal(result.receipt.transport_gate, "PASS"); assert.equal(fs.existsSync(path.join(job, "cancel.request")), false);
-});
-
-test("completion publication failure retains the slot and cannot restart the worker", async () => {
-  const c = setup(); const job = start(path.join(c.dir, "job"), [...c.options, "--fixture-delay-ms", "400"]).job_dir;
-  await awaitBatchStart(job);
-  fs.mkdirSync(path.join(job, "completion.json"));
-  await until(() => fs.existsSync(path.join(job, "execution.json")));
-  assert.equal(status(job).status, "unknown");
-  assert.equal(fs.existsSync(path.join(c.dir, "slots/mmx/slot-0")), true);
-  assert.equal(fs.existsSync(path.join(job, "slot-release.json")), false);
-  assert.equal(cli(["worker", job]).status, 2);
-});
-
-
-test("logical-shard limits and exact CLI version options are preserved in identity", async () => {
-  const c = setup("S".repeat(9000)); const jobs = path.join(c.dir, "jobs");
-  assert.throws(() => submit(jobs, "too-large", [...c.options, "--shard-max-bytes", "8192"]), /exceeds/);
-  assert.equal(fs.existsSync(jobs), false);
-  const options = [...c.options, "--shard-max-bytes", "12288", "--expected-cli-version", "1.0.29"];
-  const job = submit(jobs, "bound-options", options).job_dir; await finished(job);
-  const req = read(job, "request.json");
-  assert.equal(req.batch_args[req.batch_args.indexOf("--shard-max-bytes") + 1], "12288");
-  assert.equal(req.batch_args[req.batch_args.indexOf("--expected-cli-version") + 1], "1.0.29");
-  assert.equal(status(job).receipt.batch.logical_sharding.max_prompt_bytes, 12288);
-  assert.throws(() => submit(jobs, "bound-options", [...c.options, "--shard-max-bytes", "16384", "--expected-cli-version", "1.0.29"]), /idempotency conflict/);
-  assert.throws(() => submit(jobs, "bound-options", [...c.options, "--shard-max-bytes", "12288", "--expected-cli-version", "1.0.30"]), /idempotency conflict/);
-});
-
-
-test("directory fsync failure after completion link remains UNKNOWN and retains the slot", { skip: process.platform !== "linux" }, async () => {
-  const c = setup(); const seed = start(path.join(c.dir, "seed"), c.options).job_dir;
-  await finished(seed); await until(() => fs.existsSync(path.join(seed, "slot-release.json")));
-  // Prepare another fixture request with the same content/options and relocated
-  // absolute snapshot paths; no output evidence or permanent worker claim is copied.
-  const job = path.join(c.dir, "sync-failure"); fs.mkdirSync(job, { mode: 0o700 });
-  fs.cpSync(path.join(seed, "input"), path.join(job, "input"), { recursive: true });
-  const request = fs.readFileSync(path.join(seed, "request.json"), "utf8").split(seed).join(job);
-  fs.writeFileSync(path.join(job, "request.json"), request);
-  fs.writeFileSync(path.join(job, "request-digest.json"), JSON.stringify(fp(path.join(job, "request.json"))));
-  const fault = path.join(c.dir, "fsync-fault.cjs");
-  fs.writeFileSync(fault, `const fs=require('node:fs');const path=require('node:path');
-const job=${JSON.stringify(job)};const dir=fs.statSync(job);const original=fs.fsyncSync;
-fs.fsyncSync=function(fd){const st=fs.fstatSync(fd);
- if(st.isDirectory()&&st.dev===dir.dev&&st.ino===dir.ino&&fs.existsSync(path.join(job,'completion.json')))
-   throw Object.assign(new Error('synthetic directory fsync failure'),{code:'EIO'});
- return original.call(fs,fd);};`);
-  const run = spawnSync(process.execPath, ["--require", fault, script, "worker", job], { encoding: "utf8", timeout: 10000, env: cleanEnv() });
-  assert.equal(run.status, 2, run.stdout + run.stderr);
-  assert.equal(fs.existsSync(path.join(job, "completion.json")), true, "fault is after the visible link");
-  assert.equal(fs.existsSync(path.join(job, "completion-confirmed.json")), false);
-  assert.equal(status(job).status, "unknown"); assert.equal(verify(job).integrity, "incomplete");
-  assert.equal(fs.existsSync(path.join(c.dir, "slots/mmx/slot-0")), true);
-  assert.equal(fs.existsSync(path.join(job, "slot-release.json")), false);
-  assert.equal(cli(["worker", job]).status, 2);
-});
-
-// ---------------------------------------------------------------------------
-// F02: the completion record is bound to the shard archive plan. The expected
-// archive set is derived from that plan and the per-shard execution state,
-// never from whatever survived on disk. status/verify are read-only.
-// ---------------------------------------------------------------------------
-function archiveEntries(dir, base = dir, out = []) {
-  if (!fs.existsSync(dir)) return out;
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const file = path.join(dir, entry.name);
-    if (entry.isDirectory()) archiveEntries(file, base, out); else out.push(path.relative(base, file).split(path.sep).join("/"));
+test("cancel writes an advisory marker without signaling an arbitrary PID",async()=>{
+  const saved=process.env.MMX_JOB_TEST_HANG;
+  process.env.MMX_JOB_TEST_HANG="1";
+  try {
+    const result=startFake("cancel");
+    await until(()=>fs.existsSync(path.join(result.job_dir,"started.json")));
+    const requested=cancel(result.job_dir);
+    assert.equal(requested.status,"cancel_requested");
+    const complete=await until(()=>status(result.job_dir).status==="finished" && status(result.job_dir),12000);
+    assert.equal(complete.execution.reason,"cancelled");
+    assert.equal(verify(result.job_dir).integrity,"match");
+  } finally {
+    if(saved===undefined)delete process.env.MMX_JOB_TEST_HANG;
+    else process.env.MMX_JOB_TEST_HANG=saved;
   }
-  return out.sort();
+});
+
+function fileDigest(file) {
+  const bytes=fs.readFileSync(file);
+  return {bytes:bytes.length,sha256:createHash("sha256").update(bytes).digest("hex")};
 }
-const shardsOf = job => path.join(job, "receipt.json.shards");
-const BINDING = "completion_bound_plan_and_per_shard_records";
-
-test("F02: completion is bound to the shard plan and the archive verifies as a whole", async () => {
-  const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir;
-  const result = await finished(job);
-  assert.equal(result.execution.shard_archive_binding, BINDING);
-  const report = verify(job);
-  assert.equal(report.integrity, "match");
-  assert.equal(report.record_format, 5);
-  assert.equal(report.shard_archive_binding, BINDING);
-  assert.equal(read(job, "completion.json").shard_plan.sha256, fp(path.join(shardsOf(job), "plan.json")).sha256);
-  assert.deepEqual(archiveEntries(shardsOf(job)), ["000.input/fixture-end.json", "000.input/fixture-start.json", "000.input/shard-0.txt",
-    "000.json", "000.raw.json", "000.started.json", "plan.json", "profile.json"]);
-});
-
-const tampers = [
-  ["raw shard receipt deleted", job => fs.unlinkSync(path.join(shardsOf(job), "000.raw.json"))],
-  ["raw shard receipt truncated", job => fs.truncateSync(path.join(shardsOf(job), "000.raw.json"), 8)],
-  ["per-shard record corrupted", job => fs.appendFileSync(path.join(shardsOf(job), "000.json"), "corrupt")],
-  ["per-shard record content rewritten", job => { const file = path.join(shardsOf(job), "000.json"); const record = JSON.parse(fs.readFileSync(file, "utf8")); record.text = "FORGED REPLACEMENT"; fs.writeFileSync(file, JSON.stringify(record, null, 2) + "\n"); }],
-  ["plan metadata rewritten", job => { const file = path.join(shardsOf(job), "plan.json"); const plan = JSON.parse(fs.readFileSync(file, "utf8")); plan.shards[0].material_sha256 = "f".repeat(64); fs.writeFileSync(file, JSON.stringify(plan, null, 2) + "\n"); }],
-  ["whole archive deleted", job => { for (const rel of archiveEntries(shardsOf(job)).slice().reverse()) fs.unlinkSync(path.join(shardsOf(job), rel)); fs.rmdirSync(path.join(shardsOf(job), "000.input")); fs.rmdirSync(shardsOf(job)); }],
-  ["launch intent deleted", job => fs.unlinkSync(path.join(shardsOf(job), "000.started.json"))],
-  ["unexpected archive entry", job => fs.writeFileSync(path.join(shardsOf(job), "999.json"), "{}\n")],
-  ["sealed input snapshot rewritten", job => fs.writeFileSync(path.join(shardsOf(job), "000.input", "shard-0.txt"), "REWRITTEN\n")],
-  ["sealed profile replaced", job => fs.writeFileSync(path.join(shardsOf(job), "profile.json"), "{}\n")],
-];
-for (const [name, mutate] of tampers) {
-  test(`F02: ${name} is reported corrupt and never repaired`, async () => {
-    const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job);
-    assert.equal(verify(job).integrity, "match");
-    // Let the worker finish its own release bookkeeping first: a tamper must
-    // not race with it. On Windows no release happens at all.
-    if (process.platform !== "win32") await until(() => status(job).execution?.slot_released === true);
-    mutate(job);
-    const slotRoot = path.join(c.dir, "slots"), slotsBefore = archiveEntries(slotRoot), archiveBefore = archiveEntries(shardsOf(job));
-    assert.equal(verify(job).integrity, "corrupt", name);
-    assert.equal(verify(job).integrity, "corrupt", "repeated read-only queries agree");
-    assert.equal(status(job).status, "unknown", name);
-    assert.deepEqual(archiveEntries(shardsOf(job)), archiveBefore, "inspection never rewrites the archive");
-    assert.deepEqual(archiveEntries(slotRoot), slotsBefore, "inspection never touches the provider slot");
-    assert.equal(start(job, c.options).reused, true, "the same key resolves to the same job");
-    assert.equal(cli(["worker", job]).status, 2, "corruption never starts another worker");
-  });
+function invocationCount() {
+  return fs.existsSync(counter) ? fs.readFileSync(counter,"utf8").trim().split("\n").filter(Boolean).length : 0;
 }
-
-test("F02: a raw receipt swapped in from another material is rejected", async () => {
-  const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job);
-  const prompt = path.join(c.dir, "other.txt"); fs.writeFileSync(prompt, "SYNTHETIC REQUEST B\n");
-  const other = start(path.join(c.dir, "other"), ["--backend", "fixture", "--prompt-file", prompt, "--slot-root", path.join(c.dir, "slots-other")]).job_dir;
-  await finished(other);
-  if (process.platform !== "win32") await until(() => status(job).execution?.slot_released === true);
-  fs.copyFileSync(path.join(shardsOf(other), "000.raw.json"), path.join(shardsOf(job), "000.raw.json"));
-  assert.equal(verify(job).integrity, "corrupt");
-  assert.equal(status(job).status, "unknown");
-});
-
-test("F02: an archive directory redirected elsewhere is rejected", { skip: process.platform === "win32" }, async () => {
-  const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job);
-  const outside = path.join(c.dir, "moved-archive"); fs.renameSync(shardsOf(job), outside);
-  fs.symlinkSync(outside, shardsOf(job), "dir");
-  assert.equal(verify(job).integrity, "corrupt");
-});
-
-test("F02: a failed shard carries its intent and record but promises no raw receipt", async () => {
-  const c = setup("FIXTURE_TRANSPORT_FAIL\n"); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job);
-  assert.equal(read(job, "receipt.json").shards[0].raw_receipt_file, null);
-  assert.equal(verify(job).integrity, "match");
-  fs.writeFileSync(path.join(shardsOf(job), "000.raw.json"), "{}\n");
-  assert.equal(verify(job).integrity, "corrupt", "a raw receipt the execution never promised is rejected");
-});
-
-test("F02: a job written by an earlier record format is not silently upgraded", async () => {
-  const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job);
-  const requestFile = path.join(job, "request.json"); const request = JSON.parse(fs.readFileSync(requestFile, "utf8"));
-  request.format = 4; fs.writeFileSync(requestFile, JSON.stringify(request, null, 2) + "\n");
-  fs.writeFileSync(path.join(job, "request-digest.json"), JSON.stringify(fp(requestFile)));
-  assert.equal(status(job).status, "unknown");
-  assert.equal(verify(job).integrity, "corrupt");
-});
-
-// ---------------------------------------------------------------------------
-// Archive integrity boundary. The batch reserves receipt.json exclusively
-// before a shard starts. An ordinary 0-byte reservation is a placeholder: a
-// lifecycle recorded without a receipt is consistent with it. Anything else
-// in its place, and any receipt the records did not declare, is refused.
-// ---------------------------------------------------------------------------
-const record = (job, file, value) => fs.writeFileSync(path.join(job, file), JSON.stringify(value, null, 2) + "\n");
-// Re-bind the completion records to the current execution and completion
-// bytes, as a consistent rewrite would do, so that only the changed receipt
-// decides the outcome.
-function rebind(job) {
-  const completion = read(job, "completion.json"); completion.execution = fp(path.join(job, "execution.json"));
-  record(job, "completion.json", completion);
-  const confirmed = read(job, "completion-confirmed.json"); confirmed.completion = fp(path.join(job, "completion.json"));
-  record(job, "completion-confirmed.json", confirmed);
-}
-async function cancelledLifecycle() {
-  const c = setup(); const job = start(path.join(c.dir, "job"), [...c.options, "--fixture-delay-ms", "15000"]).job_dir;
-  await awaitBatchStart(job); assert.equal(cancel(job).status, "cancel_requested"); await finished(job); return job;
-}
-// A lifecycle without a receipt, as the worker records a batch that died
-// before writing its envelope. The Windows hard kill leaves exactly that
-// natively. The POSIX cooperative cancel writes a cancelled envelope instead,
-// so there the bound records are re-declared in the worker's own record shape.
-async function lifecycleWithoutReceipt(t) {
-  const job = await cancelledLifecycle();
-  const execution = read(job, "execution.json"), native = execution.receipt_exists === false;
-  if (!native) {
-    execution.receipt_exists = false; execution.outputs["receipt.json"] = null;
-    record(job, "execution.json", execution);
-    const completion = read(job, "completion.json"); completion.shard_plan = null;
-    record(job, "completion.json", completion);
-    rebind(job);
-    fs.truncateSync(path.join(job, "receipt.json"), 0);
-  }
-  t?.diagnostic(native ? "placeholder left natively by the cancelled batch" : "placeholder re-declared from a POSIX cancelled envelope");
-  const stat = fs.lstatSync(path.join(job, "receipt.json"));
-  assert.ok(stat.isFile() && stat.size === 0, "an ordinary empty placeholder");
+// Build an unlaunched archive so cancellation and validation can be exercised
+// before any supervisor or batch exists, without timing-dependent sleeps.
+function preparedJob(name) {
+  const job=path.join(fs.realpathSync(root),name);
+  fs.mkdirSync(job);
+  fs.mkdirSync(path.join(job,"input"));
+  const file=path.join(job,"input/shard-0.txt");
+  const profileFile=path.join(job,"input/profile.json");
+  fs.writeFileSync(file,"SYNTHETIC REQUEST A\n");
+  fs.copyFileSync(path.join(__dirname,"../profiles/local.json"),profileFile);
+  const request={format:2,created_at:new Date().toISOString(),
+    prompts:[{file,...fileDigest(file)}],profile:{file:profileFile,...fileDigest(profileFile)},
+    batch_script:fs.realpathSync(fakeBatch),batch_script_digest:fileDigest(fakeBatch),
+    runtime:runtimeBinding(),
+    batch_args:["--prompt-file",file,"--concurrency","1","--profile-file",profileFile,"--receipt-file",path.join(job,"receipt.json")]};
+  fs.writeFileSync(path.join(job,"request.json"),JSON.stringify(request));
+  fs.writeFileSync(path.join(job,"request-digest.json"),JSON.stringify(fileDigest(path.join(job,"request.json"))));
   return job;
 }
-
-test("archive: an ordinary empty placeholder verifies without a receipt, and that match does not cover the shard archive", async t => {
-  const job = await lifecycleWithoutReceipt(t);
-  const report = verify(job);
-  assert.equal(report.integrity, "match");
-  assert.equal(report.state, "cancelled");
-  assert.equal(report.shard_archive_binding, "none_no_receipt");
-  assert.equal(read(job, "execution.json").receipt_exists, false);
-  // The match binds the lifecycle records only. Without a receipt the shard
-  // archive is not bound, so damage inside it is not detected by this
-  // integrity result: it is not a statement about that directory.
-  const unbound = path.join(shardsOf(job), "000.input", "fixture-start.json");
-  assert.equal(fs.existsSync(unbound), true);
-  fs.unlinkSync(unbound);
-  assert.equal(verify(job).integrity, "match", "an unbound archive entry lies outside a no-receipt match");
-});
-
-test("archive: a bound receipt truncated to 0 bytes is corrupt", async () => {
-  const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job);
-  if (process.platform !== "win32") await until(() => status(job).execution?.slot_released === true);
-  assert.equal(verify(job).integrity, "match");
-  fs.truncateSync(path.join(job, "receipt.json"), 0);
-  assert.equal(verify(job).integrity, "corrupt", "the records promise bytes that are gone");
-  assert.equal(status(job).status, "unknown");
-});
-
-test("archive: a non-empty but incomplete receipt is not a valid completion record", async () => {
-  const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job);
-  if (process.platform !== "win32") await until(() => status(job).execution?.slot_released === true);
-  const receiptFile = path.join(job, "receipt.json");
-  fs.truncateSync(receiptFile, Math.floor(fs.statSync(receiptFile).size / 2));
-  assert.ok(fs.statSync(receiptFile).size > 0);
-  assert.equal(verify(job).integrity, "corrupt", "the bound bytes changed");
-  // Re-bound as a consistent rewrite would be, the truncated envelope still
-  // fails: the execution cannot be read against an incomplete receipt.
-  const execution = read(job, "execution.json"); execution.outputs["receipt.json"] = fp(receiptFile);
-  record(job, "execution.json", execution); rebind(job);
-  assert.equal(verify(job).integrity, "corrupt", "an incomplete envelope never passes");
-  assert.equal(status(job).status, "unknown");
-});
-
-test("archive: a receipt that appears after the records declared none is refused", async t => {
-  const job = await lifecycleWithoutReceipt(t);
-  assert.equal(verify(job).integrity, "match");
-  fs.writeFileSync(path.join(job, "receipt.json"), '{"status":"cancelled"}\n');
-  assert.equal(verify(job).integrity, "corrupt", "a receipt the execution did not declare");
-  assert.equal(status(job).status, "unknown");
-  assert.equal(cli(["worker", job]).status, 2, "and nothing restarts to make sense of it");
-});
-
-test("archive: a placeholder that is not an ordinary file is refused", async t => {
-  const job = await lifecycleWithoutReceipt(t);
-  const file = path.join(job, "receipt.json");
-  fs.unlinkSync(file); fs.mkdirSync(file);
-  assert.equal(verify(job).integrity, "corrupt", "a directory in its place is not a placeholder");
-  assert.equal(status(job).status, "unknown");
-  // The ordinary empty file is the placeholder again.
-  fs.rmdirSync(file); fs.writeFileSync(file, "");
-  assert.equal(verify(job).integrity, "match");
-});
-
-test("archive: a placeholder replaced by a symbolic link is refused", { skip: process.platform === "win32" }, async t => {
-  const job = await lifecycleWithoutReceipt(t);
-  const file = path.join(job, "receipt.json"), target = path.join(root, "placeholder-target");
-  fs.writeFileSync(target, "");
-  fs.unlinkSync(file); fs.symlinkSync(target, file);
-  assert.equal(verify(job).integrity, "corrupt", "a link to an empty file is not an ordinary placeholder");
-  assert.equal(status(job).status, "unknown");
-  fs.writeFileSync(target, '{"status":"cancelled"}\n');
-  assert.equal(verify(job).integrity, "corrupt", "nor is a link to a non-empty file");
-});
-
-// ---------------------------------------------------------------------------
-// V2.2.3: the execution record tells three lifecycles apart: never asked to
-// start, asked and failed to start, and started. A ChildProcess object is a
-// request, not a process: "started" is the 'spawn' event.
-// ---------------------------------------------------------------------------
-test("batchFacts: a requested start, an observed spawn, a failed creation and an observed close are different facts", () => {
-  const child = { pid: 4242 };
-  const facts = { child: null, spawned: false, closed: null, spawnError: null };
-  assert.deepEqual(batchFacts(facts),
-    { batch_spawn_requested: false, batch_started: false, batch_spawn_error: null, batch_exit_observed: false, exit_code: null, signal: null });
-  // Asked, created, ran, closed: the ordinary lifecycle.
-  assert.deepEqual(batchFacts({ child, spawned: true, closed: { code: 0, signal: null }, spawnError: null }),
-    { batch_spawn_requested: true, batch_started: true, batch_spawn_error: null, batch_exit_observed: true, exit_code: 0, signal: null });
-  // Asked and refused by the operating system: Node emits 'error' and then
-  // 'close' with a negative code (-4058 for a missing executable on this
-  // Windows host) and never 'spawn'. This used to be recorded as started.
-  assert.deepEqual(batchFacts({ child, spawned: false, closed: { code: -4058, signal: null }, spawnError: "ENOENT" }),
-    { batch_spawn_requested: true, batch_started: false, batch_spawn_error: "ENOENT", batch_exit_observed: true, exit_code: -4058, signal: null });
-  // A refused kill() after a successful start is not a spawn error.
-  assert.equal(batchFacts({ child, spawned: true, closed: null, spawnError: "EPERM" }).batch_spawn_error, null);
-  // Asked, not yet created, nothing observed: no error is invented.
-  assert.deepEqual(batchFacts({ child, spawned: false, closed: null, spawnError: null }),
-    { batch_spawn_requested: true, batch_started: false, batch_spawn_error: null, batch_exit_observed: false, exit_code: null, signal: null });
-});
-
-async function completedLifecycle() {
-  const c = setup(); const job = start(path.join(c.dir, "job"), c.options).job_dir; await finished(job); return job;
+function runWorker(job) {
+  return spawnSync(process.execPath,[script,"worker",job],{env:jobEnv(),encoding:"utf8",timeout:12000});
 }
 
-test("execution record: a normal completion states a started batch, no spawn error and no delivery record", async () => {
-  const job = await completedLifecycle(); const execution = read(job, "execution.json");
-  assert.equal(execution.batch_spawn_requested, true);
-  assert.equal(execution.batch_started, true);
-  assert.equal(execution.batch_spawn_error, null);
-  assert.equal(execution.signal_delivery, null);
-  assert.equal(read(job, "started.json").batch_spawn_requested, true);
-  assert.equal(verify(job).integrity, "match");
-  assert.equal(verify(job).record_format, 5);
-});
 
-// Rewrites the execution record of a job from its original, as a consistent
-// rewrite would do, and returns what verify() then says about it.
-function withExecution(job, change) {
-  const original = read(job, "execution.json");
-  const execution = JSON.parse(JSON.stringify(original));
-  change(execution);
-  record(job, "execution.json", execution); rebind(job);
-  const report = verify(job);
-  record(job, "execution.json", original); rebind(job);
-  return report;
+test("MAC-10 verified runtime binds Node, MMX wrapper, guard and CLI before worker launch", () => {
+  const runtime=runtimeBinding();
+  assert.equal(runtime.format,1);
+  assert.equal(runtime.node_version,process.version);
+  assert.equal(runtime.files.length,6);
+  assert.ok(runtime.files.some(v=>v.file.endsWith("mmx-message-stream.js")));
+  assert.ok(runtime.files.some(v=>v.file.endsWith("mmx-native-budget.js")));
+  assert.ok(runtime.files.some(v=>v.file.endsWith("fetch-timeout-guard.js")));
+  for(const record of runtime.files)assert.equal(record.sha256,fileDigest(record.file).sha256);
+  for(const [name,mutate]of [
+    ["node-version", req=>{req.runtime.node_version="v0.0.0";}],
+    ["guard-digest", req=>{req.runtime.files.find(f=>f.file.endsWith("fetch-timeout-guard.js")).sha256="a".repeat(64);}],
+    ["cli-entry", req=>{req.runtime.cli={file:"/fake/mmx",sha256:"a".repeat(64),bytes:4,package:null};}],
+  ]) {
+    const job=preparedJob("runtime-drift-"+name);
+    const reqFile=path.join(job,"request.json");
+    const req=JSON.parse(fs.readFileSync(reqFile,"utf8"));
+    mutate(req);
+    fs.writeFileSync(reqFile,JSON.stringify(req));
+    fs.writeFileSync(path.join(job,"request-digest.json"),JSON.stringify(fileDigest(reqFile)));
+    const count=invocationCount();
+    assert.equal(verify(job).integrity,"corrupt",name);
+    assert.equal(runWorker(job).status,2,name);
+    assert.equal(invocationCount(),count,name+" may not call provider");
+  }
+});
+// Build a synthetic mmx-cli package whose shim sits on PATH, so findMmx
+// resolves the package entry — the provable chain. POSIX uses a symlink (or
+// copy) named `mmx`; Windows uses an npm-style mmx.cmd shim whose package
+// lives beside it, exactly like a real npm global install.
+function provableCli(label, version) {
+  const sandbox = fs.mkdtempSync(path.join(root, label + "-"));
+  const binDir = path.join(sandbox, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const pkgDir = process.platform === "win32"
+    ? path.join(binDir, "node_modules", "mmx-cli")
+    : path.join(sandbox, "pkg", "node_modules", "mmx-cli");
+  fs.mkdirSync(path.join(pkgDir, "dist"), { recursive: true });
+  fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({
+    name: "mmx-cli", version: version || "9.9.9", bin: { mmx: "dist/mmx.mjs" },
+  }));
+  const entry = path.join(pkgDir, "dist", "mmx.mjs");
+  // The entry must carry the executable bit: findMmx checks X_OK through the
+  // shim, and a symlink's access check lands on its target.
+  fs.writeFileSync(entry, "// synthetic CLI entry\n", { mode: 0o755 });
+  fs.chmodSync(entry, 0o755);
+  let shim;
+  if (process.platform === "win32") {
+    shim = path.join(binDir, "mmx.cmd");
+    fs.writeFileSync(shim, [
+      "@ECHO off",
+      "SETLOCAL",
+      '"%_prog%" "%dp0%\\node_modules\\mmx-cli\\dist\\mmx.mjs" %*',
+      "",
+    ].join("\n"));
+  } else {
+    shim = path.join(binDir, "mmx");
+    try { fs.symlinkSync(entry, shim); }
+    catch { fs.copyFileSync(entry, shim); fs.chmodSync(shim, 0o755); }
+  }
+  return { sandbox, binDir, pkgDir, entry, shim };
 }
-
-test("execution record: the lifecycles cannot be mixed, and a mixed record fails closed", async () => {
-  const job = await completedLifecycle();
-  assert.equal(withExecution(job, () => {}).integrity, "match", "rewriting the same record is still consistent");
-  assert.equal(withExecution(job, e => { e.batch_spawn_error = "ENOENT"; }).integrity, "corrupt",
-    "a started batch does not also carry a spawn error");
-  assert.equal(withExecution(job, e => { e.batch_started = false; }).integrity, "corrupt",
-    "a failed start must report an error code");
-  assert.equal(withExecution(job, e => { e.batch_spawn_requested = false; }).integrity, "corrupt",
-    "started.json says the start was requested");
-  assert.equal(withExecution(job, e => { e.signal_delivery = { closed: true, undelivered: [] }; }).integrity, "corrupt",
-    "a batch that was not cancelled carries no delivery record");
-  assert.equal(withExecution(job, e => { e.signal_delivery = { closed: true, undelivered: "none" }; }).integrity, "corrupt",
-    "the delivery record has a shape");
-  assert.equal(withExecution(job, e => { delete e.batch_spawn_requested; }).integrity, "corrupt",
-    "a record of the current format states whether the start was requested");
+// A shell wrapper that execs the package shim: what it finally executes cannot
+// be proven by the shared rule, so the chain is unresolved by design. POSIX
+// only; on Windows a bare `mmx` wrapper is simply not found, which the
+// kind-agnostic unresolved assertions accept.
+function wrapperOver(label, version) {
+  const cli = provableCli(label, version);
+  const binDir = path.join(cli.sandbox, "wrapper-bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const wrapper = path.join(binDir, "mmx");
+  fs.writeFileSync(wrapper, ["#!/bin/bash", `exec env "${cli.shim}" "$@"`, ""].join("\n"));
+  fs.chmodSync(wrapper, 0o755);
+  return { ...cli, binDir, wrapper };
+}
+function withPath(value, run) {
+  const saved = process.env.PATH;
+  process.env.PATH = cleanEnv({ PATH: value }).PATH;
+  try { return run(); } finally { process.env.PATH = saved; }
+}
+const POSIX_ONLY = { skip: process.platform === "win32" };
+// One shared provable chain for every test that just needs a launchable job:
+// this whole file runs with the shim first on PATH, so preparedJob records a
+// resolved binding and every spawned worker agrees with it.
+const PROVABLE = provableCli("shared-cli", "9.9.9");
+process.env.PATH = cleanEnv({ PATH: PROVABLE.binDir }).PATH;
+test("MAC-10 a package-owned shim on PATH binds the executed package", () => {
+  const box = provableCli("provable-shim", "9.9.9");
+  withPath(box.binDir, () => {
+    const runtime = runtimeBinding();
+    assert.equal(runtime.cli.kind, "package_entry");
+    assert.equal(runtime.cli.resolution, "resolved");
+    assert.equal(runtime.cli.entry.file, fs.realpathSync(box.entry));
+    assert.equal(runtime.cli.package.version, "9.9.9");
+    assert.equal(runtime.cli.package.file, fs.realpathSync(path.join(box.pkgDir, "package.json")));
+    assert.equal(runtime.cli.launcher, null, "no launcher guess is recorded");
+  });
+});
+test("MAC-10 a shell wrapper that shadows the npm shim is unprovable and refuses to launch", POSIX_ONLY, () => {
+  // The macOS layout where ~/.local/bin/mmx is a shell wrapper: what the
+  // wrapper finally executes cannot be proven without scanning shell text,
+  // which is forbidden. The binding stays unresolved and a durable job refuses
+  // to launch before creating any job state.
+  const box = wrapperOver("wrapper-path", "9.9.9");
+  withPath(box.binDir, () => {
+    const runtime = runtimeBinding();
+    assert.ok(runtime.cli, "the CLI record must stay bound");
+    assert.equal(runtime.cli.kind, "custom_launcher");
+    assert.equal(runtime.cli.resolution, "unresolved");
+    assert.equal(runtime.cli.package, null, "no package identity may be invented");
+    assert.equal(runtime.cli.entry, null, "no entry identity may be invented");
+    assert.equal(runtime.cli.launcher.file, fs.realpathSync(box.wrapper));
+    const jobDir = path.join(box.sandbox, "refused-job");
+    const promptFile = path.join(box.sandbox, "prompt.txt");
+    fs.writeFileSync(promptFile, "SYNTHETIC REQUEST A\n");
+    const count = invocationCount();
+    assert.throws(() => start(jobDir, ["--prompt-file", promptFile, "--concurrency", "1"]),
+      /not provable/, "start must refuse an unprovable chain");
+    assert.equal(fs.existsSync(jobDir), false, "no job state may be created");
+    assert.equal(invocationCount(), count);
+  });
+});
+test("MAC-10 a same-named package in an unrelated directory is not a binding", () => {
+  // An mmx-cli package.json that exists somewhere else on disk must never be
+  // accepted as the binding. Only the package that owns the resolved entry
+  // counts; the decoy must lose.
+  const box = provableCli("unrelated-pkg", "9.9.9");
+  const decoy = path.join(box.sandbox, "elsewhere");
+  fs.mkdirSync(decoy, { recursive: true });
+  fs.writeFileSync(path.join(decoy, "package.json"), JSON.stringify({
+    name: "mmx-cli", version: "0.0.1-decoy",
+  }));
+  withPath(box.binDir, () => {
+    const runtime = runtimeBinding();
+    assert.equal(runtime.cli.resolution, "resolved");
+    assert.equal(runtime.cli.package.version, "9.9.9", "a decoy package must not win");
+    assert.equal(runtime.cli.package.file, fs.realpathSync(path.join(box.pkgDir, "package.json")));
+    assert.notEqual(runtime.cli.package.file, fs.realpathSync(path.join(decoy, "package.json")));
+  });
+});
+test("MAC-10 an undeterminable execution chain is reported as unknown", POSIX_ONLY, () => {
+  // A launcher that executes no resolvable mmx-cli entry leaves the binding
+  // explicitly unresolved instead of fabricating a package identity.
+  const sandbox = fs.mkdtempSync(path.join(root, "unresolved-"));
+  const binDir = path.join(sandbox, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const wrapper = path.join(binDir, "mmx");
+  fs.writeFileSync(wrapper, ["#!/bin/bash", "exec /usr/bin/true \"$@\"", ""].join("\n"));
+  fs.chmodSync(wrapper, 0o755);
+  withPath(binDir, () => {
+    const runtime = runtimeBinding();
+    assert.ok(runtime.cli, "the launcher must stay bound");
+    assert.equal(runtime.cli.kind, "custom_launcher");
+    assert.equal(runtime.cli.resolution, "unresolved");
+    assert.equal(runtime.cli.package, null, "no package identity may be invented");
+    assert.equal(runtime.cli.entry, null, "no entry identity may be invented");
+    assert.equal(runtime.cli.launcher.file, fs.realpathSync(wrapper));
+  });
+});
+test("MAC-10 start refuses and creates no job state when the chain is unprovable", () => {
+  const sandbox = fs.mkdtempSync(path.join(root, "refuse-start-"));
+  const binDir = path.join(sandbox, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const wrapper = path.join(binDir, "mmx");
+  fs.writeFileSync(wrapper, ["#!/bin/bash", "exec /usr/bin/true \"$@\"", ""].join("\n"));
+  fs.chmodSync(wrapper, 0o755);
+  const promptFile = path.join(sandbox, "prompt.txt");
+  fs.writeFileSync(promptFile, "SYNTHETIC REQUEST A\n");
+  const jobDir = path.join(sandbox, "job");
+  const count = invocationCount();
+  withPath(binDir, () => {
+    assert.throws(() => start(jobDir, ["--prompt-file", promptFile, "--concurrency", "1"]),
+      /not provable/);
+  });
+  assert.equal(fs.existsSync(jobDir), false, "no job directory may be created");
+  assert.equal(invocationCount(), count, "a refused start may not call the provider");
+});
+test("MAC-10 the worker refuses a recorded unprovable chain even without drift", () => {
+  // A job whose recorded binding was already unresolved must never reach the
+  // provider, even when the recorded bytes still match the current binding.
+  const sandbox = fs.mkdtempSync(path.join(root, "worker-gate-"));
+  const binDir = path.join(sandbox, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const wrapper = path.join(binDir, "mmx");
+  fs.writeFileSync(wrapper, ["#!/bin/bash", "exec /usr/bin/true \"$@\"", ""].join("\n"));
+  fs.chmodSync(wrapper, 0o755);
+  const job = withPath(binDir, () => preparedJob("worker-gate-unresolved"));
+  const count = invocationCount();
+  withPath(binDir, () => {
+    assert.equal(runWorker(job).status, 2);
+  });
+  assert.equal(invocationCount(), count, "an unprovable recording may not call the provider");
+});
+test("MAC-10 launcher selection agrees with mmx-chat findMmx (X_OK policy)", POSIX_ONLY, () => {
+  // A non-executable shim is skipped by findMmx; the job must make the same
+  // choice instead of binding the first name match.
+  const boxA = provableCli("xok-a", "1.1.1");
+  const boxB = provableCli("xok-b", "2.2.2");
+  fs.chmodSync(boxA.shim, 0o644); // present but not executable
+  const pathValue = boxA.binDir + path.delimiter + boxB.binDir;
+  withPath(pathValue, () => {
+    const runtime = runtimeBinding();
+    const wrapperChoice = findMmx();
+    assert.ok(wrapperChoice && wrapperChoice.argsPrefix.length === 1,
+      "findMmx must resolve the executable shim");
+    assert.equal(runtime.cli.resolution, "resolved");
+    assert.equal(runtime.cli.package.version, "2.2.2",
+      "the non-executable shim must be skipped exactly like findMmx");
+    assert.equal(runtime.cli.entry.file, fs.realpathSync(boxB.entry));
+  });
+});
+test("MAC-10 a package entry under a CJK and space path binds normally", () => {
+  // Legitimate paths containing Chinese characters and spaces must not break
+  // the provable chain: the shim resolves and the package is bound.
+  const sandbox = fs.mkdtempSync(path.join(root, "cjk-path-"));
+  const base = path.join(sandbox, "中文 目录");
+  const binDir = path.join(base, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const pkgDir = process.platform === "win32"
+    ? path.join(binDir, "node_modules", "mmx-cli")
+    : path.join(base, "pkg", "node_modules", "mmx-cli");
+  fs.mkdirSync(path.join(pkgDir, "dist"), { recursive: true });
+  fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({
+    name: "mmx-cli", version: "3.3.3", bin: { mmx: "dist/mmx.mjs" },
+  }));
+  const entry = path.join(pkgDir, "dist", "mmx.mjs");
+  // The entry must carry the executable bit: findMmx checks X_OK through the
+  // shim, and a symlink's access check lands on its target.
+  fs.writeFileSync(entry, "// synthetic CLI entry\n", { mode: 0o755 });
+  fs.chmodSync(entry, 0o755);
+  let shim;
+  if (process.platform === "win32") {
+    shim = path.join(binDir, "mmx.cmd");
+    fs.writeFileSync(shim, [
+      "@ECHO off",
+      "SETLOCAL",
+      '"%_prog%" "%dp0%\\node_modules\\mmx-cli\\dist\\mmx.mjs" %*',
+      "",
+    ].join("\n"));
+  } else {
+    shim = path.join(binDir, "mmx");
+    try { fs.symlinkSync(entry, shim); }
+    catch { fs.copyFileSync(entry, shim); fs.chmodSync(shim, 0o755); }
+  }
+  withPath(binDir, () => {
+    const runtime = runtimeBinding();
+    assert.equal(runtime.cli.resolution, "resolved");
+    assert.equal(runtime.cli.package.version, "3.3.3");
+    assert.equal(runtime.cli.entry.file, fs.realpathSync(entry));
+  });
+});
+test("MAC-10 a comment that names an mmx-cli entry is never a binding", () => {
+  // A wrapper whose comment mentions a real package entry but whose code
+  // executes something else must stay unresolved. Comments are not execution.
+  const box = provableCli("comment-decoy", "9.9.9");
+  const binDir = path.join(box.sandbox, "comment-bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const wrapper = path.join(binDir, "mmx");
+  fs.writeFileSync(wrapper, [
+    "#!/bin/bash",
+    `# exec "${box.entry}"`,
+    "exec /usr/bin/true \"$@\"",
+    "",
+  ].join("\n"));
+  fs.chmodSync(wrapper, 0o755);
+  const jobDir = path.join(box.sandbox, "comment-job");
+  const promptFile = path.join(box.sandbox, "prompt.txt");
+  fs.writeFileSync(promptFile, "SYNTHETIC REQUEST A\n");
+  const count = invocationCount();
+  withPath(binDir, () => {
+    const runtime = runtimeBinding();
+    assert.equal(runtime.cli.resolution, "unresolved",
+      "a commented path must never claim resolution");
+    assert.equal(runtime.cli.package, null);
+    assert.throws(() => start(jobDir, ["--prompt-file", promptFile, "--concurrency", "1"]),
+      /not provable/);
+  });
+  assert.equal(fs.existsSync(jobDir), false);
+  assert.equal(invocationCount(), count);
+});
+test("MAC-10 a package upgrade is a runtime drift that refuses to launch", () => {
+  const box = provableCli("pkg-upgrade", "9.9.9");
+  const job = withPath(box.binDir, () => preparedJob("runtime-drift-package-upgrade"));
+  // The package is upgraded in place after the job was recorded.
+  fs.writeFileSync(path.join(box.pkgDir, "package.json"), JSON.stringify({
+    name: "mmx-cli", version: "9.9.10", bin: { mmx: "dist/mmx.mjs" },
+  }));
+  const count = invocationCount();
+  withPath(box.binDir, () => {
+    assert.equal(verify(job).integrity, "corrupt");
+    assert.equal(runWorker(job).status, 2);
+  });
+  assert.equal(invocationCount(), count, "a package upgrade may not call the provider");
+});
+test("MAC-10 a changed CLI entry is a runtime drift that refuses to launch", () => {
+  const box = provableCli("entry-change", "9.9.9");
+  const job = withPath(box.binDir, () => preparedJob("runtime-drift-entry-change"));
+  // The executed entry changes while the declared version stays the same.
+  fs.writeFileSync(box.entry, "// synthetic CLI entry, changed\n");
+  const count = invocationCount();
+  withPath(box.binDir, () => {
+    assert.equal(verify(job).integrity, "corrupt");
+    assert.equal(runWorker(job).status, 2);
+  });
+  assert.equal(invocationCount(), count, "a changed entry may not call the provider");
+});
+test("MAC-10 a PATH drift is a runtime drift that refuses to launch", () => {
+  const first = provableCli("path-drift-a", "9.9.9");
+  const second = provableCli("path-drift-b", "9.9.10");
+  const job = withPath(first.binDir, () => preparedJob("runtime-drift-path"));
+  const count = invocationCount();
+  // The same job is verified against a different package on PATH.
+  withPath(second.binDir, () => {
+    assert.equal(verify(job).integrity, "corrupt");
+    assert.equal(runWorker(job).status, 2);
+  });
+  assert.equal(invocationCount(), count, "a PATH drift may not call the provider");
+});
+test("MAC-10 drift of the preloaded undici copy refuses to launch", () => {
+  // The undici copy that mmx-chat's fetch guard would preload is part of the
+  // execution identity: mutating it after recording is drift.
+  const box = provableCli("preload-drift", "9.9.9");
+  const undiciDir = path.join(box.pkgDir, "node_modules", "undici");
+  fs.mkdirSync(undiciDir, { recursive: true });
+  fs.writeFileSync(path.join(undiciDir, "package.json"), JSON.stringify({
+    name: "undici", version: "0.0.0", main: "index.js",
+  }));
+  const undici = path.join(undiciDir, "index.js");
+  fs.writeFileSync(undici, "module.exports = {};\n");
+  const job = withPath(box.binDir, () => preparedJob("runtime-drift-preload"));
+  withPath(box.binDir, () => {
+    const runtime = runtimeBinding();
+    assert.equal(runtime.cli.resolution, "resolved");
+    assert.ok(runtime.cli.preload, "the resolvable undici copy must be bound");
+    assert.equal(runtime.cli.preload.file, fs.realpathSync(undici));
+  });
+  fs.writeFileSync(undici, "module.exports = { changed: true };\n");
+  const count = invocationCount();
+  withPath(box.binDir, () => {
+    assert.equal(verify(job).integrity, "corrupt");
+    assert.equal(runWorker(job).status, 2);
+  });
+  assert.equal(invocationCount(), count, "a preload drift may not call the provider");
+});
+test("MAC-10 cancelling a finished job never re-invokes the provider", () => {
+  const job = preparedJob("cancel-after-finish");
+  assert.equal(runWorker(job).status, 0);
+  const count = invocationCount();
+  const result = cancel(job);
+  assert.equal(result.status, "finished", "a finished job cannot be cancelled");
+  assert.equal(fs.existsSync(path.join(job, "cancel.request")), false,
+    "cancelling a finished job must not write a cancel marker");
+  assert.equal(runWorker(job).status, 2, "a finished job may not be replayed");
+  assert.equal(invocationCount(), count, "cancelling a finished job may not call the provider");
+});
+test("legacy MMX jobs without runtime identity remain inspect-only and cannot execute", () => {
+  const job=preparedJob("legacy-runtime");
+  const reqFile=path.join(job,"request.json");
+  const req=JSON.parse(fs.readFileSync(reqFile,"utf8"));
+  delete req.runtime;
+  fs.writeFileSync(reqFile,JSON.stringify(req));
+  fs.writeFileSync(path.join(job,"request-digest.json"),JSON.stringify(fileDigest(reqFile)));
+  const count=invocationCount();
+  assert.equal(status(job).status,"unknown");
+  assert.equal(runWorker(job).status,2);
+  assert.equal(invocationCount(),count);
+});
+test("a cancel marker published before worker start never invokes the batch",()=>{
+  const job=preparedJob("pre-cancelled");
+  const count=invocationCount();
+  assert.equal(cancel(job).status,"cancel_requested");
+  const run=runWorker(job);
+  assert.equal(run.status,0,run.stdout+run.stderr);
+  assert.equal(invocationCount(),count);
+  const current=status(job);
+  assert.equal(current.status,"finished");
+  assert.equal(current.execution.reason,"cancelled");
+  assert.equal(current.execution.batch_started,false);
+  assert.equal(current.execution.termination_confirmed,true);
+  assert.equal(verify(job).integrity,"match");
 });
 
-test("execution record: a cancelled batch carries what its signals came to, and loses integrity without it", async () => {
-  const job = await cancelledLifecycle(); const execution = read(job, "execution.json");
-  assert.ok(["cancelled", "supervisor_timeout"].includes(execution.reason));
-  assert.equal(typeof execution.signal_delivery, "object");
-  assert.equal(execution.signal_delivery.closed, true);
-  assert.equal(withExecution(job, e => { e.signal_delivery = null; }).integrity, "corrupt",
-    "a cancellation without its delivery record is not a consistent record");
-  assert.equal(withExecution(job, e => { e.signal_delivery.closed = "yes"; }).integrity, "corrupt");
+test("changed batch arguments cannot substitute an unsnapshotted prompt",()=>{
+  const job=preparedJob("argv-binding");
+  const requestFile=path.join(job,"request.json");
+  const request=JSON.parse(fs.readFileSync(requestFile,"utf8"));
+  request.batch_args[1]=prompt;
+  fs.writeFileSync(requestFile,JSON.stringify(request));
+  // Even a consistently rehashed request must still bind the declared snapshots.
+  fs.writeFileSync(path.join(job,"request-digest.json"),JSON.stringify(fileDigest(requestFile)));
+  const count=invocationCount();
+  assert.equal(verify(job).integrity,"corrupt");
+  assert.equal(runWorker(job).status,2);
+  assert.equal(invocationCount(),count);
+});
+
+test("input directory symlinks cannot bypass snapshot containment",{skip:process.platform==="win32"},()=>{
+  const job=preparedJob("symlink-input");
+  const outside=path.join(root,"outside-input");
+  fs.renameSync(path.join(job,"input"),outside);
+  fs.symlinkSync(outside,path.join(job,"input"),"dir");
+  assert.equal(verify(job).integrity,"corrupt");
+  const count=invocationCount();
+  assert.equal(runWorker(job).status,2);
+  assert.equal(invocationCount(),count);
+});
+
+test("completion hashes detect changed receipt, output, and exit status",async()=>{
+  for (const [name,mutate] of [
+    ["receipt",job=>fs.writeFileSync(path.join(job,"receipt.json"),JSON.stringify({status:"ok",gate:"FAIL"}))],
+    ["stdout",job=>fs.appendFileSync(path.join(job,"stdout.json"),"changed\n")],
+    ["execution",job=>{
+      const file=path.join(job,"execution.json");
+      const record=JSON.parse(fs.readFileSync(file,"utf8"));
+      record.exit_code=17;
+      fs.writeFileSync(file,JSON.stringify(record));
+    }],
+  ]) {
+    const job=startFake("output-tamper-"+name).job_dir;
+    await until(()=>status(job).status==="finished");
+    mutate(job);
+    assert.equal(verify(job).integrity,"corrupt",name);
+    assert.equal(status(job).status,"unknown",name);
+  }
+});
+
+test("a partial completion publication is unknown and never replayed",async()=>{
+  const job=startFake("incomplete-publication").job_dir;
+  await until(()=>status(job).status==="finished");
+  fs.unlinkSync(path.join(job,"completion.json"));
+  const count=invocationCount();
+  assert.equal(status(job).status,"unknown");
+  assert.equal(verify(job).integrity,"incomplete");
+  assert.equal(runWorker(job).status,2);
+  assert.equal(invocationCount(),count);
+});
+
+test("worker re-entry cannot overwrite a completed archive or launch twice",async()=>{
+  const job=startFake("worker-reentry").job_dir;
+  await until(()=>status(job).status==="finished");
+  const before=fs.readFileSync(path.join(job,"execution.json"),"utf8");
+  const count=invocationCount();
+  assert.equal(runWorker(job).status,2);
+  assert.equal(invocationCount(),count);
+  assert.equal(fs.readFileSync(path.join(job,"execution.json"),"utf8"),before);
+  assert.equal(verify(job).integrity,"match");
+});
+
+test("ignored SIGTERM is escalated without claiming all descendants stopped",{skip:process.platform==="win32"},async()=>{
+  const keys=["MMX_JOB_TEST_HANG","MMX_JOB_IGNORE_TERM","MMX_JOB_FAKE_READY"];
+  const saved=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
+  const ready=path.join(root,"ignore-term-ready");
+  process.env.MMX_JOB_TEST_HANG="1";
+  process.env.MMX_JOB_IGNORE_TERM="1";
+  process.env.MMX_JOB_FAKE_READY=ready;
+  let job;
+  try {
+    job=startFake("ignore-term").job_dir;
+    await until(()=>fs.existsSync(ready));
+    cancel(job);
+    const finished=await until(()=>status(job).status==="finished" && status(job),12000);
+    assert.equal(finished.execution.reason,"cancelled");
+    assert.equal(finished.execution.signal,"SIGKILL");
+    assert.equal(finished.execution.batch_exit_observed,true);
+    assert.equal(finished.execution.termination_confirmed,false);
+    assert.equal(verify(job).integrity,"match");
+  } finally {
+    for(const key of keys) if(saved[key]===undefined) delete process.env[key]; else process.env[key]=saved[key];
+    if(job && status(job).status!=="finished") cancel(job);
+  }
+});
+
+test("importing job and batch parsers installs no process signal handlers",()=>{
+  const code=`const before=["SIGTERM","SIGINT","SIGHUP"].map(s=>process.listenerCount(s));require(${JSON.stringify(script)});process.stdout.write(JSON.stringify(["SIGTERM","SIGINT","SIGHUP"].map((s,i)=>process.listenerCount(s)-before[i])));`;
+  const result=spawnSync(process.execPath,["-e",code],{env:jobEnv(),encoding:"utf8"});
+  assert.equal(result.status,0,result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout),[0,0,0]);
+});
+
+test("verify CLI fails closed for corrupt or incomplete archives",async()=>{
+  const complete=startFake("verify-cli-complete").job_dir;
+  await until(()=>status(complete).status==="finished");
+  const incomplete=preparedJob("verify-cli-incomplete");
+  for(const [job,integrity,exitCode] of [
+    [complete,"match",0], [incomplete,"incomplete",2], [path.join(root,"absent"),"corrupt",2],
+  ]) {
+    const result=spawnSync(process.execPath,[script,"verify",job],{env:jobEnv(),encoding:"utf8"});
+    assert.equal(JSON.parse(result.stdout).integrity,integrity);
+    assert.equal(result.status,exitCode);
+  }
+});
+
+test("MAC-01 durable job to real batch to fake wrapper sends one request on quota", { timeout: 16000 }, async () => {
+  const wrapper = path.join(root, "quota-job-wrapper.cjs");
+  const independentCount = path.join(root, "quota-job-invocations");
+  fs.writeFileSync(wrapper, [
+    '"use strict";',
+    'const fs=require("node:fs");',
+    'fs.appendFileSync(process.env.MMX_E2E_COUNT, "1\\n");',
+    'process.stdout.write(JSON.stringify({status:"quota_error",cli_invoked:true,complete:false,truncated:false,error:"synthetic 429"})+"\\n");',
+  ].join("\n")+"\n");
+  const previousOptions = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = "--require " + JSON.stringify(require.resolve("./fixtures/batch-wrapper-preload.cjs"));
+  const oldWrapper = process.env.MMX_TEST_WRAPPER;
+  const oldCount = process.env.MMX_E2E_COUNT;
+  process.env.MMX_TEST_WRAPPER = wrapper;
+  process.env.MMX_E2E_COUNT = independentCount;
+  let job;
+  try {
+    job = start(path.join(root, "real-batch-quota"), ["--prompt-file", prompt, "--concurrency", "1"]).job_dir;
+    const finished = await until(() => status(job).status === "finished" && status(job), 12000);
+    assert.equal(finished.receipt.shards.length, 1);
+    assert.equal(finished.receipt.shards[0].status, "quota_error");
+    assert.equal(finished.receipt.shards[0].retried, false);
+    assert.equal(finished.receipt.shards[0].retry_skipped_reason, "quota_cause_unknown");
+    assert.equal(fs.readFileSync(independentCount, "utf8").trim().split("\n").length, 1);
+    assert.equal(verify(job).integrity, "match");
+  } finally {
+    if (previousOptions === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = previousOptions;
+    if (oldWrapper === undefined) delete process.env.MMX_TEST_WRAPPER;
+    else process.env.MMX_TEST_WRAPPER = oldWrapper;
+    if (oldCount === undefined) delete process.env.MMX_E2E_COUNT;
+    else process.env.MMX_E2E_COUNT = oldCount;
+    if (job && status(job).status !== "finished") cancel(job);
+  }
+});
+
+test("real batch cancellation lets wrappers clean their detached CLI before exit",{skip:process.platform==="win32"},async()=>{
+  const wrapper=path.join(root,"cleanup-wrapper.cjs");
+  const ready=path.join(root,"cleanup-child-pid");
+  const cleaned=path.join(root,"cleanup-confirmed");
+  fs.writeFileSync(wrapper,`
+const fs=require("node:fs");
+const {spawn}=require("node:child_process");
+const child=spawn(process.execPath,["-e","setInterval(()=>{},100)","--",${JSON.stringify(ready)}],
+  {detached:true,stdio:"ignore",env:${JSON.stringify(cleanEnv())}});
+child.on("spawn",()=>fs.writeFileSync(${JSON.stringify(ready)},String(child.pid)));
+process.on("SIGTERM",()=>{
+  try { process.kill(-child.pid,"SIGTERM"); } catch {}
+});
+child.on("close",()=>{fs.writeFileSync(${JSON.stringify(cleaned)},"cleaned");process.exit(0);});
+setInterval(()=>{},100);
+`);
+  const previousOptions = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = "--require " + JSON.stringify(require.resolve("./fixtures/batch-wrapper-preload.cjs"));
+  const saved=process.env.MMX_TEST_WRAPPER;
+  process.env.MMX_TEST_WRAPPER=wrapper;
+  let job;
+  try {
+    job=start(path.join(root,"batch-cleanup"),["--prompt-file",prompt,"--concurrency","1"]).job_dir;
+    await until(()=>fs.existsSync(ready));
+    cancel(job);
+    const finished=await until(()=>status(job).status==="finished" && status(job),12000);
+    assert.equal(finished.execution.reason,"cancelled");
+    assert.equal(finished.execution.batch_exit_observed,true);
+    assert.equal(finished.execution.termination_confirmed,false);
+    assert.ok(fs.existsSync(cleaned),"wrapper must receive TERM and observe its detached CLI exit before batch closes");
+    assert.equal(verify(job).integrity,"match");
+  } finally {
+    if (previousOptions === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = previousOptions;
+    if(saved===undefined) delete process.env.MMX_TEST_WRAPPER; else process.env.MMX_TEST_WRAPPER=saved;
+    if (fs.existsSync(ready)) track({ pid: Number(fs.readFileSync(ready, "utf8")), marker: ready });
+    if(job && status(job).status!=="finished") cancel(job);
+  }
 });

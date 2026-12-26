@@ -1,10 +1,13 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
+const { track, teardown, presence } = require("./support/teardown.js");
 
 // review-run.js 的契约测试：命令行拒绝、packet v1 规范化、fixture 判定矩阵、
 // 取消与超时、verify 全部用例、doctor 反例。全部离线；本文件不删除任何文件，
 // 自建产物都留在 mkdtemp(os.tmpdir()) 之下（受控 TMPDIR）。
 
 const { test, describe, after } = require("node:test");
+after(() => teardown());
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -14,24 +17,7 @@ const { createHash } = require("node:crypto");
 
 const RUNNER = path.resolve(__dirname, "../scripts/review-run.js");
 const runner = require(RUNNER);
-const { cleanEnv } = require("./support/env.js");
-
-// Creating a file symbolic link needs extra privilege on some Windows hosts.
-// Symlink-dependent cases skip where the host cannot create one; a skip is
-// reported as a skip and never counts as a pass for that behaviour.
-const canSymlink = (() => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zmx-symlink-probe-"));
-  const file = path.join(dir, "file"), link = path.join(dir, "link");
-  try { fs.writeFileSync(file, "x"); fs.symlinkSync(file, link, "file"); return fs.readlinkSync(link) === file; }
-  catch { return false; }
-  finally { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} }
-})();
-const symlinkSkip = !canSymlink && "file symbolic links cannot be created on this host";
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "zmx-review-run-"));
-// Children spawned by the signal tests are tracked; teardown stops any
-// survivor with a bounded SIGTERM -> SIGKILL and verifies the exit.
-const { track, stop, teardown } = require("./support/teardown.js");
-after(async () => { await teardown(); });
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 
 const PACKET = {
@@ -61,21 +47,17 @@ function roundFor(scenario, name, options = {}) {
     materialPath: path.join(dir, "material.txt"),
     idsPath: path.join(dir, "evidence-ids.json"),
     promptPath: path.join(dir, "prompt.txt"),
-    timeoutSeconds: 600,
+    timeoutSeconds: 600, maxTokens: 524288,
   });
   const argv = { zcode: assembled.zcode.argv, mmx: assembled.mmx.argv };
   return runner.runFixtureRound(inputs, {
-    out: dir, scenario, timeoutSeconds: 600,
-    argv, envBase: { PATH: cleanEnv().PATH },
-    strategy: options.strategy ?? "dual-parallel",
+    out: dir, scenario, timeoutSeconds: 600, maxTokens: 524288,
+    argv, envBase: cleanEnv(), onSpawn: (_, child) => track(child),
     fakeProcessMs: options.fakeProcessMs ?? 10000,
   }).then(round => ({ round, dir, argv }));
 }
 
-// Existing adjudication and lifecycle regressions explicitly exercise full parallel acceptance.
-// The primary-first default is covered independently in staged-review.test.js.
 function runCli(args, extraEnv = {}) {
-  if (args[0] === "run" && !args.includes("--strategy")) args = [...args, "--strategy", "dual-parallel"];
   return spawnSync(process.execPath, [RUNNER, ...args], {
     encoding: "utf8", timeout: 120000, maxBuffer: 16 * 1024 * 1024,
     env: cleanEnv(extraEnv),
@@ -111,6 +93,57 @@ function copyArchive(source, name, { skip = [], edits = {} } = {}) {
 }
 const verifyCli = dir => runCli(["verify", "--run", dir]);
 const reportOf = result => JSON.parse(result.stdout);
+
+test("ENTRY_COMPAT pins exactly three immutable archive baselines", () => {
+  const shared = {
+    "review.js": "39f8297d5b1f7d37093d1ba1d2947f5940cbd66c4839042f9557ba157c7569c7",
+    "review-v1.schema.json": "f269a080098ecb4ab34ed8fd5aa4e76206ba662a6358be7fbd5451e9392bc546",
+    coverage: "8a079204305a08ccd2d4031f5fb3593efe3fd5c4be973494882866caf43796d4",
+    planning: { attachment_budget_bytes: 24576, max_shard_bytes: 24576 },
+  };
+  assert.deepEqual(runner.ENTRY_COMPAT, {
+    "0.5.1": {
+      ...shared,
+      "review-run.js": "01ebbcbe84c0964e79820d26619cbddefa2b01acbd03679c3ab771072f3c7f17",
+      sharding: "a6645f688c65ccd7bd91309ffe423d3e00c20df53a1655f0ed9add1688d7f025",
+      forbiddenRecord: null,
+    },
+    "0.5.0": {
+      ...shared,
+      "review-run.js": "4ced29b2ef2e799b4c22e850ae5b845ab735fa3846a8c862cdc39005c6be2ca8",
+      sharding: "f10fb7464edc07002eabe230651f125dcac1e9b5714ed49e52789f96e8605333",
+      forbiddenRecord: null,
+    },
+    "0.4.7": {
+      ...shared,
+      "review-run.js": "8a4e9a782c763985389a50defbf8a16712337eff58e3c4b70ec626d0ec21c7eb",
+      sharding: "a26f9e1643bd4604cf09ded474960a48d4ea6332102405b881f4d786dc761de6",
+      forbiddenRecord: "zcode-model-selection.json",
+    },
+  });
+  const rows = Object.values(runner.ENTRY_COMPAT);
+  assert.deepEqual(runner.PLANNING, { attachment_budget_bytes: 65536, max_shard_bytes: 65536 });
+  assert.deepEqual(runner.PLANNING, { attachment_budget_bytes: runner.LIMITS.realAttachmentMaxBytes, max_shard_bytes: runner.LIMITS.realAttachmentMaxBytes });
+  for (const level of [runner.PLANNING, runner.ENTRY_COMPAT, ...rows, ...rows.map(row => row.planning)]) {
+    assert.ok(Object.isFrozen(level));
+    assert.throws(() => { level[Object.keys(level)[0]] = null; }, TypeError);
+  }
+});
+
+test("archive baselines share the live judge and schema but have distinct entry, sharding and coverage hashes", () => {
+  const files = {
+    ...runner.ADJUDICATION_FILES,
+    sharding: require.resolve("../scripts/sharded-review.js"),
+    coverage: require.resolve("../scripts/shard-coverage.js"),
+  };
+  for (const [name, file] of Object.entries(files)) {
+    const current = sha256(fs.readFileSync(file));
+    for (const [version, row] of Object.entries(runner.ENTRY_COMPAT)) {
+      const compare = ["review-run.js", "sharding", "coverage"].includes(name) ? assert.notEqual : assert.equal;
+      compare(row[name], current, version + " " + name);
+    }
+  }
+});
 
 // ---------------------------------------------------------------------------
 // packet v1 解析与规范化
@@ -159,13 +192,14 @@ describe("packet v1 parsing and canonical bytes", () => {
 describe("cli rejections", () => {
   const cases = [
     ["missing --backend", ["run", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-a")]],
-    ["real backend is disabled before reading input", ["run", "--backend", "real", "--scenario", "both-pass", "--packet", path.join(root, "no-such-packet.json"), "--out", path.join(root, "reject-b")]],
+    ["real backend rejects fixture scenarios before dispatch", ["run", "--backend", "real", "--material-kind", "other", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-b")]],
     ["unknown backend", ["run", "--backend", "other", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-c")]],
     ["unknown scenario", ["run", "--backend", "fixture", "--scenario", "nope", "--packet", packetFile, "--out", path.join(root, "reject-d")]],
     ["timeout below range", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-e"), "--timeout-seconds", "0"]],
     ["timeout above range", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-f"), "--timeout-seconds", "3571"]],
     ["timeout not an integer", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-g"), "--timeout-seconds", "600.5"]],
-    ["max-tokens is no longer accepted", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-h"), "--max-tokens", "524288"]],
+    ["max-tokens zero", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-h"), "--max-tokens", "0"]],
+    ["max-tokens not a number", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-i"), "--max-tokens", "abc"]],
     ["duplicate option", ["run", "--backend", "fixture", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-j")]],
     ["unknown option", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", path.join(root, "reject-k"), "--extra", "1"]],
     ["missing packet value", ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet"]],
@@ -174,7 +208,7 @@ describe("cli rejections", () => {
   ];
   for (const [name, args] of cases) {
     test(name, () => {
-      const result = runCli(args);
+      const result = runCli(args, { PATH: "" });
       assert.equal(result.status, 2, `${name}: expected exit 2, got ${result.status}; stderr=${result.stderr}`);
       for (const flag of ["--out"]) {
         const at = args.indexOf(flag);
@@ -211,11 +245,6 @@ describe("fixture adjudication matrix", () => {
     ["zcode-stop-max-tokens", "NOT_EVALUATED", "NOT_EVALUATED", 2],
     ["zcode-tampered-material", "NOT_EVALUATED", "NOT_EVALUATED", 2],
     ["zcode-unobserved", "NOT_EVALUATED", "NOT_EVALUATED", 2],
-    ["mmx-identity-unverified", "NOT_EVALUATED", "NOT_EVALUATED", 2],
-    ["mmx-legacy-receipt", "NOT_EVALUATED", "NOT_EVALUATED", 2],
-    ["mmx-standard-mode", "NOT_EVALUATED", "NOT_EVALUATED", 2],
-    ["mmx-stop-reason", "NOT_EVALUATED", "NOT_EVALUATED", 2],
-    ["mmx-unknown-family", "NOT_EVALUATED", "NOT_EVALUATED", 2],
   ];
   for (const [scenario, roundStatus, gate, exitCode] of matrix) {
     test(`${scenario} → ${roundStatus}/${gate}/${exitCode}`, async () => {
@@ -232,43 +261,6 @@ describe("fixture adjudication matrix", () => {
     assert.equal(round.evaluated.zcode.gate, "FAIL");
     assert.equal(round.evaluated.mmx.eligible, true);
     assert.equal(round.evaluated.mmx.model_family, "glm");
-  });
-
-  test("the default secondary is DeepSeek-Flash through mcode-verify.js and independent of GLM", async () => {
-    const { round, argv } = await roundFor("both-pass", "detail-default-secondary");
-    const mmx = round.evaluated.mmx;
-    assert.equal(mmx.eligible, true);
-    assert.equal(mmx.model, "fixture-provider/DeepSeek-Flash");
-    assert.equal(mmx.model_family, "deepseek");
-    assert.equal(round.evaluated.zcode.model_family, "glm");
-    assert.equal(round.outcome.families_known, true);
-    assert.equal(round.outcome.independent, true);
-    assert.deepEqual(argv.mmx, ["--prompt-file", path.join(root, "detail-default-secondary", "prompt.txt"), "--model", "DeepSeek-Flash", "--effort", "max", "--mode", "lightweight", "--timeout", "600"]);
-  });
-
-  test("the secondary vote follows the mcode receipt contract", async () => {
-    const reasons = {};
-    for (const scenario of ["mmx-identity-unverified", "mmx-legacy-receipt", "mmx-standard-mode", "mmx-stop-reason"]) {
-      const { round } = await roundFor(scenario, `detail-${scenario}`);
-      assert.equal(round.evaluated.mmx.eligible, false, scenario);
-      // 正文本身能通过内容校验：失去资格的只是回执合同，诊断里保留这一事实。
-      assert.equal(round.evaluated.mmx.diagnostic.gate, "PASS", scenario);
-      reasons[scenario] = round.evaluated.mmx.reason;
-    }
-    assert.equal(reasons["mmx-identity-unverified"], "receipt:model_identity_source");
-    assert.equal(reasons["mmx-legacy-receipt"], "receipt:model_identity_source");
-    assert.equal(reasons["mmx-standard-mode"], "receipt:context_mode");
-    assert.equal(reasons["mmx-stop-reason"], "receipt:stop_reason:max_steps");
-  });
-
-  test("an unknown secondary family is a valid vote but cannot complete the round", async () => {
-    const { round } = await roundFor("mmx-unknown-family", "detail-unknown-family");
-    assert.equal(round.evaluated.mmx.eligible, true);
-    assert.equal(round.evaluated.mmx.gate, "PASS");
-    assert.equal(round.evaluated.mmx.model_family, null);
-    assert.equal(round.outcome.families_known, false);
-    assert.equal(round.outcome.round_status, "NOT_EVALUATED");
-    assert.equal(round.outcome.review_gate, "NOT_EVALUATED");
   });
 
   test("one-sided invalidity does not erase a bound FAIL", async () => {
@@ -386,14 +378,32 @@ describe("cli run smoke", () => {
       assert.equal(sha256(fs.readFileSync(path.join(out, name))), digest, `manifest digest for ${name}`);
     }
     const request = JSON.parse(fs.readFileSync(path.join(out, "request.json"), "utf8"));
+    assert.equal(Object.hasOwn(request, "material_kind"), false);
+    assert.equal(Object.hasOwn(request, "planning"), false);
+    for (const side of ["zcode", "mmx"]) assert.equal(record.providers[side].failure, null);
+    assert.equal(request.argv.mmx.includes("--mode"), false);
     assert.equal(request.argv.mmx.includes("--evidence-ids-file"), false);
-    assert.deepEqual(request.argv.mmx, ["--prompt-file", path.join(out, "prompt.txt"), "--model", "DeepSeek-Flash", "--effort", "max", "--mode", "lightweight", "--timeout", "600"]);
-    assert.deepEqual(request.argv.zcode, ["--prompt-file", path.join(out, "material.txt"), "--mode", "review", "--evidence-ids-file", path.join(out, "evidence-ids.json"), "--timeout-seconds", "600", "--effort", "max"]);
-    assert.deepEqual(request.reasoning_effort, { zcode: "max", mmx: "max" }, "both sides run at their CLI's highest reasoning level");
-    assert.deepEqual(request.secondary_entry, { script: "mmx/scripts/mcode-verify.js", model: "DeepSeek-Flash", effort: "max", mode: "lightweight" });
-    assert.equal(Object.hasOwn(request, "max_tokens"), false, "the mcode entry has no output budget to record");
-    assert.ok(request.provenance_code["mcode-verify.js"]);
-    assert.equal(Object.hasOwn(request.provenance_code, "mmx-chat.js"), false);
+    assert.deepEqual(request.argv.mmx.slice(-6), ["--timeout", "900", "--wrap-timeout", "930", "--max-tokens", "524288"]);
+  });
+
+  test("fixture material_kind is optional, validated and recorded only in the request", () => {
+    const out = path.join(root, "cli-kind");
+    const args = ["run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", out];
+    const invalid = runCli([...args, "--material-kind", "bad"]);
+    assert.equal(invalid.status, 2);
+    assert.match(invalid.stderr, /--material-kind/);
+    assert.equal(fs.existsSync(out), false);
+    const child = runCli([...args, "--material-kind", "content"]);
+    assert.equal(child.status, 0);
+    const request = JSON.parse(fs.readFileSync(path.join(out, "request.json")));
+    assert.equal(request.material_kind, "content");
+    assert.equal(JSON.parse(child.stdout).material_kind, undefined);
+    assert.equal(runner.verifyRun(out).replay, "match");
+    request.material_kind = null;
+    const edited = copyArchive(out, "cli-invalid-kind", { edits: { "request.json": JSON.stringify(request) } });
+    const replay = runner.verifyRun(edited);
+    assert.equal(replay.replay, "mismatch");
+    assert.ok(replay.problems.some(problem => problem.includes("material_kind")));
   });
 
   test("zcode-fail exits 1", () => {
@@ -421,7 +431,7 @@ describe("cli run smoke", () => {
 
 test("SIGTERM mid-run cancels but preserves the bound FAIL", { timeout: 60000, skip: process.platform === "win32" && "POSIX signal semantics; Windows process-tree cancellation requires separate native tests" }, async () => {
   const out = path.join(root, "cli-cancel");
-  const child = spawn(process.execPath, [RUNNER, "run", "--backend", "fixture", "--strategy", "dual-parallel", "--scenario", "zcode-fail-mmx-hang", "--packet", packetFile, "--out", out], {
+  const child = spawn(process.execPath, [RUNNER, "run", "--backend", "fixture", "--scenario", "zcode-fail-mmx-hang", "--packet", packetFile, "--out", out], {
     stdio: ["ignore", "pipe", "pipe"], env: cleanEnv({ ZMX_TEST_CLOSE_MARKER: "1" }),
   });
   track(child);
@@ -431,16 +441,18 @@ test("SIGTERM mid-run cancels but preserves the bound FAIL", { timeout: 60000, s
   const mmxStarted = path.join(out, "mmx-observed-input.json");
   for (let i = 0; i < 200 && !fs.existsSync(mmxStarted); i++) await new Promise(resolve => setTimeout(resolve, 100));
   assert.ok(fs.existsSync(mmxStarted), "mmx side should have started before cancellation");
+  // Wait for the supervisor to observe ZCode close. A fixture's observed
+  // input alone only proves it started, not that its FAIL vote is terminal.
   const zcodeClosed = path.join(out, "tmp", "zcode-closed.marker");
   for (let i = 0; i < 200 && !fs.existsSync(zcodeClosed); i++) await new Promise(resolve => setTimeout(resolve, 50));
   assert.ok(fs.existsSync(zcodeClosed), "zcode close marker must precede cancellation");
   child.kill("SIGTERM");
   const code = await new Promise(resolve => child.once("close", resolve));
-  assert.equal(code, 1);
+  assert.equal(code, 2);
   const result = JSON.parse(fs.readFileSync(path.join(out, "result.json"), "utf8"));
   assert.equal(result.cancelled, true);
   assert.equal(result.round_status, "NOT_EVALUATED");
-  assert.equal(result.review_gate, "FAIL");
+  assert.equal(result.review_gate, "NOT_EVALUATED");
   assert.equal(result.providers.zcode.eligible, true);
   assert.equal(result.providers.zcode.gate, "FAIL");
   const mmxExecution = JSON.parse(fs.readFileSync(path.join(out, "mmx-execution.json"), "utf8"));
@@ -453,44 +465,65 @@ test("SIGTERM mid-run cancels but preserves the bound FAIL", { timeout: 60000, s
 // 的信号只被接住；spawn 异步失败记 spawn_error、退出码 2。
 // ---------------------------------------------------------------------------
 
-describe("second signals and entry hardening (fix2)", { skip: process.platform === "win32" && "POSIX double-signal and pgrep semantics are not available on Windows" }, () => {
+describe("second signals and entry hardening (fix2)", { skip: process.platform === "win32" && "POSIX double-signal semantics are not available on Windows" }, () => {
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-  const leftoverPids = dir => {
-    const found = spawnSync("pgrep", ["-f", dir], { encoding: "utf8" });
-    assert.equal(found.error, undefined, "pgrep is required for the orphan check");
-    return found.status === 0 ? found.stdout.trim().split("\n").filter(Boolean) : [];
+  // Record just the two fixture wrappers for the orphan assertion. Their
+  // prompt paths contain this run's unique directory, also used by teardown.
+  const pidFile = path.join(root, "wrapper-pids");
+  const recorder = path.join(root, "record-wrapper-pids.cjs");
+  fs.writeFileSync(recorder, `
+    const cp = require("node:child_process"), fs = require("node:fs");
+    const launch = cp.spawn;
+    cp.spawn = (file, args, options) => {
+      const env = { ...options.env, HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+      const child = launch(file, args, { ...options, env });
+      if (child.pid) fs.appendFileSync(${JSON.stringify(pidFile)}, child.pid + "\\n");
+      return child;
+    };
+  `);
+  const wrapperPids = () => fs.readFileSync(pidFile, "utf8").trim().split("\n").map(Number);
+  const leftoverPids = () => {
+    const pids = wrapperPids();
+    assert.equal(pids.length, 2, "both wrapper launches must have been recorded");
+    return pids.filter(pid => presence(pid) !== "gone");
   };
   const spawnRun = (name, scenario, extraEnv = {}) => {
     const out = path.join(root, name);
-    const child = spawn(process.execPath, [RUNNER, "run", "--backend", "fixture", "--strategy", "dual-parallel", "--scenario", scenario, "--packet", packetFile, "--out", out], {
+    const record = scenario === "zcode-fail-mmx-ignore-term";
+    const prefix = record ? ["--require", recorder] : [];
+    const child = spawn(process.execPath, [...prefix, RUNNER, "run", "--backend", "fixture", "--scenario", scenario, "--packet", packetFile, "--out", out], {
       stdio: ["ignore", "pipe", "pipe"], env: cleanEnv(extraEnv),
     });
     track(child);
-    return { out, child };
+    if (record) child.once("close", () => {
+      if (fs.existsSync(pidFile)) for (const pid of wrapperPids()) track({ pid, marker: out });
+    });
+    // Record close before waiting for any markers or sending signals.
+    const closed = new Promise(resolve => child.once("close", resolve));
+    child.stdout.resume();
+    child.stderr.resume();
+    return { out, child, closed };
   };
   const waitForMmxObserved = async out => {
     const mmxStarted = path.join(out, "mmx-observed-input.json");
     for (let i = 0; i < 200 && !fs.existsSync(mmxStarted); i++) await sleep(100);
     assert.ok(fs.existsSync(mmxStarted), "mmx side should have started");
-    const primary = path.join(out, "primary-result.json");
-    for (let i = 0; i < 200 && !fs.existsSync(primary); i++) await sleep(50);
-    assert.ok(fs.existsSync(primary), "primary checkpoint must precede the signal");
   };
 
-  const doubleSignalCase = (name, scenario, signal) => test(`${signal} twice: records survive, valid P1 veto survives, mmx cancelled by SIGKILL, verify match (${name})`, { timeout: 60000 }, async () => {
-    const { out, child } = spawnRun(`cli-2x-${name}-${signal.toLowerCase()}`, scenario);
+  const doubleSignalCase = (name, scenario, signal) => test(`${signal} twice: records survive, exit 2, mmx cancelled by SIGKILL, verify match (${name})`, { timeout: 60000 }, async () => {
+    const { out, child, closed } = spawnRun(`cli-2x-${name}-${signal.toLowerCase()}`, scenario);
     await waitForMmxObserved(out);
     child.kill(signal);
     await sleep(300); // 仍在宽限期内（slow-exit 的 1500ms 退出计时未到 / ignore-term 根本不退）
     const secondAt = Date.now();
     child.kill(signal); // 第二次：立即 SIGKILL，不再等宽限期
-    const code = await new Promise(resolve => child.once("close", resolve));
+    const code = await closed;
     const elapsed = Date.now() - secondAt;
-    assert.equal(code, 1, "the entry must survive the second signal and retain the valid primary P1 veto");
+    assert.equal(code, 2, "the entry must survive the second signal and exit 2");
     assert.ok(elapsed < 4500, `second signal must escalate immediately (took ${elapsed}ms; grace is 5000ms)`);
     const result = JSON.parse(fs.readFileSync(path.join(out, "result.json"), "utf8"));
     assert.equal(result.cancelled, true);
-    assert.equal(result.review_gate, "FAIL");
+    assert.equal(result.review_gate, "NOT_EVALUATED");
     const mmxExecution = JSON.parse(fs.readFileSync(path.join(out, "mmx-execution.json"), "utf8"));
     assert.equal(mmxExecution.state, "cancelled");
     // 决定性判别：不升级时 slow-exit 会走自己的 SIGTERM 处理记 exit 143。
@@ -504,24 +537,31 @@ describe("second signals and entry hardening (fix2)", { skip: process.platform =
   doubleSignalCase("slow", "zcode-fail-mmx-slow", "SIGTERM");
   doubleSignalCase("slow", "zcode-fail-mmx-slow", "SIGINT");
 
+  test("fixture close is still observable after the caller waits for another event", async () => {
+    const { child, closed } = spawnRun("cli-early-close", "both-pass");
+    const observed = await new Promise(resolve => child.once("close", resolve));
+    assert.equal(observed, 0);
+    assert.equal(await closed, observed);
+  });
+
   test("second SIGTERM on a SIGTERM-deaf wrapper: SIGKILL wins, no orphan left", { timeout: 60000 }, async () => {
-    const { out, child } = spawnRun("cli-2x-deaf", "zcode-fail-mmx-ignore-term");
+    const { out, child, closed } = spawnRun("cli-2x-deaf", "zcode-fail-mmx-ignore-term");
     await waitForMmxObserved(out);
     child.kill("SIGTERM");
     await sleep(300);
     const secondAt = Date.now();
     child.kill("SIGTERM");
-    const code = await new Promise(resolve => child.once("close", resolve));
-    assert.equal(code, 1);
+    const code = await closed;
+    assert.equal(code, 2);
     assert.ok(Date.now() - secondAt < 4500, "second signal must SIGKILL immediately");
     const result = JSON.parse(fs.readFileSync(path.join(out, "result.json"), "utf8"));
     assert.equal(result.cancelled, true);
     const mmxExecution = JSON.parse(fs.readFileSync(path.join(out, "mmx-execution.json"), "utf8"));
     assert.equal(mmxExecution.state, "cancelled");
     assert.equal(mmxExecution.signal, "SIGKILL");
-    assert.deepEqual(leftoverPids(out), [], "no wrapper process may outlive the entry");
+    assert.deepEqual(leftoverPids(), [], "no wrapper process may outlive the entry");
     await sleep(500);
-    assert.deepEqual(leftoverPids(out), [], "no wrapper process may outlive the entry (recheck)");
+    assert.deepEqual(leftoverPids(), [], "no wrapper process may outlive the entry (recheck)");
     const verify = runCli(["verify", "--run", out]);
     assert.equal(verify.status, 0, verify.stdout);
     assert.equal(JSON.parse(verify.stdout).replay, "match");
@@ -529,14 +569,14 @@ describe("second signals and entry hardening (fix2)", { skip: process.platform =
 
   test("a signal in the between-close-and-record window does not kill the entry and keeps cancelled=false", { timeout: 60000 }, async () => {
     // ZMX_TEST_HOLD_BEFORE_RECORDS_MS 撑开"两侧 close 之后、记录写完之前"的窗口。
-    const { out, child } = spawnRun("cli-window-signal", "both-pass", { ZMX_TEST_HOLD_BEFORE_RECORDS_MS: "3000" });
+    const { out, child, closed } = spawnRun("cli-window-signal", "both-pass", { ZMX_TEST_HOLD_BEFORE_RECORDS_MS: "3000" });
     const zcodeStarted = path.join(out, "zcode-observed-input.json");
     for (let i = 0; i < 200 && !(fs.existsSync(zcodeStarted) && fs.existsSync(path.join(out, "mmx-observed-input.json"))); i++) await sleep(100);
     await sleep(1000); // wrapper 已退出，入口停在 hold 内
     child.kill("SIGTERM");
     await sleep(200);
     child.kill("SIGTERM"); // 窗口内第二信号同样是 no-op（处理幂等）
-    const code = await new Promise(resolve => child.once("close", resolve));
+    const code = await closed;
     assert.equal(code, 0, "the entry must survive window signals and finish PASS");
     const result = JSON.parse(fs.readFileSync(path.join(out, "result.json"), "utf8"));
     assert.equal(result.cancelled, false);
@@ -610,6 +650,22 @@ describe("verify", () => {
     const result = verifyCli(baseFail);
     assert.equal(result.status, 0);
     assert.equal(report(result).replay, "match");
+  });
+
+  test("current failure replays and a resealed missing or altered failure mismatches", () => {
+    const dir = runArchive("zcode-stop-max-tokens", "verify-truncated", 2);
+    const record = JSON.parse(fs.readFileSync(path.join(dir, "result.json")));
+    assert.equal(record.providers.zcode.failure.basis, "output_truncated");
+    assert.equal(record.providers.mmx.failure, null);
+    assert.equal(runner.verifyRun(dir).replay, "match");
+    for (const [side, failure] of [["zcode", { ...record.providers.zcode.failure, at_seconds: -1 }], ["mmx", undefined]]) {
+      record.providers[side].failure = failure;
+      const changed = copyArchive(dir, "verify-failure-" + side, { edits: { "result.json": JSON.stringify(record) } });
+      const replay = runner.verifyRun(changed);
+      assert.equal(replay.integrity, "ok");
+      assert.equal(replay.replay, "mismatch");
+      assert.ok(replay.problems.some(p => p.includes(side + ": failure")));
+    }
   });
 
   test("a legitimate unobserved archive verifies", () => {
@@ -686,19 +742,21 @@ describe("verify", () => {
     assert.deepEqual(report(result).drifted, ["review.js"]);
   });
 
-  test("non-adjudicating source drift still replays a self-consistent launch intent", () => {
+  test("fixture archives cannot use a pinned real entry fingerprint", () => {
+    const request = JSON.parse(fs.readFileSync(path.join(baseBoth, "request.json")));
+    request.entry_version = "0.5.1";
+    request.adjudication_code["review-run.js"] = runner.ENTRY_COMPAT["0.5.1"]["review-run.js"];
+    const dir = copyArchive(baseBoth, "verify-fixture-entry", { edits: { "request.json": JSON.stringify(request) } });
+    const replay = runner.verifyRun(dir);
+    assert.equal(replay.exit_code, 2);
+    assert.equal(replay.replay, "version_drift");
+    assert.deepEqual(replay.drifted, ["review-run.js"]);
+  });
+
+  test("editing a non-adjudicating file still replays to match", () => {
     const request = JSON.parse(fs.readFileSync(path.join(baseBoth, "request.json"), "utf8"));
-    request.provenance_code["mcode-verify.js"] = "0".repeat(64);
-    const requestBytes = Buffer.from(JSON.stringify(request, null, 2) + "\n");
-    // Model a wrapper hash captured at launch that differs from today's file.
-    // The checkpoint must still bind that exact original request; editing the
-    // request alone is covered as tampering by staged-review.test.js.
-    const primary = JSON.parse(fs.readFileSync(path.join(baseBoth, "primary-result.json"), "utf8"));
-    primary.request_sha256 = sha256(requestBytes);
-    const dir = copyArchive(baseBoth, "verify-nonadj", { edits: {
-      "request.json": requestBytes,
-      "primary-result.json": Buffer.from(JSON.stringify(primary, null, 2) + "\n"),
-    } });
+    request.provenance_code["mmx-profile"] = "0".repeat(64);
+    const dir = copyArchive(baseBoth, "verify-nonadj", { edits: { "request.json": Buffer.from(JSON.stringify(request, null, 2) + "\n") } });
     const result = verifyCli(dir);
     assert.equal(result.status, 0);
     assert.equal(report(result).replay, "match");
@@ -724,7 +782,7 @@ describe("verify", () => {
     assert.ok(report(outcome).problems.some(problem => problem.includes("model_family")));
   });
 
-  test("a symlinked record-manifest.json fails integrity", { skip: symlinkSkip }, () => {
+  test("a symlinked record-manifest.json fails integrity", () => {
     const dir = copyArchive(baseBoth, "verify-manifest-link");
     // 从零构造：真清单移作副本外的原件，目录内放指向它的符号链接（不删除任何文件）。
     const outside = path.join(root, "verify-manifest-outside.json");
@@ -750,11 +808,10 @@ describe("verify", () => {
     const execution = JSON.parse(fs.readFileSync(path.join(baseBoth, "mmx-execution.json"), "utf8"));
     const notStarted = { ...execution, state: "not_started", exit_code: null, signal: null, observed_input: "unobserved", stdout_sha256: sha256(Buffer.alloc(0)), stderr_sha256: sha256(Buffer.alloc(0)) };
     const result = JSON.parse(fs.readFileSync(path.join(baseBoth, "result.json"), "utf8"));
-    result.providers.mmx = { eligible: false, gate: null, reason: "execution:not_started", model: null, model_family: null, material_bound: false, review: null, diagnostic: { receipt_status: null, gate: null, text: null } };
+    result.providers.mmx = { eligible: false, gate: null, reason: "execution:not_started", model: null, model_family: null, material_bound: false, review: null, diagnostic: { receipt_status: null, gate: null, text: null },
+      failure: { side: "mmx", layer: null, at_seconds: null, basis: "not_started" } };
     result.round_status = "NOT_EVALUATED";
     result.review_gate = "NOT_EVALUATED";
-    result.SECONDARY_REVIEW_GATE = "NOT_EVALUATED";
-    result.REVIEW_GATE = "NOT_EVALUATED";
     result.exit_code = 2;
     result.families_known = false;
     result.independent = false;
@@ -858,6 +915,53 @@ describe("doctor offline", () => {
 // coverage_declared（S3）：只看 summary 第一行的形状，不影响 gate
 // ---------------------------------------------------------------------------
 
+test("single MMX validation needs a complete receipt and the original evidence IDs", () => {
+  const dir = preparedDir("single-mmx");
+  const receipt = path.join(dir, "receipt.json");
+  const ids = path.join(dir, "evidence-ids.json");
+  const finding = { severity: "P1", kind: "confirmed_defect", evidence_refs: ["F1"], title: "Test",
+    condition: "Test", impact: "Test", recommendation: "Test" };
+  const body = f => JSON.stringify({ version: 1, summary: "Checked: A；Not checkable: none.", findings: f ? [f] : [] });
+  function check(text, gate, extra = {}) {
+    fs.writeFileSync(receipt, JSON.stringify({ status: "ok", cli_invoked: true, complete: true, truncated: false,
+      exit_code: 0, model: "MiniMax-M4", model_identity_source: "response.model", stop_reason: "end_turn", text, ...extra }));
+    const res = runCli(["validate-mmx", "--receipt", receipt, "--evidence-ids-file", ids]);
+    assert.equal(res.status, { PASS: 0, FAIL: 1, NOT_EVALUATED: 2 }[gate]);
+    const record = JSON.parse(res.stdout);
+    assert.equal(record.review_gate, gate);
+    assert.equal(record.scope, "single_mmx_receipt");
+    assert.equal(record.text, undefined);
+    return record;
+  }
+  assert.equal(check(body(), "PASS").coverage_declared, true);
+  check(body(finding), "FAIL");
+  check(body({ ...finding, evidence_refs: ["F3"] }), "NOT_EVALUATED");
+  check(body({ ...finding, kind: "evidence_gap", evidence_refs: [] }), "NOT_EVALUATED");
+  check(body({ ...finding, kind: "advisory" }), "NOT_EVALUATED");
+  check(body(), "NOT_EVALUATED", { truncated: true });
+  check(body(), "NOT_EVALUATED", { model_identity_source: null });
+  check(body().replace('"version"', '"version":1,"version"'), "NOT_EVALUATED");
+  fs.writeFileSync(ids, '["F1","F1"]');
+  check(body(), "NOT_EVALUATED");
+  const invalid = argv => {
+    const res = runCli(["validate-mmx", ...argv]);
+    assert.equal(res.status, 2);
+    assert.deepEqual(JSON.parse(res.stdout), { scope: "single_mmx_receipt", review_gate: "NOT_EVALUATED", reason: "invalid_input" });
+  };
+  invalid(["--receipt", receipt]);
+  invalid(["--evidence-ids-file", ids]);
+  invalid(["--receipt", receipt, "--evidence-ids-file"]);
+  for (const bytes of ["[]", '["F1","F1"]', "[", Buffer.from([0xff])]) {
+    fs.writeFileSync(ids, bytes);
+    invalid(["--receipt", receipt, "--evidence-ids-file", ids]);
+  }
+  fs.writeFileSync(ids, '["F1"]');
+  for (const bytes of ["{", Buffer.from([0xff])]) {
+    fs.writeFileSync(receipt, bytes);
+    invalid(["--receipt", receipt, "--evidence-ids-file", ids]);
+  }
+});
+
 describe("coverage_declared", () => {
   const cd = runner.coverageDeclared;
   test("a well-formed first line declares coverage", () => {
@@ -866,6 +970,9 @@ describe("coverage_declared", () => {
     assert.equal(cd("Checked: none; Not checkable: none.\nextra note on later lines"), true);
   });
   test("missing half, blank sides or a duplicated separator fail the shape check", () => {
+    assert.equal(cd("Checked: 已核对；Not checkable: 未运行。"), true);
+    assert.equal(cd("Checked: 已核对；Not checkable: x; Not checkable: y"), false);
+    assert.equal(cd("Checked: 已核对；Not checkable: "), false);
     assert.equal(cd("Checked: correctness only."), false);
     assert.equal(cd("Not checkable: everything; Checked: none"), false);
     assert.equal(cd("Checked:  ; Not checkable: upstream."), false);
@@ -898,28 +1005,16 @@ describe("coverage_declared", () => {
   });
 });
 
-describe("assembleInputs argument domains", () => {
-  test("zcode and mmx argv stay separate", () => {
-    const assembled = runner.assembleInputs({ materialPath: "/m", idsPath: "/i", promptPath: "/p", timeoutSeconds: 120 });
-    assert.deepEqual(assembled.zcode.argv, ["--prompt-file", "/m", "--mode", "review", "--evidence-ids-file", "/i", "--timeout-seconds", "120", "--effort", "max"]);
-    assert.deepEqual(assembled.mmx.argv, ["--prompt-file", "/p", "--model", "DeepSeek-Flash", "--effort", "max", "--mode", "lightweight", "--timeout", "120"]);
-    for (const flag of ["--evidence-ids-file", "--system-file", "--max-tokens", "--wrap-timeout", "--timeout-seconds"]) {
-      assert.equal(assembled.mmx.argv.includes(flag), false, `MMX never receives ${flag}`);
-    }
-    for (const flag of ["--model", "--max-tokens", "--timeout", "--wrap-timeout"]) {
-      assert.equal(assembled.zcode.argv.includes(flag), false, `zcode never receives ${flag}`);
-    }
+describe("assembleInputs argument domains", () => {  test("zcode and mmx argv stay separate", () => {
+    const assembled = runner.assembleInputs({ materialPath: "/m", idsPath: "/i", promptPath: "/p", timeoutSeconds: 120, maxTokens: 1024 });
+    assert.deepEqual(assembled.zcode.argv, ["--prompt-file", "/m", "--mode", "review", "--evidence-ids-file", "/i", "--timeout-seconds", "120"]);
+    assert.deepEqual(assembled.mmx.argv, ["--prompt-file", "/p", "--timeout", "120", "--wrap-timeout", "150", "--max-tokens", "1024"]);
+    assert.equal(assembled.mmx.argv.some(flag => flag === "--mode" || flag === "--evidence-ids-file" || flag === "--system-file"), false);
   });
 
-  test("both sides are pinned to the highest reasoning level their CLI accepts", () => {
-    assert.deepEqual(runner.REASONING_EFFORT, { zcode: "max", mmx: "max" });
-    assert.equal(Object.isFrozen(runner.REASONING_EFFORT), true);
-    assert.equal(runner.SECONDARY_ENTRY.effort, "max");
-  });
-
-  test("the secondary entry is pinned and not read from the local mcode default", () => {
-    assert.deepEqual(runner.SECONDARY_ENTRY, { script: "mmx/scripts/mcode-verify.js", model: "DeepSeek-Flash", effort: "max", mode: "lightweight" });
-    assert.equal(Object.isFrozen(runner.SECONDARY_ENTRY), true);
+  test("zcode never receives --max-tokens", () => {
+    const assembled = runner.assembleInputs({ materialPath: "/m", idsPath: "/i", promptPath: "/p", timeoutSeconds: 120, maxTokens: 1024 });
+    assert.equal(assembled.zcode.argv.includes("--max-tokens"), false);
   });
 
   test("family prefixes follow the documented rule", () => {
@@ -931,17 +1026,6 @@ describe("assembleInputs argument domains", () => {
     assert.equal(runner.family("MiniMax-M2"), "minimax");
     assert.equal(runner.family("minimaxus"), null);
     assert.equal(runner.family(null), null);
-  });
-
-  test("the mcode <provider>/<model> form is classified by its model id", () => {
-    assert.equal(runner.family("cc-switch-mini-max/DeepSeek-Flash"), "deepseek");
-    assert.equal(runner.family("DeepSeek-Flash"), "deepseek");
-    assert.equal(runner.family("custom_provider:p/DeepSeek-Flash-1214"), "deepseek");
-    assert.equal(runner.family("p/deepseek_v4"), "deepseek");
-    assert.equal(runner.family("p/DeepSeekX"), null);
-    assert.equal(runner.family("p/glm-4.7"), "glm");
-    assert.equal(runner.family("p/minimax-m2"), "minimax");
-    assert.equal(runner.family("provider-with-deepseek-inside/M4"), null, "the provider id never decides the family");
   });
 });
 
@@ -963,7 +1047,7 @@ describe("cancellation state machine", { skip: process.platform === "win32" && "
     runner.writeRunInputs(dir, { packetBytes, inputs });
     const assembled = runner.assembleInputs({
       materialPath: path.join(dir, "material.txt"), idsPath: path.join(dir, "evidence-ids.json"),
-      promptPath: path.join(dir, "prompt.txt"), timeoutSeconds: 600,
+      promptPath: path.join(dir, "prompt.txt"), timeoutSeconds: 600, maxTokens: 524288,
     });
     const argvBySide = { zcode: assembled.zcode.argv, mmx: assembled.mmx.argv };
     return { dir, assembled, argvBySide };
@@ -973,9 +1057,10 @@ describe("cancellation state machine", { skip: process.platform === "win32" && "
     const { dir, assembled, argvBySide } = await prepareRoundDir("cancel-a");
     let mmxAtSignal = null;
     const roundPromise = runner.runFixtureRound(inputs, {
-      out: dir, scenario: "zcode-fail-mmx-slow", strategy: "dual-parallel", timeoutSeconds: 600,
-      argv: argvBySide, envBase: { PATH: cleanEnv().PATH }, fakeProcessMs: 300, // 截止时间短于 exitMs 1500
+      out: dir, scenario: "zcode-fail-mmx-slow", timeoutSeconds: 600, maxTokens: 524288,
+      argv: argvBySide, envBase: cleanEnv(), fakeProcessMs: 300, // 截止时间短于 exitMs 1500
       onSpawn: (side, child) => {
+        track(child);
         if (side !== "mmx") return;
         // 同步于 mmx spawn 之后发信号：两侧 entry 都已建、都尚未 close（U5 前置）。
         // 回调异常会被入口吞掉，状态先记录、round 后断言。
@@ -992,7 +1077,7 @@ describe("cancellation state machine", { skip: process.platform === "win32" && "
     assert.equal(round.executions.mmx.execution.state, "cancelled"); // 取消后才到的截止时间不改判
     assert.equal(round.executions.zcode.execution.state, "cancelled"); // 信号同步于两侧 close 之前
     const result = runner.writeRunRecords(dir, {
-      scenario: "zcode-fail-mmx-slow", timeoutSeconds: 600,
+      scenario: "zcode-fail-mmx-slow", timeoutSeconds: 600, maxTokens: 524288,
       argv: argvBySide, envKeys: Object.keys(assembled.zcode.env).sort(), round,
     });
     assert.equal(result.review_gate, "NOT_EVALUATED");
@@ -1005,8 +1090,9 @@ describe("cancellation state machine", { skip: process.platform === "win32" && "
     const { dir, assembled, argvBySide } = await prepareRoundDir("cancel-a2");
     let signalled = false;
     const roundPromise = runner.runFixtureRound(inputs, {
-      out: dir, scenario: "zcode-fail-mmx-slow", strategy: "dual-parallel", timeoutSeconds: 600,
-      argv: argvBySide, envBase: { PATH: cleanEnv().PATH }, fakeProcessMs: 1200, // 仍短于 exitMs 1500
+      out: dir, scenario: "zcode-fail-mmx-slow", timeoutSeconds: 600, maxTokens: 524288,
+      argv: argvBySide, envBase: cleanEnv(), fakeProcessMs: 1200, // 仍短于 exitMs 1500
+      onSpawn: (_, child) => track(child),
       onSideClosed: side => {
         if (side !== "zcode" || signalled) return;
         // 信号同步于 zcode close 处理之后：zcode 已定态 completed；mmx 的退出只可能
@@ -1018,38 +1104,89 @@ describe("cancellation state machine", { skip: process.platform === "win32" && "
     const round = await roundPromise;
     assert.ok(signalled, "onSideClosed should have fired for zcode");
     assert.equal(round.cancelled, true);
-    assert.equal(round.outcome.review_gate, "FAIL");
+    assert.equal(round.outcome.review_gate, "NOT_EVALUATED");
     assert.equal(round.executions.zcode.execution.state, "completed");
     assert.equal(round.executions.mmx.execution.state, "cancelled");
     assert.equal(round.evaluated.zcode.eligible, true);
     assert.equal(round.evaluated.zcode.gate, "FAIL"); // 已绑定的单方 FAIL 保留在 providers 里
     const result = runner.writeRunRecords(dir, {
-      scenario: "zcode-fail-mmx-slow", timeoutSeconds: 600,
+      scenario: "zcode-fail-mmx-slow", timeoutSeconds: 600, maxTokens: 524288,
       argv: argvBySide, envKeys: Object.keys(assembled.zcode.env).sort(), round,
     });
-    assert.equal(result.review_gate, "FAIL");
+    assert.equal(result.review_gate, "NOT_EVALUATED");
     const verify = runCli(["verify", "--run", dir]);
     assert.equal(verify.status, 0, verify.stdout);
     assert.equal(JSON.parse(verify.stdout).replay, "match");
   });
 
-  test("(b) cancel while terminating: result identical to (a)", { timeout: 60000 }, async () => {
+  test("(b) cancel while terminating: result identical to (a)", { timeout: 60000 }, async t => {
     const { dir, assembled, argvBySide } = await prepareRoundDir("cancel-b");
-    const roundPromise = runner.runFixtureRound(inputs, {
-      out: dir, scenario: "zcode-fail-mmx-slow", strategy: "dual-parallel", timeoutSeconds: 600,
-      argv: argvBySide, envBase: { PATH: cleanEnv().PATH }, fakeProcessMs: 300,
+    // Observe the real transition to terminating, not an assumed elapsed time.
+    // Hold only the two fixture deadlines during startup; restore the clock
+    // immediately. The actual MMX deadline still runs for 300 ms and invokes
+    // the original callback. With ignore-term, MMX cannot close before cancel.
+    const deadlineMs = 300;
+    let sideStarting, zcodeCompleted = false, mmxTermRequested = false, fixtureDeadlineFired = false;
+    const timers = new Map();
+    const nativeTimer = global.setTimeout;
+    const capture = t.mock.method(global, "setTimeout", (callback, ms, ...args) => {
+      if (ms !== deadlineMs) return nativeTimer(callback, ms, ...args);
+      const guard = nativeTimer(callback, 15000, ...args);
+      timers.set(sideStarting, { callback, args, guard });
+      return guard;
     });
-    await waitFor(() => fs.existsSync(path.join(dir, "mmx-observed-input.json")), "mmx observed");
-    // 等 deadline（300ms）触发、进入 terminating（mmx 收到 SIGTERM 开始 1500ms 退出计时）之后再取消。
-    await new Promise(resolve => setTimeout(resolve, 450));
-    process.kill(process.pid, "SIGTERM");
+    let roundPromise;
+    try {
+      roundPromise = runner.runFixtureRound(inputs, {
+        out: dir, scenario: "zcode-fail-mmx-ignore-term", timeoutSeconds: 600, maxTokens: 524288,
+        argv: argvBySide, envBase: cleanEnv(), fakeProcessMs: deadlineMs,
+        onSpawn(side, child) {
+          track(child);
+          sideStarting = side;
+          if (side !== "mmx") return;
+          const kill = child.kill.bind(child);
+          child.kill = (signal) => {
+            const delivered = kill(signal);
+            if (signal === "SIGTERM" && delivered && !mmxTermRequested) {
+              mmxTermRequested = true;
+              process.kill(process.pid, "SIGTERM");
+            }
+            return delivered;
+          };
+        },
+        onSideClosed(side, entry) {
+          if (side === "zcode") zcodeCompleted = entry.state === "completed";
+        },
+      });
+    } finally {
+      capture.mock.restore();
+    }
+    try {
+      assert.deepEqual([...timers.keys()], ["zcode", "mmx"]);
+      await waitFor(() => zcodeCompleted &&
+        fs.existsSync(path.join(dir, "mmx-observed-input.json")), "fixture handlers installed and ZCode closed");
+      const { callback, args } = timers.get("mmx");
+      const actualDeadline = nativeTimer(() => {
+        fixtureDeadlineFired = true;
+        callback(...args);
+      }, deadlineMs);
+      roundPromise.then(() => clearTimeout(actualDeadline), () => clearTimeout(actualDeadline));
+    } catch (error) {
+      // Don't leave children behind when a test precondition fails.
+      process.kill(process.pid, "SIGTERM");
+      await roundPromise.catch(() => {});
+      throw error;
+    }
     const round = await roundPromise;
+    assert.equal(fixtureDeadlineFired, true, "the readiness-gated 300 ms deadline must fire");
+    assert.equal(mmxTermRequested, true, "deadline must request SIGTERM before cancellation");
+    assert.equal(round.executions.mmx.execution.deadline_ms, deadlineMs);
     assert.equal(round.cancelled, true);
-    assert.equal(round.outcome.review_gate, "FAIL");
+    assert.equal(round.outcome.review_gate, "NOT_EVALUATED");
     assert.equal(round.executions.mmx.execution.state, "cancelled"); // 取消接管 terminating，不再记 timed_out
     assert.equal(round.evaluated.zcode.gate, "FAIL");
     runner.writeRunRecords(dir, {
-      scenario: "zcode-fail-mmx-slow", timeoutSeconds: 600,
+      scenario: "zcode-fail-mmx-ignore-term", timeoutSeconds: 600, maxTokens: 524288,
       argv: argvBySide, envKeys: Object.keys(assembled.zcode.env).sort(), round,
     });
     const verify = runCli(["verify", "--run", dir]);
@@ -1092,6 +1229,9 @@ describe("verify field-level tampering (F2: M02-M09, M31)", () => {
     ["coverage_declared", r => { r.providers.zcode.coverage_declared = false; }, "coverage_declared"],
     ["review", r => { r.providers.zcode.review = { version: 1, summary: "forged", findings: [] }; }, "review content"],
     ["cancelled", r => { r.cancelled = true; }, "cancelled"],
+    ["goal_status", r => { r.goal_status = "MET"; }, "goal_status"],
+    ["review_scope", r => { r.review_scope = "whole_task"; }, "review_scope"],
+    ["material_warnings", r => { r.material_warnings = []; }, "material_warnings"],
   ];
   for (const [name, mutate, needle] of cases) {
     test(`tampering ${name} replays to mismatch and names the field`, () => {
@@ -1154,7 +1294,7 @@ describe("verify integrity locks (F2: M12b, M20, M32, M35)", () => {
     assert.ok(report(outcome).problems.some(problem => problem.includes("started_at missing")));
   });
 
-  test("a record-manifest symlink pointing inside the run directory is corrupt (M12b)", { skip: symlinkSkip }, () => {
+  test("a record-manifest symlink pointing inside the run directory is corrupt (M12b)", () => {
     const dir = copyArchive(base, "f2i-m12b");
     // 目录内符号链接：真清单改名收存，链接指回它。lstat 拒链接本身。
     fs.renameSync(path.join(dir, "record-manifest.json"), path.join(dir, "record-manifest.real.json"));
@@ -1190,7 +1330,7 @@ describe("run-level regression locks (F2: M27, M28, M33)", () => {
     assert.equal(record.round_status, "NOT_EVALUATED");
   });
 
-  test("a symlinked scenarios.json refuses to start with zero launches (M33)", { skip: symlinkSkip }, () => {
+  test("a symlinked scenarios.json refuses to start with zero launches (M33)", () => {
     // 在 X 风格的副本树里构造：scenarios.json 换成指向目录内副本的符号链接。
     const tree = path.join(root, "f2-m33-tree");
     fs.mkdirSync(tree, { recursive: true });
@@ -1206,74 +1346,4 @@ describe("run-level regression locks (F2: M27, M28, M33)", () => {
     assert.match(result.stderr, /regular file|link/);
     assert.equal(fs.existsSync(out), false, "no run directory may be created");
   });
-});
-
-// ---------------------------------------------------------------------------
-// V2.2.1 D3: result.json is published exclusively and atomically. A failed or
-// interrupted final write leaves neither a partial result.json nor, on a
-// clean failure, a temporary behind; an existing result.json is never
-// replaced. The launch-time P1 evidence stays published either way.
-// ---------------------------------------------------------------------------
-
-const pendings = dir => fs.readdirSync(dir).filter(name => name.endsWith(".pending"));
-
-test("V2.2.1 D3: a failed final write leaves neither a partial result.json nor a temporary", { timeout: 60000 }, () => {
-  const out = path.join(root, "cli-publish-enospc");
-  const fault = path.join(root, "enospc-at-result.cjs");
-  // Two injection points: the uncorrected code creates the final name and
-  // writes through a path string; the corrected code writes an fsynced
-  // temporary through a descriptor before linking it.
-  fs.writeFileSync(fault, [
-    "const fs = require(\"node:fs\");",
-    "const realOpen = fs.openSync, realWrite = fs.writeFileSync, tracked = new Set();",
-    "const noSpace = () => Object.assign(new Error(\"no space left on device (injected)\"), { code: \"ENOSPC\" });",
-    "fs.openSync = (file, flags, mode) => { const fd = realOpen(file, flags, mode); if (/result\\.json\\.[0-9a-f.-]+\\.pending$/.test(String(file))) tracked.add(fd); return fd; };",
-    "fs.writeFileSync = (target, data, ...rest) => {",
-    "  if (typeof target === \"string\" && target.endsWith(\"result.json\")) { realWrite(target, Buffer.alloc(0), { flag: \"wx\", mode: 0o600 }); throw noSpace(); }",
-    "  if (tracked.has(target)) throw noSpace();",
-    "  return realWrite(target, data, ...rest);",
-    "};",
-  ].join("\n") + "\n");
-  const run = spawnSync(process.execPath, ["--require", fault, RUNNER, "run", "--backend", "fixture", "--scenario", "zcode-fail", "--packet", packetFile, "--out", out],
-    { encoding: "utf8", timeout: 50000, env: cleanEnv() });
-  assert.notEqual(run.status, 0, "a failed publication must fail the run");
-  assert.equal(run.stdout.trim(), "", "no result may reach stdout");
-  assert.equal(fs.existsSync(path.join(out, "result.json")), false, "no partial result.json may be visible");
-  assert.deepEqual(pendings(out), [], "the temporary is cleaned up on a caught failure");
-  // The launch-time P1 stays published in its own record, bound to the launch material.
-  const primary = JSON.parse(fs.readFileSync(path.join(out, "primary-result.json"), "utf8"));
-  assert.equal(primary.PRIMARY_REVIEW_GATE, "FAIL");
-  assert.equal(primary.material_version, JSON.parse(fs.readFileSync(path.join(out, "request.json"), "utf8")).material_version);
-  const report = runner.verifyRun(out);
-  assert.notEqual(report.integrity, "match", "the archive is not consumable");
-  assert.notEqual(report.replay, "match");
-});
-
-test("V2.2.1 D3: a process interrupted while publishing leaves no consumable result", { timeout: 60000 }, async () => {
-  const out = path.join(root, "cli-publish-killed");
-  const fault = path.join(root, "kill-at-result.cjs");
-  // The uncorrected code is killed halfway through a direct write of the
-  // final name; the corrected code is killed at the instant of its exclusive
-  // link, before the link happens, so the final name never appears.
-  fs.writeFileSync(fault, [
-    "const fs = require(\"node:fs\"); const realLink = fs.linkSync, realWrite = fs.writeFileSync;",
-    "const kill = () => process.kill(process.pid, \"SIGKILL\");",
-    "const base = to => String(to).replace(/\\\\/g, \"/\").split(\"/\").pop();",
-    "fs.linkSync = (from, to) => { if (base(to) === \"result.json\") kill(); return realLink(from, to); };",
-    "fs.writeFileSync = (target, data, ...rest) => {",
-    "  if (typeof target === \"string\" && target.endsWith(\"result.json\")) { const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data); realWrite(target, bytes.subarray(0, 5), { flag: \"wx\", mode: 0o600 }); kill(); }",
-    "  return realWrite(target, data, ...rest);",
-    "};",
-  ].join("\n") + "\n");
-  const child = spawn(process.execPath, ["--require", fault, RUNNER, "run", "--backend", "fixture", "--scenario", "both-pass", "--packet", packetFile, "--out", out],
-    { stdio: ["ignore", "pipe", "pipe"], env: cleanEnv() });
-  track(child);
-  const code = await new Promise(resolve => child.once("close", resolve));
-  assert.notEqual(code, 0);
-  assert.equal(fs.existsSync(path.join(out, "result.json")), false, "a kill before the link must not expose result.json");
-  assert.equal(fs.existsSync(path.join(out, "record-manifest.json")), true, "the manifest was published first");
-  assert.equal(fs.existsSync(path.join(out, "primary-result.json")), true);
-  const report = runner.verifyRun(out);
-  assert.notEqual(report.integrity, "match", "the archive is not consumable");
-  assert.ok(report.problems.some(text => /result\.json|pending/.test(text)), JSON.stringify(report.problems));
 });

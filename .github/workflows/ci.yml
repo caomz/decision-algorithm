@@ -28,11 +28,11 @@ jobs:
           git rev-parse HEAD
           node --version
       - name: Isolated ZCode fixtures
-        run: bash .github/scripts/zmx-isolated-test.sh node skills/zcode/tests/support/offline-test.js 'skills/zcode/tests/**/*.test.js'
+        run: bash .github/scripts/zmx-isolated-test.sh node skills/zcode/tests/support/offline-test.js skills/zcode/tests/*.test.js
       - name: Isolated MMX fixtures
-        run: bash .github/scripts/zmx-isolated-test.sh node skills/mmx/tests/support/offline-test.js 'skills/mmx/tests/**/*.test.js'
+        run: bash .github/scripts/zmx-isolated-test.sh node skills/mmx/tests/support/offline-test.js skills/mmx/tests/*.test.js
       - name: Isolated cross-review fixtures
-        run: bash .github/scripts/zmx-isolated-test.sh node skills/zcode-mmx-review/tests/support/offline-test.js 'skills/zcode-mmx-review/tests/**/*.test.js'
+        run: bash .github/scripts/zmx-isolated-test.sh node skills/zcode-mmx-review/tests/support/offline-test.js skills/zcode-mmx-review/tests/*.test.js
       - name: Isolated offline doctor
         run: bash .github/scripts/zmx-isolated-test.sh node skills/zcode-mmx-review/scripts/review-run.js doctor --offline --json
 
@@ -63,13 +63,21 @@ jobs:
           node --check skills/zcode/scripts/zcode-chat.js
           node --check skills/zcode/scripts/zcode-run.js
           node --check skills/zcode/scripts/zcode-batch.js
+          node --check skills/zcode/scripts/request-budget.js
           node --check skills/mmx/scripts/mmx-chat.js
           node --check skills/mmx/scripts/mmx-batch.js
           node --check skills/mmx/scripts/mmx-job.js
-          node --check skills/mmx/scripts/mmx-job-fixture.js
           node --check skills/mmx/scripts/mmx-provider-slot.js
-          node --check skills/mmx/scripts/mmx-timeout-experiment.js
+          node --check skills/mmx/scripts/mmx-native-budget.js
+          node --check skills/mmx/scripts/mmx-message-stream.js
           node --check skills/zcode-mmx-review/scripts/review-run.js
+          node --check skills/zcode-mmx-review/scripts/real-round.js
+          node --check skills/zcode-mmx-review/scripts/sharded-review.js
+          node --check skills/zcode-mmx-review/scripts/shard-coverage.js
+          node --check skills/zcode-mmx-review/scripts/release-lease.js
+          node --check skills/zcode-mmx-review/scripts/publish.js
+          node --check skills/zcode-mmx-review/scripts/goal-check.js
+          node --check skills/zcode-mmx-review/scripts/review-ledger.js
           if [[ -f skills/mmx/scripts/fetch-timeout-guard.js ]]; then node --check skills/mmx/scripts/fetch-timeout-guard.js; fi
           echo "NATIVE_ACCEPTANCE=NOT_EVALUATED: verified native network isolation not yet available"
 

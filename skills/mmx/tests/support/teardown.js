@@ -17,7 +17,7 @@
 //   and names it.
 const childProcess = require("node:child_process");
 const path = require("node:path");
-const fs = require("node:fs");
+const { cleanEnv } = require("./env.js");
 
 const TERM_GRACE_MS = 1500;
 const KILL_GRACE_MS = 5000;
@@ -35,15 +35,6 @@ function presence(pid) {
     if (error.code === "ESRCH") return "gone";
     if (error.code === "EPERM" || error.code === "EACCES") return "alive";
     return `unknown ${error.code || "error"}`;
-  }
-  // kill(0) also succeeds for a zombie: it exists as a reaped-pending entry
-  // and can never run again. On Linux that state is readable directly; a
-  // state that cannot be read is unknown, not "gone".
-  if (process.platform === "linux") {
-    try {
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-      return stat.slice(stat.lastIndexOf(")") + 2).trimStart().startsWith("Z") ? "gone" : "alive";
-    } catch (error) { return `unknown ${error.code || "error"}`; }
   }
   return "alive";
 }
@@ -77,7 +68,7 @@ function commandLine(pid) {
     : { file: "ps", args: ["-o", "command=", "-p", String(pid)] };
   let status = null;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const run = childProcess.spawnSync(query.file, query.args, { encoding: "utf8", timeout: 15000, shell: false });
+    const run = childProcess.spawnSync(query.file, query.args, { env: cleanEnv(), encoding: "utf8", timeout: 15000, shell: false });
     if (run.error) return { ok: false, reason: `query ${run.error.code || "error"}` };
     if (run.status === 0) return { ok: true, line: run.stdout || "" };
     status = run.status;

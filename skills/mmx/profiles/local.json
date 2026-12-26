@@ -1,7 +1,7 @@
 {
   "format": 1,
-  "model": null,
-  "max_tokens": 524288,
-  "request_timeout_seconds": 600,
-  "wrapper_timeout_seconds": 630
+  "model": "MiniMax-M4",
+  "max_tokens": 262144,
+  "request_timeout_seconds": 500,
+  "wrapper_timeout_seconds": 530
 }

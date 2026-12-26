@@ -2,7 +2,17 @@
 
 ## 当前契约
 
-以本机 `zcode --version`、`zcode doctor --json`、解析器和实际运行事件为准。当前适配 `0.17.1`，不向 CLI 传入不支持的 `--model`、`--max-tokens`、`--allowed-tools`、`--settings`、`--max-turns` 或 stdin prompt。
+以本机 `zcode --version`、`zcode doctor --json`、解析器和实际运行事件为准。当前适配 `0.17.1`，不向 CLI 传入不支持的 `--model`、`--max-tokens`、`--allowed-tools`、`--settings`、`--max-turns` 或 stdin prompt。包装器自己的 `--provider`、`--model`、`--reasoning-level` 不会传给 CLI，见“固定模型”。
+
+### 固定模型
+
+CLI 只从 provider 配置文件取默认选择。选择不可用时它不报错，而是换成第一个可见 provider 的第一个模型。固定模型据此实现，依据是 `zcode.cjs` 0.17.1（入口 SHA256 已锁定）：
+
+- **读取**：CLI 只经 `fs/promises.readFile` 读该文件，之后每秒轮询一次。预载脚本在内存中替换 `defaultModelSelection`，按 CLI 自己的键序返回，磁盘文件不变，也不产生副本。
+- **写保护**：CLI 发现键序或结构与自己的编码不同，就会加锁重写文件。固定期间拒绝写入该文件及 `<文件>.lock`、`.<文件>.*.tmp`、`<文件>.*.bak`，回执为 `config_write_blocked`，后续请求一并拒绝。常规配置不会触发，手工改过的配置在 ZCode 里保存一次即可。
+- **发出前**：模型请求的正文须带固定的模型 ID。覆写从未生效报 `model_override_not_applied`，模型缺失或不同报 `model_override_mismatch`，都是零请求。项目令牌交换不含模型，不受此限。
+- **完成后**：运行事件里的 provider、模型和 `requestedLevel` 须与固定值一致，否则报 `model_override_mismatch`。
+- **推理档位**：`max` 在正文中对应哪些字段由 provider 规则决定，没有固定写法，所以只记录实际值（`wire_thinking`、`wire_effort`），不据此拦截。
 
 官方参考：[CLI 参数](https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/02-cli-reference.md)、[运行配置](https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/03-config.md)、[自动化](https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/13-automation.md)。升级后需复核解析器、事件契约、工具清单及禁用配置。版本相同不证明两个构建相同；每轮 `launch.json` 保存实际入口 SHA256。
 
@@ -10,9 +20,9 @@
 
 本机 `zcode --version` 输出两行：`zcode-app-cli 3.18.1-46` 与 `zcode-runtime 0.17.1`。受支持的契约是 runtime 版本，取第二行的 `zcode-runtime`；单行输出（如 `zcode 0.17.1`）按原样比较。
 
-子进程通过原 `ZCODE_DATA_BASE_DIR` 和 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` 引用既有 provider/认证数据，不读取其内容到报告。CLI 自身按既有机制认证；wrapper 不执行登录、登出或配置迁移命令。用户目录、session DB、存储和日志独立，provider 数据根共享。仅转发必要 PATH/系统、语言、证书和明确的 `ZCODE_HTTP_PROXY`、`ZCODE_NO_PROXY`、`ZCODE_AGENT_CA_CERT`；用户运行配置中的网络设置不会自动继承。wrapper 不转发任何推理强度环境变量；调用方传入 `--effort` 时，级别以 CLI 自己的 `--effort` 参数出现在子进程命令行上，并记入 `launch.json` 的 `reasoning_effort`。
+子进程通过原 `ZCODE_DATA_BASE_DIR` 和 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` 引用既有 provider/认证数据，不读取其内容到报告。CLI 自身按既有机制认证；wrapper 不执行登录、登出或配置迁移命令。用户目录、session DB、存储和日志独立，provider 数据根共享。仅转发必要 PATH/系统、语言、证书和明确的 `ZCODE_HTTP_PROXY`、`ZCODE_NO_PROXY`、`ZCODE_AGENT_CA_CERT`；用户运行配置中的网络设置不会自动继承。
 
-macOS 的 Security.framework 按子进程 HOME 查找默认 Keychain，空白用户目录会导致 `CREDENTIAL_SECURE_STORAGE_UNAVAILABLE`。启动前在原用户环境执行只读的 `security default-keychain -d user`，在私有临时 HOME 的 `Library/Keychains/login.keychain-db` 链接该现有文件。不复制 Keychain、不设置新的系统默认 Keychain、不绕过系统解锁或访问控制。查找失败在请求前返回 `auth_environment_error`。运行目录保留这个认证链接，归档时不可跟随符号链接复制其目标。假 CLI 测试通过显式依赖注入跳过真实 Keychain 查询；适配本身用合成 Keychain 文件测试。
+macOS 的 Security.framework 按子进程 HOME 查找默认 Keychain，空白用户目录会导致 `CREDENTIAL_SECURE_STORAGE_UNAVAILABLE`。启动前在原用户环境执行只读的 `security default-keychain -d user`，在私有临时 HOME 的 `Library/Keychains/login.keychain-db` 链接该现有文件。不复制 Keychain、不设置新的系统默认 Keychain、不绕过系统解锁或访问控制。查找失败在请求前返回 `auth_environment_error`。子进程退出后，包装器核对原目录、符号链接身份和目标，只解除本轮创建的链接。回执 `auth_link_removed` 为 `true` 表示已解除，`false` 表示核对或解除失败，`null` 表示未建链接。包装器遭强杀时可能来不及执行清理。归档不可跟随链接。假 CLI 测试使用合成 Keychain 或显式跳过桥接。
 
 ## 调用
 
@@ -22,7 +32,7 @@ macOS 的 Security.framework 按子进程 HOME 查找默认 Keychain，空白用
 
 job 保存 `request.json`（仅参数及文件路径）、`launch.json`、`started.json`、`execution.json`、`stdout.json` 和 `stderr.log`，wrapper 的产物位于 `run/`。`execution.json` 的退出码和信号来自外层 `close` 事件，即使 wrapper 被 SIGKILL、未写最终回执也会保存。最终 `receipt.json` 原子发布；若存量回执损坏，`status` 保留外层退出信息并显示 `receipt_unreadable=true`，不据此判成功。`finished` 是进程终态，不是审核通过；实际接受还要求完整 wrapper 回执、成功终态与内容协议有效。POSIX `running` 同时检查 PID 存活及完整宽度的监督进程命令归属；无法确认时是 `unknown`，核对同一进程，不重新调用模型。Windows 的进程身份和进程树行为尚未真机验证。
 
-wrapper 在准备、运行、首个模型请求及结束时原子写入 `progress.json`，保留两个 PID 和阶段。外层截止时间为请求时限加 45 秒预检/清理余量；到期先终止本任务 wrapper 进程组，再升级并终止其记录的 CLI 进程组。所有阶段均不自动重试。
+wrapper 在准备、运行、首个模型请求及结束时原子写入 `progress.json`，保留两个 PID 和阶段。外层截止时间为请求时限加 80 秒预检/清理余量；到期先终止本任务 wrapper 进程组，再升级并终止其记录的 CLI 进程组。所有阶段均不自动重试。
 
 ### 同步持续终端
 
@@ -39,24 +49,30 @@ const child = spawn(process.execPath, [
 
 Review/Challenge 增加 `--mode review` 或 `--mode challenge`，并传 `--evidence-ids-file`。先明确材料 ID，wrapper 不会给未覆盖材料虚构引用。`ids.json` 必须是非空、无重复的**字符串**数组（如 `["E1","E2"]`）；对象数组会被 `validateIds` 拒绝为 `input_error`。正文置于 JSON 数据边界，避免 `/logout` 等开头被 CLI 当作本地命令。
 
-**大材料与命令行长度**：CLI 只接受 `--prompt <text>`，prompt 走 argv。Windows 命令行上限约 32 KiB，超过即 `spawn ENAMETOOLONG`（表现为 `input_error`、`cli_invoked=false`）。wrapper 因此在 prompt 超过 24 KiB 时改用 `--attach <私有文件>`，argv 只保留一句短指令；材料落在运行目录 `work/attached-material.txt`（0700/0600），完整 prompt 仍另存 `prompt.txt` 供审计。阈值以下走原 argv 路径。
+**MAC-08 附件传输**：从 v1.5.2 起，wrapper 不区分大小阈值；chat/review/challenge 一律以固定短 `--prompt` + `--attach <私有文件>` 发送完整渲染后的 `buildPrompt`（含原文、审核规则、schema 和 evidence IDs），材料存于 `work/attached-material.txt`（父目录 0700、文件 0600）。`launch.json` 分别保存原材料字节数及 SHA256、完整渲染 prompt 字节数及 SHA256，不保存正文；附件写盘后逐字节复核，失败绝不回退为 argv 正文。官方 `v3.17.1` CLI 源码只证明附件路径经 `app.submitPrompt` 转交；本机打包的 `zcode-runtime 0.17.1` 是否完整解码、截断/分片和实际进入模型输入仍是独立验收项。假 CLI 读取完整文件的离线通过 **不是** 真实模型消费证明，未通过 Mac 真实授权验收前只用非敏感材料。
 
-stdout 恰好一个 JSON 对象，包含 `status`、`cli_invoked`、`exit_code`、`signal`、`complete`、`model`、`stop_reason`、`truncated`、`usage`、`review_gate` 和存在时的 `artifacts_dir`。成功时还包含 `text`、`provider`、`model_identity_source`、session/turn/trace 标识；Review 有 `review`。CLI 启动后另含 `stream_retries`（CLI 自行重启上游数据流的次数，`usage.modelRequestCount` 不计入）和 `plugin_cache_removed`（运行目录中的官方插件缓存是否已不存在）。错误保留未知字段为 `null`，不从退出码 1 推断认证或额度；仅结构化错误码 401/403、429 分别归类。
+stdout 恰好一个 JSON 对象，包含 `status`、`cli_invoked`、`exit_code`、`signal`、`complete`、`model`、`stop_reason`、`truncated`、`usage`、`review_gate` 和存在时的 `artifacts_dir`。成功时还包含 `text`、`provider`、`model_identity_source`、session/turn/trace 标识；Review 有 `review`。解析参数后记录生效的 `timeout_seconds`。
+
+认证和限流依据原生结构化状态。若同一模型请求和终止事件的 session、turn、trace 以及错误码相符，HTTP 429 可与终止码 `1302` 一起识别为 `quota_error`。`provider_failure` 保留数值状态、是否可重试和可解析的 Retry-After 秒数。退出码 1 和 stderr 文本不足以判定限流。
 
 NDJSON 逐行解析并检查唯一末尾 result、匹配的会话/回合和成功 `turn.completed`；模型身份来自 `session.updated` 的实际请求载荷。结束原因来自主回合 `model_complete` 载荷，而不是伪造 MMX 的 `end_turn`。中间 `length` 也保守标记截断；不把自动续写当作完整性证明。未知事件完整保留，非法 JSON、重复 key 和终态后事件拒绝。普通 stdout 成功退出不等于审核通过。
 
-输出流总量超过 64 MiB 会终止，报告 `output_limit`；终止缓冲可能使原始文件略超过该阈值。POSIX 使用独立进程组，先 SIGTERM，再 SIGKILL；`cleanup_confirmed` 不为 true 时如实保留清理缺口。所有运行文件保留，不自动删除。唯一的例外是 CLI 解包到隔离用户目录的官方插件缓存 `home/.zcode/cli/plugins/cache`：它可再生、不属于证据，CLI 退出后由 wrapper 尽力删除；删不掉时只如实记为 `plugin_cache_removed: false`，不影响结果。wrapper 被外层监督器强行终止时来不及执行这一步，缓存会留下。失败不自动重试。
+主回合 `session.updated` 中的 `model_request_started` 提供 `modelCall.reasoning.requestedLevel` 与 `effectiveLevel`，分别写入回执的 `requested_reasoning_level`、`effective_reasoning_level`。缺失记 `null`，原生的 `unknown` 原样保留。
+
+CLI 的 stdout 和 stderr 按原始字节合计，写入前检查 64 MiB 上限。超限时整块跳过，停止记录两路输出并报告 `output_limit`。POSIX 使用独立进程组，先 SIGTERM，再 SIGKILL。`cleanup_confirmed` 不为 true 时如实保留清理缺口。证据目录保留 `work/`、`prompt.txt`、`stdout.ndjson.gz`、`stderr.log` 和回执。独立 HOME 位于 `os.tmpdir()/zcode-home-*`（0700），路径见 `launch.json` 的 `scratch_home`。除上述链接外，暂存内容留给 WorkSSD 生命周期回收。失败不自动重试。
+
+用 `gzip -dc stdout.ndjson.gz` 查看原始事件。每 1 MiB 或 5 秒刷出一次，包装器被强杀时可取回到最后一次刷出的内容，宽松解压仅供诊断。`raw_stdout` 记录文件名 `file`、原始字节数 `bytes`、原文摘要 `sha256` 和压缩字节数 `compressed_bytes`。只有写入无误、严格解压后长度和摘要均吻合，`raw_stdout.complete` 才为 `true`。
 
 ## 分片批量（zcode-batch.js）
 
-`scripts/zcode-batch.js` 在单片契约之上做批量编排，每片仍是完整的 `zcode-chat.js` 调用：
+`scripts/zcode-batch.js` 在单片契约之上做批量编排，每片仍是完整的 `zcode-chat.js` 调用，同时指定的 `--provider`、`--model` 和 `--reasoning-level` 会原样传给每片及其已授权的重试。
 
-- **stdout 契约**：恰好一个 JSON 对象，字段 `status`（ok|partial|failed）、`gate`（PASS|FAIL|NOT_EVALUATED，内容级）、`transport_gate`（PASS|NOT_EVALUATED）、`batch`（shards/ok/transport_ok/truncated_or_incomplete/retried/review_pass/review_fail/review_not_evaluated/mode/concurrency/wall_seconds）、`shards[]`（每片完整单片回执 + shard/prompt_file/retried/retry_reason/duration_seconds）。可选 `--receipt-file` 落盘，内容与 stdout 字段一致。
+- **stdout 契约**：恰好一个 JSON 对象，字段 `status`（ok|partial|failed）、`gate`（PASS|FAIL|NOT_EVALUATED，内容级）、`transport_gate`（PASS|NOT_EVALUATED）、`batch`（shards/ok/transport_ok/truncated_or_incomplete/retried/review_pass/review_fail/review_not_evaluated/mode/concurrency/wall_seconds）、`shards[]`（每片完整单片回执 + shard/prompt_file/retried/retry_reason/duration_seconds，重试时含 `first_attempt`）。可选 `--receipt-file` 落盘，内容与 stdout 字段一致。
 - **双 gate**：`transport_gate` 仅在全部片 `status=ok`、`complete=true`、`truncated!==true` 时为 PASS；内容 `gate` 任一片 `review_gate=FAIL` → FAIL（不被其他片的传输失败掩盖），全 PASS → PASS，其余 NOT_EVALUATED；chat 模式恒 NOT_EVALUATED。退出码只跟 `status`：`ok` → 0（即使内容 FAIL），partial/failed → 1。与单片一致，内容 FAIL 是有效审核结果而非调用故障。
-- **重试边界**：额度、超时、网络失败、未知终态和其他失败均不自动重发；内容 FAIL 是有效评审结果，不是传输失败。
+- **单次请求**固定单片一次。只有已知的 quota_error 在显式授权 --allow-paid-retry 时可再尝试一次；超时、断线或取消保留原回执。
 - **隔离与证据**：不提供批量 `--output-dir`；每片每次尝试由 wrapper 自建 `zcode-text-*` 目录并保留全部证据。错误回执不回显子进程 stderr，明细在各片 `artifacts_dir`。
-- **监督时限**：单片默认 请求时限 + 45 秒；批次默认按片数与并发计算、上限 86400 秒。可显式使用 `--supervisor-timeout-seconds` / `--batch-timeout-seconds`（1–86400 秒）；另有 8 秒监督清理预算，超时不自动重发。
-- **测试钩子**：`ZCODE_BATCH_WRAPPER`（替换为假 wrapper）、`ZCODE_BATCH_RETRY_MS`（仅离线缩短退避，生产默认 30000ms，非法值回退默认）。
+- **外层超时公式**：`ceil(片数/并发) × (2×(timeout-seconds+80s) + 30s) + 60s`（两次尝试 + 每试监督余量 + 退避 + 批级余量）。
+- **离线测试**使用测试进程专属 preload 启动假 wrapper。正常 batch 固定使用同目录的 zcode-chat.js，并保留生产退避时限。
 
 ## Launcher 与平台
 
@@ -65,25 +81,6 @@ NDJSON 逐行解析并检查唯一末尾 result、匹配的会话/回合和成�
 - 本机 `mise` shell launcher 中的 `$HOME/.../zcode.cjs` 在设置隔离用户目录之前解析，然后用当前 `process.execPath` 启动实际 bundle；原 launcher 不会在临时用户目录下运行。`launch.json` 记录实际 Node 路径。
 - npm shim 解析：Windows 的 `zcode.cmd` 与 POSIX 的无扩展名 `zcode` 都是 npm 生成的包装脚本。wrapper 从其文本中解析出 `node_modules/<pkg>/bin/<entry>.js`，用 `process.execPath` 启动真实入口，batch 文本从不交给 shell。非 npm 形态的 `.cmd/.bat` 与无法识别的 shell launcher 返回 `unsupported_launcher`。
 - 2026-11-17 已在 Windows x64 执行离线检查与真实调用（`zcode-app-cli 3.18.1-46` / `zcode-runtime 0.17.1`，`mode=guarded`）；Linux/WSL 未真机验收。POSIX 权限位不等于 Windows ACL；Windows 进程树终止结果保留实际状态，进程已自然退出时记为清理确认。
-
-## 2026-12-09 真实调用实测（Windows，96 次）
-
-依据 2026-11-26 至 2026-12-08 的 96 次真实调用留下的证据目录（`zcode-app-cli 3.18.1-46` / `zcode-runtime 0.17.1`，`GLM-5.3`，`mode=guarded`）。96 次请求的工具数均为 0。下表描述的是 1.5.1 的行为，1.6.0 据此改动；**改动后的效果尚未用真实调用验证**。
-
-| 观测项 | 结果 |
-|---|---|
-| 推理强度 | 75 份请求记录全部是 `output_config.effort="max"`、`thinking.enabled`、`max_tokens=128000` |
-| 推理占比 | 成功调用中，推理占流式输出的中位 88%（推理中位 20,766 字，答案中位 1,211 字） |
-| 超时 | 13 次，截止时全部还停在推理阶段；输出速率在 23–95 token/s 之间波动 |
-| 注入的全局规则 | 每次请求额外带入用户主目录的 `AGENTS.md`，中位 6,087 字，最大 9,795 字；评审材料本身中位 1,408 字 |
-| 受影响的回答 | 78 份回答中，17 份提到与本次评审无关的交叉验证流程 |
-| 启动开销 | wrapper 启动到 CLI 第一个事件中位 15.6 秒（九成分位 22.4 秒）；模型请求发出到首个 token 中位 2.0 秒 |
-| 插件缓存 | 每次调用写入 `home/.zcode/cli/plugins/cache`，66.9 MB、1,142 个文件 |
-| CLI 内部重试 | 3 次：上游断流 2 次、上游 500 错误 1 次；每次丢弃已生成的 12–19 KB 推理后重发，`retryNumber=1`、`maxRetries=10` |
-
-**规则文件**：CLI 先在 working directory 查找 `AGENTS.md`，找不到时逐级向上，直到文件系统根；只有识别出项目根才提前停止。证据目录位于 `%LOCALAPPDATA%\Temp` 之下，查找因此到达了用户主目录。wrapper 现在在工作目录放一份自己的简短说明，让查找在第一层结束。
-
-**推理强度**：CLI 的 `--prompt` 运行支持 `--effort <level>`（帮助原文：`Select the model reasoning effort for this --prompt run; auto keeps the default`）。启动环境变量 `ZCODE_CLI_PROMPT_EFFORT` 经真实调用证伪：设置后请求仍带 `effort=max`，因此 wrapper 改为把 CLI 自己的 `--effort` 参数放到子进程命令行上。GLM-5.3 支持的档位以真实调用为准：CLI 以 `Available: low, high, max` 拒绝了 `medium`，wrapper 的参数校验据此只放行这三档；其他模型可能不同，CLI 仍是最终校验方。降低强度对耗时和审查质量的影响没有实测数据。
 
 ## 离线验收
 
@@ -95,16 +92,16 @@ node --check scripts/review.js
 node --check scripts/zcode-run.js
 node --check scripts/zcode-batch.js
 node --check scripts/repin-release.js
-node tests/support/offline-test.js tests/zcode-chat.test.js
-node tests/support/offline-test.js tests/zcode-batch.test.js
-node tests/support/offline-test.js tests/repin-release.test.js
+node --test tests/zcode-chat.test.js
+node --test tests/zcode-batch.test.js
+node --test tests/repin-release.test.js
 node scripts/zcode-chat.js --version
 node scripts/zcode-batch.js --version
 ```
 
-测试使用独立 fake CLI，覆盖隔离配置、参数数组、UTF-8/BOM/畸形输入、原始流保留、分块中文、大回复、缺失用量、模型与终态缺失、重复/不匹配终态、工具违规、结构化错误、非零退出、超时进程树和 review-v1 语义。1.6.0 另覆盖工作目录的规则文件、插件缓存清理（正常、删不掉、普通文件与链接两种形态）、`--effort` 的校验与透传，以及 CLI 内部流重试在成功和超时两条路径上的计数。
+测试使用独立 fake CLI，覆盖隔离配置、参数数组、UTF-8/BOM/畸形输入、`stdout.ndjson.gz` 写入与恢复、分块中文、大回复、缺失用量、模型与终态缺失、重复/不匹配终态、工具违规、结构化错误、非零退出、超时进程树和 review-v1 语义。
 
-批量测试经 `ZCODE_BATCH_WRAPPER` 注入假 wrapper，覆盖参数拒绝、mode/evidence 组合、透传、双 gate 聚合（含内容 FAIL 与传输失败并存）、quota/timeout 不重试边界、坏 stdout、自然序与落盘一致性，以及实际并发不超过设定值。
+批量测试通过测试专属 preload 注入假 wrapper，覆盖参数拒绝、mode/evidence 组合、透传、双 gate 聚合（含内容 FAIL 与传输失败并存）、已授权 quota 重试与 timeout 保留原请求、坏 stdout、自然序与落盘一致性，以及实际并发不超过设定值。
 
 监督器测试还覆盖后台成功、超时退出、wrapper 被 SIGKILL 后独立保存退出信号与残留运行阶段，以及冲突目录拒绝。`status` 先查 `execution.json` 再判活；判活结果不是"存活"时会再查一次，所以 supervisor 恰在两步之间写完 `execution.json` 退出，也判为 `finished`，不会误报 `interrupted`（用注入的探针确定性复现）。假 CLI 不访问真实模型；Keychain 适配使用合成数据，监督器测试使用注入的本地 fake driver。
 
@@ -117,6 +114,3 @@ node scripts/zcode-batch.js --version
 清单哈希按 **LF 归一化**内容计算（`sha256(content.replace(/\r\n/g, "\n"))`）。仓库在 Windows 上以 CRLF 检出、在 macOS 上以 LF 检出，按原始字节计算会让一端生成的清单在另一端必然失配。归一化后同一份清单在两个平台双向有效。改动任何受管文件后清单按设计失效，用 `node scripts/repin-release.js` 重钉（`--dry-run` 只报告不写入）；**Mac 正本同步 wrapper 变更后同样必须重钉**，否则安装副本报 `install_mismatch`。
 
 安装前记录目标状态与源文件指纹；遇到目录冲突、并发变化或不一致时停止覆盖。运行文件与凭据不得加入安装包。更新先备份当前安装文件再审查逐文件差异；恢复只依据本轮快照处理对应补丁，不批量删除目录或覆盖后续改动。
-
-### V2 逐片证据与监督
-`receipt.json.shards/plan.json` 绑定输入快照、配置、分片、attempt ID 和请求摘要；`000.started.json` 是发送前意图，`000.raw.json` 是通过初步结构/绑定核验的原始 stdout，`000.json` 是实际退出及校验结果。只有计划而没有意图为 NOT_STARTED；已有意图但无有效完成记录时保守为 UNKNOWN，禁止自动重发。私有材料和回执可能包含敏感业务文本，不得提交或分享未脱敏目录。Windows 的 taskkill 返回不证明树退出；POSIX 组消失不证明 detached 后代或远端停止。同步文件系统操作与 OS 调度不提供硬实时保证。

@@ -1,4 +1,5 @@
 "use strict";
+const { cleanEnv } = require("./support/env.js");
 
 // 材料合同 v2 的契约测试：v1 字节不变、v2 material 布局与 ID 顺序、DIFFSTAT
 // 统计规则、pack 三元组与上限、日志尾部 UTF-8 边界、material_warnings 组合、
@@ -14,7 +15,6 @@ const { createHash } = require("node:crypto");
 
 const RUNNER = path.resolve(__dirname, "../scripts/review-run.js");
 const runner = require(RUNNER);
-const { cleanEnv } = require("./support/env.js");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "zmx-packet-v2-"));
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 
