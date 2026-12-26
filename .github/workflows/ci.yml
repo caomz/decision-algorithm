@@ -77,6 +77,7 @@ jobs:
           node --check skills/zcode-mmx-review/scripts/release-lease.js
           node --check skills/zcode-mmx-review/scripts/publish.js
           node --check skills/zcode-mmx-review/scripts/goal-check.js
+          node --check skills/zcode-mmx-review/scripts/review-ledger.js
           if [[ -f skills/mmx/scripts/fetch-timeout-guard.js ]]; then node --check skills/mmx/scripts/fetch-timeout-guard.js; fi
           echo "NATIVE_ACCEPTANCE=NOT_EVALUATED: verified native network isolation not yet available"
 

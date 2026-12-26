@@ -23,7 +23,7 @@
 | [`mmx`](skills/mmx/) | MMX CLI 同步文本复核 + 全量 CLI 参考（图片/视频/语音/搜索） | 与 ZCode 组成默认双模型交叉验证；媒体与搜索类请求 |
 | [`zcode-mmx-review`](skills/zcode-mmx-review/) | ZCode/MMX 交叉验证**执行规则**（文档目录，非 skill） | 一轮怎么跑、材料怎么发、结果怎么判、什么时候停 |
 
-规则要点：**持续授权**（2026-11-15 起，交叉验证默认获准，不再逐轮询问）、默认组合 ZCode/MMX、首轮同材料同证据 ID 且互不传结论、默认每方 600 秒、以 `receipt.provider` / `receipt.model` 等原生元数据核验模型独立性（不采信正文自称）、结果记 `COMPLETED` / `NOT_EVALUATED`。
+规则要点：**持续授权**（2026-11-15 起，交叉验证默认获准，不再逐轮询问）、默认组合 ZCode/MMX、首轮同材料同证据 ID 且互不传结论、默认每方 900 秒、固定使用 `GLM-5.4 / max` 与 `MiniMax-M4`、以 `receipt.provider` / `receipt.model` 等原生元数据核验模型独立性（不采信正文自称）、结果记 `COMPLETED` / `NOT_EVALUATED`。
 
 完整规则见 [`skills/zcode-mmx-review/README.md`](skills/zcode-mmx-review/README.md)。
 
@@ -77,6 +77,7 @@ python3 scripts/install_skills.py --apply
 - **只补缺失的**——绝不覆盖已有的文件、目录或指向别处的链接
 - **如实报告冲突**——发现某处指向上游正本（`~/.agents/skills`、另一份 checkout）时标出来，要改指向得显式加 `--relink`
 - **实体目录/普通文件先备份**——`--relink` 遇到手工拷贝的目录或普通文件会先移走备份（`*.backup-*`）再链接，绝不删数据；断链可以直接重建，因为链接本身不存数据
+- **受管 skill 只核对**——`zcode`、`mmx`、`zcode-mmx-review` 必须成套更新，安装器只检查，不写入，`--relink` 对它们也无效。缺失时显示 `refused / not_installed`，退出码为 1。首次安装把这三个目录一起复制到同一个 `skills/` 下，之后用发布脚本更新，步骤见 [`skills/zcode-mmx-review/README.md`](skills/zcode-mmx-review/README.md) 的“发布与回滚”
 
 ```
 安装状态检查 · /path/to/decision-algorithm
@@ -246,10 +247,11 @@ python3 -m pytest tests -q
 # Get 笔记：去重回归测试（不触网）
 node --test "skills/get-biji/tests/**/*.test.cjs"
 
-# ZCode / MMX：离线测试（不触网、不消耗额度）
-node skills/zcode/tests/support/offline-test.js "skills/zcode/tests/**/*.test.js"
-node skills/mmx/tests/support/offline-test.js "skills/mmx/tests/**/*.test.js"
-node skills/zcode-mmx-review/tests/support/offline-test.js "skills/zcode-mmx-review/tests/**/*.test.js"
+# ZCode / MMX：离线测试（不触网、不消耗额度）。临时根须是已存在的绝对路径；不带参数即跑整套
+export ZMX_TEST_TMP_ROOT="$(mktemp -d)"
+node skills/zcode/tests/support/offline-test.js
+node skills/mmx/tests/support/offline-test.js
+node skills/zcode-mmx-review/tests/support/offline-test.js
 
 # 决策算法：SKILL.md 校验 + 版本列表（只读）
 python3 skills/decision-algorithm/tools/skill_writer.py --action validate --skill skills/decision-algorithm
